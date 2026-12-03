@@ -17,13 +17,13 @@ pub(crate) struct Sponge<const RATE: usize, const DOMAIN: u8> {
 }
 
 impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
-    const _ASSERT_RATE_VALID: () = {
+    const ASSERT_RATE_VALID: () = {
         assert!(RATE > 0 && RATE <= 200 && RATE % 8 == 0);
     };
 
     /// Creates a new zero-initialized sponge in the absorbing phase.
     pub(crate) const fn new() -> Self {
-        let () = Self::_ASSERT_RATE_VALID;
+        let () = Self::ASSERT_RATE_VALID;
         Self {
             state: [0u64; 25],
             buf: [0u8; RATE],

@@ -11,12 +11,12 @@ all-features = false
 no-default-features = false
 
 [advisories]
-version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "Affects only curve25519-dalek AVX-512 backend on nightly; QuantAegis builds exclusively on stable Rust (per advisory workaround) until dalek v3 migration" },
+]
 
 [licenses]
-version = 2
 confidence-threshold = 0.8
 allow = [
     "Apache-2.0",

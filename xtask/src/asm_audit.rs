@@ -12,6 +12,22 @@ const FORBIDDEN_DIV_MNEMONICS: &[&str] = &[
 ];
 
 fn emit_release_asm(pkg: &str, target_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("failed to create {}: {e}", target_dir.display()))?;
+
+    let prefix = pkg.replace('-', "_");
+    let asm_path = target_dir.join(format!("{prefix}.s"));
+    let _ = fs::remove_file(&asm_path);
+
+    let abs_asm_path = if asm_path.is_absolute() {
+        asm_path.clone()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to get current directory: {e}"))?
+            .join(&asm_path)
+    };
+    let emit_arg = format!("--emit=asm={}", abs_asm_path.display());
+
     let status = Command::new("cargo")
         .args([
             "rustc",
@@ -21,7 +37,7 @@ fn emit_release_asm(pkg: &str, target_dir: &Path) -> Result<PathBuf, String> {
             "--lib",
             "--no-default-features",
             "--",
-            "--emit=asm",
+            &emit_arg,
         ])
         .env("CARGO_TARGET_DIR", target_dir)
         .status()
@@ -31,28 +47,14 @@ fn emit_release_asm(pkg: &str, target_dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("cargo rustc --emit=asm failed for {pkg}"));
     }
 
-    let deps_dir = target_dir.join("release").join("deps");
-    let prefix = pkg.replace('-', "_");
-    let mut found: Option<PathBuf> = None;
-
-    let entries = fs::read_dir(&deps_dir)
-        .map_err(|e| format!("failed to read {}: {e}", deps_dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("s")
-            && let Some(name) = path.file_name().and_then(|s| s.to_str())
-            && name.starts_with(&prefix)
-        {
-            found = Some(path);
-        }
+    if !asm_path.is_file() {
+        return Err(format!(
+            "expected assembly output {} was not produced for {pkg}",
+            asm_path.display()
+        ));
     }
 
-    found.ok_or_else(|| {
-        format!(
-            "no .s assembly output found for {pkg} in {}",
-            deps_dir.display()
-        )
-    })
+    Ok(asm_path)
 }
 
 fn check_zero_division_instructions(asm_path: &Path) -> Result<(usize, usize), String> {
