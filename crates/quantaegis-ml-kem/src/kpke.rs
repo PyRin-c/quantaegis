@@ -46,12 +46,12 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
     let mut e = PolyVec::<K>::zero();
     let mut nonce: u8 = 0;
 
-    for i in 0..K {
-        s.polys[i] = sample_poly_cbd::<ETA1>(&sigma, nonce);
+    for poly in &mut s.polys {
+        *poly = sample_poly_cbd::<ETA1>(&sigma, nonce);
         nonce += 1;
     }
-    for i in 0..K {
-        e.polys[i] = sample_poly_cbd::<ETA1>(&sigma, nonce);
+    for poly in &mut e.polys {
+        *poly = sample_poly_cbd::<ETA1>(&sigma, nonce);
         nonce += 1;
     }
     sigma.zeroize();
@@ -65,9 +65,9 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
     let mut t_hat = PolyVec::<K>::zero();
     for i in 0..K {
         let mut acc = Poly::zero();
-        for j in 0..K {
+        for (j, s_j) in s.polys.iter().enumerate() {
             let a_ij = sample_ntt(&rho, j as u8, i as u8);
-            let prod = multiply_ntts(&a_ij, &s.polys[j]);
+            let prod = multiply_ntts(&a_ij, s_j);
             acc.add_assign(&prod);
         }
         acc.add_assign(&e.polys[i]);
@@ -111,9 +111,9 @@ pub(crate) fn kpke_encrypt<
 
     // Algorithm 14, lines 2-3: Decode t_hat and extract rho
     let mut t_hat = PolyVec::<K>::zero();
-    for i in 0..K {
+    for (i, poly) in t_hat.polys.iter_mut().enumerate() {
         let off = i * POLY_BYTES;
-        t_hat.polys[i] = byte_decode_12_mod(&ek_pke[off..off + POLY_BYTES]);
+        *poly = byte_decode_12_mod(&ek_pke[off..off + POLY_BYTES]);
     }
     let mut rho = [0u8; SEED_LEN];
     rho.copy_from_slice(&ek_pke[POLY_BYTES * K..]);
@@ -123,12 +123,12 @@ pub(crate) fn kpke_encrypt<
     let mut e1 = PolyVec::<K>::zero();
     let mut nonce: u8 = 0;
 
-    for i in 0..K {
-        y.polys[i] = sample_poly_cbd::<ETA1>(r, nonce);
+    for poly in &mut y.polys {
+        *poly = sample_poly_cbd::<ETA1>(r, nonce);
         nonce += 1;
     }
-    for i in 0..K {
-        e1.polys[i] = sample_poly_cbd::<ETA2>(r, nonce);
+    for poly in &mut e1.polys {
+        *poly = sample_poly_cbd::<ETA2>(r, nonce);
         nonce += 1;
     }
     let mut e2 = sample_poly_cbd::<ETA2>(r, nonce);
@@ -139,14 +139,14 @@ pub(crate) fn kpke_encrypt<
     // Algorithm 14, lines 4-8 & 19: u = NTT^-1(A_hat^T * y_hat) + e1
     // Note: (A_hat^T)[i][j] = A_hat[j][i] = SampleNTT(rho || i || j).
     let mut u = PolyVec::<K>::zero();
-    for i in 0..K {
+    for (i, u_i) in u.polys.iter_mut().enumerate() {
         let mut acc = Poly::zero();
-        for j in 0..K {
+        for (j, y_j) in y.polys.iter().enumerate() {
             let a_t_ij = sample_ntt(&rho, i as u8, j as u8);
-            let prod = multiply_ntts(&a_t_ij, &y.polys[j]);
+            let prod = multiply_ntts(&a_t_ij, y_j);
             acc.add_assign(&prod);
         }
-        u.polys[i] = acc;
+        *u_i = acc;
     }
     polyvec_intt(&mut u);
     u.add_assign(&e1);
@@ -159,9 +159,9 @@ pub(crate) fn kpke_encrypt<
     v.add_assign(&mu);
 
     // Algorithm 14, lines 22-23: c1 = ByteEncode_{du}(Compress_{du}(u)), c2 = ByteEncode_{dv}(Compress_{dv}(v))
-    for i in 0..K {
+    for (i, u_i) in u.polys.iter().enumerate() {
         let off = i * c1_poly_bytes;
-        encode_compressed::<DU>(&u.polys[i], &mut ct_out[off..off + c1_poly_bytes]);
+        encode_compressed::<DU>(u_i, &mut ct_out[off..off + c1_poly_bytes]);
     }
     encode_compressed::<DV>(&v, &mut ct_out[c1_total_bytes..]);
 
@@ -189,17 +189,17 @@ pub(crate) fn kpke_decrypt<const K: usize, const DU: usize, const DV: usize>(
 
     // Algorithm 15, lines 1-4: Decompress u' and v' from ciphertext
     let mut u = PolyVec::<K>::zero();
-    for i in 0..K {
+    for (i, u_i) in u.polys.iter_mut().enumerate() {
         let off = i * c1_poly_bytes;
-        u.polys[i] = decode_decompressed::<DU>(&ct[off..off + c1_poly_bytes]);
+        *u_i = decode_decompressed::<DU>(&ct[off..off + c1_poly_bytes]);
     }
     let mut v = decode_decompressed::<DV>(&ct[c1_total_bytes..]);
 
     // Algorithm 15, line 5: Decode s_hat from dk_PKE
     let mut s_hat = PolyVec::<K>::zero();
-    for i in 0..K {
+    for (i, s_i) in s_hat.polys.iter_mut().enumerate() {
         let off = i * POLY_BYTES;
-        s_hat.polys[i] = byte_decode_12_mod(&dk_pke[off..off + POLY_BYTES]);
+        *s_i = byte_decode_12_mod(&dk_pke[off..off + POLY_BYTES]);
     }
 
     // Algorithm 15, line 6: w = v' - NTT^-1(s_hat^T * NTT(u'))

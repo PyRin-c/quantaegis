@@ -159,6 +159,11 @@ fn check_zeroize_survives_dse(asm_path: &Path) -> Result<usize, String> {
 pub(crate) fn run() -> Result<(), String> {
     println!("=== [Layer 1] Release Assembly Audit ===");
     let target_dir = PathBuf::from("target/asm-audit");
+    // Always start from a clean audit directory so Cargo cannot skip `rustc --emit=asm`
+    // via a warm cache fingerprint from an earlier run.
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(&target_dir);
+    }
 
     let sha3_asm = emit_release_asm("quantaegis-sha3", &target_dir)?;
     let (sha3_instr_count, sha3_div_count) = check_zero_division_instructions(&sha3_asm)?;
