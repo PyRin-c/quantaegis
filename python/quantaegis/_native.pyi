@@ -1,63 +1,149 @@
-"""PEP 484 type stubs for the native Rust extension module ``pqc._native``."""
+"""PEP 484 type stubs for the native Rust extension module ``quantaegis._native``."""
 
 from collections.abc import Sequence
-from typing import Final, Literal
+from typing import Final, final
+
+__all__ = [
+    "AgileKem",
+    "AgileSignature",
+    "DecryptionError",
+    "Envelope",
+    "InvalidCiphertextError",
+    "InvalidKeyError",
+    "MlDsa44",
+    "MlDsa65",
+    "MlDsa65Ed25519",
+    "MlDsa87",
+    "MlDsaMuHasher",
+    "MlKem1024",
+    "MlKem512",
+    "MlKem768",
+    "PolicyViolationError",
+    "QuantAegisError",
+    "SerializationError",
+    "SlhDsaShake128f",
+    "SlhDsaShake128s",
+    "SlhDsaShake192f",
+    "SlhDsaShake192s",
+    "SlhDsaShake256f",
+    "SlhDsaShake256s",
+    "UnsupportedAlgorithmError",
+    "VerificationError",
+    "XWing",
+    "__version__",
+    "ml_dsa_private_from_pkcs8_der",
+    "ml_dsa_private_from_pkcs8_pem",
+    "ml_dsa_public_from_spki_der",
+    "ml_dsa_public_from_spki_pem",
+    "ml_dsa_public_to_spki_der",
+    "ml_dsa_public_to_spki_pem",
+    "ml_dsa_seed_to_pkcs8_der",
+    "ml_dsa_seed_to_pkcs8_pem",
+    "ml_kem_private_from_pkcs8_der",
+    "ml_kem_private_from_pkcs8_pem",
+    "ml_kem_public_from_spki_der",
+    "ml_kem_public_from_spki_pem",
+    "ml_kem_public_to_spki_der",
+    "ml_kem_public_to_spki_pem",
+    "ml_kem_seed_to_pkcs8_der",
+    "ml_kem_seed_to_pkcs8_pem",
+    "sha3_256",
+    "sha3_512",
+    "shake128",
+    "shake256",
+    "slh_dsa_private_from_pkcs8_der",
+    "slh_dsa_private_from_pkcs8_pem",
+    "slh_dsa_private_to_pkcs8_der",
+    "slh_dsa_private_to_pkcs8_pem",
+    "slh_dsa_public_from_spki_der",
+    "slh_dsa_public_from_spki_pem",
+    "slh_dsa_public_to_spki_der",
+    "slh_dsa_public_to_spki_pem",
+]
 
 __version__: Final[str]
 
-PolicyName = Literal[
-    "permissive",
-    "nist_post_2030",
-    "cryptrec_category3_plus",
-    "hybrid_required",
-]
-KemName = Literal["ml-kem-512", "ml-kem-768", "ml-kem-1024", "x-wing"]
-SigName = Literal["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]
-SlhDsaName = Literal[
-    "slh-dsa-shake-128s",
-    "slh-dsa-shake-128f",
-    "slh-dsa-shake-192s",
-    "slh-dsa-shake-192f",
-    "slh-dsa-shake-256s",
-    "slh-dsa-shake-256f",
-]
-AeadName = Literal["aes-256-gcm", "chacha20-poly1305"]
-
 class QuantAegisError(ValueError):
-    """Raised when a PQC key, ciphertext, signature, parameter, policy, or RNG operation fails."""
+    """Base exception raised when a QuantAegis cryptographic, policy, or serialization operation fails."""
+
+class VerificationError(QuantAegisError):
+    """Raised when digital signature verification fails or a signature is malformed."""
+
+class InvalidKeyError(QuantAegisError):
+    """Raised when an encapsulation, decapsulation, verifying, or signing key fails validation."""
+
+class InvalidCiphertextError(QuantAegisError):
+    """Raised when a KEM ciphertext is malformed or has an invalid length."""
+
+class DecryptionError(QuantAegisError):
+    """Raised when authenticated envelope decryption or header authentication fails."""
+
+class PolicyViolationError(QuantAegisError):
+    """Raised when a requested algorithm or key violates the active SecurityPolicy."""
+
+class SerializationError(QuantAegisError):
+    """Raised when PEM, DER, SPKI, PKCS#8, or agile wire encoding/decoding fails."""
+
+class UnsupportedAlgorithmError(QuantAegisError):
+    """Raised when an unknown or unsupported algorithm or security policy name is requested."""
 
 def sha3_256(data: bytes) -> bytes: ...
 def sha3_512(data: bytes) -> bytes: ...
 def shake128(data: bytes, output_len: int) -> bytes: ...
 def shake256(data: bytes, output_len: int) -> bytes: ...
 
-def ml_kem_public_to_spki_pem(algorithm: KemName, raw_ek: bytes) -> str: ...
+def ml_kem_public_to_spki_pem(algorithm: str, raw_ek: bytes) -> str: ...
 def ml_kem_public_from_spki_pem(
-    pem: str, *, policy: PolicyName = "cryptrec_category3_plus"
+    pem: str, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def ml_kem_seed_to_pkcs8_pem(algorithm: KemName, seed: bytes) -> str: ...
+def ml_kem_public_to_spki_der(algorithm: str, raw_ek: bytes) -> bytes: ...
+def ml_kem_public_from_spki_der(
+    der: bytes, *, policy: str = "cryptrec_category3_plus"
+) -> tuple[str, bytes]: ...
+def ml_kem_seed_to_pkcs8_pem(algorithm: str, seed: bytes) -> str: ...
 def ml_kem_private_from_pkcs8_pem(
-    pem: str, *, policy: PolicyName = "cryptrec_category3_plus"
+    pem: str, *, policy: str = "cryptrec_category3_plus"
+) -> tuple[str, bytes]: ...
+def ml_kem_seed_to_pkcs8_der(algorithm: str, seed: bytes) -> bytes: ...
+def ml_kem_private_from_pkcs8_der(
+    der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
 
-def ml_dsa_public_to_spki_pem(algorithm: SigName, raw_pk: bytes) -> str: ...
+def ml_dsa_public_to_spki_pem(algorithm: str, raw_pk: bytes) -> str: ...
 def ml_dsa_public_from_spki_pem(
-    pem: str, *, policy: PolicyName = "cryptrec_category3_plus"
+    pem: str, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def ml_dsa_seed_to_pkcs8_pem(algorithm: SigName, seed: bytes) -> str: ...
+def ml_dsa_public_to_spki_der(algorithm: str, raw_pk: bytes) -> bytes: ...
+def ml_dsa_public_from_spki_der(
+    der: bytes, *, policy: str = "cryptrec_category3_plus"
+) -> tuple[str, bytes]: ...
+def ml_dsa_seed_to_pkcs8_pem(algorithm: str, seed: bytes) -> str: ...
 def ml_dsa_private_from_pkcs8_pem(
-    pem: str, *, policy: PolicyName = "cryptrec_category3_plus"
+    pem: str, *, policy: str = "cryptrec_category3_plus"
+) -> tuple[str, bytes]: ...
+def ml_dsa_seed_to_pkcs8_der(algorithm: str, seed: bytes) -> bytes: ...
+def ml_dsa_private_from_pkcs8_der(
+    der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
 
-def slh_dsa_public_to_spki_pem(algorithm: SlhDsaName, raw_pk: bytes) -> str: ...
+def slh_dsa_public_to_spki_pem(algorithm: str, raw_pk: bytes) -> str: ...
 def slh_dsa_public_from_spki_pem(
-    pem: str, *, policy: PolicyName = "cryptrec_category3_plus"
+    pem: str, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def slh_dsa_private_to_pkcs8_pem(algorithm: SlhDsaName, raw_sk: bytes) -> str: ...
+def slh_dsa_public_to_spki_der(algorithm: str, raw_pk: bytes) -> bytes: ...
+def slh_dsa_public_from_spki_der(
+    der: bytes, *, policy: str = "cryptrec_category3_plus"
+) -> tuple[str, bytes]: ...
+def slh_dsa_private_to_pkcs8_pem(algorithm: str, raw_sk: bytes) -> str: ...
 def slh_dsa_private_from_pkcs8_pem(
-    pem: str, *, policy: PolicyName = "cryptrec_category3_plus"
+    pem: str, *, policy: str = "cryptrec_category3_plus"
+) -> tuple[str, bytes]: ...
+def slh_dsa_private_to_pkcs8_der(algorithm: str, raw_sk: bytes) -> bytes: ...
+def slh_dsa_private_from_pkcs8_der(
+    der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
 
+@final
 class MlKem512:
     EK_LEN: Final[int]
     DK_LEN: Final[int]
@@ -80,6 +166,7 @@ class MlKem512:
     @staticmethod
     def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]: ...
 
+@final
 class MlKem768:
     EK_LEN: Final[int]
     DK_LEN: Final[int]
@@ -102,6 +189,7 @@ class MlKem768:
     @staticmethod
     def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]: ...
 
+@final
 class MlKem1024:
     EK_LEN: Final[int]
     DK_LEN: Final[int]
@@ -124,6 +212,7 @@ class MlKem1024:
     @staticmethod
     def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]: ...
 
+@final
 class XWing:
     EK_LEN: Final[int]
     DK_LEN: Final[int]
@@ -144,12 +233,29 @@ class XWing:
     @staticmethod
     def encaps_derand(ek: bytes, eseed: bytes) -> tuple[bytes, bytes]: ...
 
+@final
+class MlDsaMuHasher:
+    MU_LEN: Final[int]
+
+    @staticmethod
+    def from_verifying_key(
+        algorithm: str, pk: bytes, *, ctx: bytes | None = None
+    ) -> MlDsaMuHasher: ...
+    @staticmethod
+    def from_signing_key(
+        algorithm: str, sk: bytes, *, ctx: bytes | None = None
+    ) -> MlDsaMuHasher: ...
+    def update(self, chunk: bytes) -> None: ...
+    def finalize(self) -> bytes: ...
+
+@final
 class MlDsa44:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
     SIG_LEN: Final[int]
     SEED_LEN: Final[int]
     MAX_CTX_LEN: Final[int]
+    MU_LEN: Final[int]
 
     @staticmethod
     def keygen() -> tuple[bytes, bytes]: ...
@@ -161,13 +267,25 @@ class MlDsa44:
     def sign_deterministic(sk: bytes, msg: bytes, *, ctx: bytes | None = None) -> bytes: ...
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
+    @staticmethod
+    def mu_hasher(pk: bytes, *, ctx: bytes | None = None) -> MlDsaMuHasher: ...
+    @staticmethod
+    def mu_hasher_from_sk(sk: bytes, *, ctx: bytes | None = None) -> MlDsaMuHasher: ...
+    @staticmethod
+    def sign_mu(sk: bytes, mu: bytes) -> bytes: ...
+    @staticmethod
+    def sign_mu_deterministic(sk: bytes, mu: bytes) -> bytes: ...
+    @staticmethod
+    def verify_mu(pk: bytes, mu: bytes, sig: bytes) -> None: ...
 
+@final
 class MlDsa65:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
     SIG_LEN: Final[int]
     SEED_LEN: Final[int]
     MAX_CTX_LEN: Final[int]
+    MU_LEN: Final[int]
 
     @staticmethod
     def keygen() -> tuple[bytes, bytes]: ...
@@ -179,13 +297,25 @@ class MlDsa65:
     def sign_deterministic(sk: bytes, msg: bytes, *, ctx: bytes | None = None) -> bytes: ...
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
+    @staticmethod
+    def mu_hasher(pk: bytes, *, ctx: bytes | None = None) -> MlDsaMuHasher: ...
+    @staticmethod
+    def mu_hasher_from_sk(sk: bytes, *, ctx: bytes | None = None) -> MlDsaMuHasher: ...
+    @staticmethod
+    def sign_mu(sk: bytes, mu: bytes) -> bytes: ...
+    @staticmethod
+    def sign_mu_deterministic(sk: bytes, mu: bytes) -> bytes: ...
+    @staticmethod
+    def verify_mu(pk: bytes, mu: bytes, sig: bytes) -> None: ...
 
+@final
 class MlDsa87:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
     SIG_LEN: Final[int]
     SEED_LEN: Final[int]
     MAX_CTX_LEN: Final[int]
+    MU_LEN: Final[int]
 
     @staticmethod
     def keygen() -> tuple[bytes, bytes]: ...
@@ -197,7 +327,18 @@ class MlDsa87:
     def sign_deterministic(sk: bytes, msg: bytes, *, ctx: bytes | None = None) -> bytes: ...
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
+    @staticmethod
+    def mu_hasher(pk: bytes, *, ctx: bytes | None = None) -> MlDsaMuHasher: ...
+    @staticmethod
+    def mu_hasher_from_sk(sk: bytes, *, ctx: bytes | None = None) -> MlDsaMuHasher: ...
+    @staticmethod
+    def sign_mu(sk: bytes, mu: bytes) -> bytes: ...
+    @staticmethod
+    def sign_mu_deterministic(sk: bytes, mu: bytes) -> bytes: ...
+    @staticmethod
+    def verify_mu(pk: bytes, mu: bytes, sig: bytes) -> None: ...
 
+@final
 class MlDsa65Ed25519:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -215,6 +356,7 @@ class MlDsa65Ed25519:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class SlhDsaShake128s:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -230,6 +372,7 @@ class SlhDsaShake128s:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class SlhDsaShake128f:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -245,6 +388,7 @@ class SlhDsaShake128f:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class SlhDsaShake192s:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -260,6 +404,7 @@ class SlhDsaShake192s:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class SlhDsaShake192f:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -275,6 +420,7 @@ class SlhDsaShake192f:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class SlhDsaShake256s:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -290,6 +436,7 @@ class SlhDsaShake256s:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class SlhDsaShake256f:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
@@ -305,11 +452,12 @@ class SlhDsaShake256f:
     @staticmethod
     def verify(pk: bytes, msg: bytes, sig: bytes, *, ctx: bytes | None = None) -> None: ...
 
+@final
 class Envelope:
     @staticmethod
     def generate_keypair(
-        algorithm: KemName = "x-wing",
-        policy: PolicyName = "cryptrec_category3_plus",
+        algorithm: str = "x-wing",
+        policy: str = "cryptrec_category3_plus",
     ) -> tuple[bytes, bytes]: ...
     @staticmethod
     def seal(
@@ -317,8 +465,8 @@ class Envelope:
         plaintext: bytes,
         *,
         aad: bytes | None = None,
-        aead: AeadName = "aes-256-gcm",
-        policy: PolicyName = "cryptrec_category3_plus",
+        aead: str = "aes-256-gcm",
+        policy: str = "cryptrec_category3_plus",
     ) -> bytes: ...
     @staticmethod
     def open(
@@ -326,7 +474,7 @@ class Envelope:
         envelope: bytes,
         *,
         aad: bytes | None = None,
-        policy: PolicyName = "cryptrec_category3_plus",
+        policy: str = "cryptrec_category3_plus",
     ) -> bytes: ...
     @staticmethod
     def open_with_keyring(
@@ -334,7 +482,98 @@ class Envelope:
         envelope: bytes,
         *,
         aad: bytes | None = None,
-        policy: PolicyName = "cryptrec_category3_plus",
+        policy: str = "cryptrec_category3_plus",
     ) -> bytes: ...
     @staticmethod
     def inspect(envelope: bytes) -> tuple[str, str, int]: ...
+
+@final
+class AgileKem:
+    @staticmethod
+    def generate_keypair(
+        algorithm: str = "x-wing",
+        policy: str = "cryptrec_category3_plus",
+    ) -> tuple[bytes, bytes]: ...
+    @staticmethod
+    def encaps(
+        public_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> tuple[bytes, bytes]: ...
+    @staticmethod
+    def decaps(
+        secret_key: bytes,
+        ciphertext: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def inspect_public_key(
+        public_key: bytes,
+        *,
+        policy: str = "permissive",
+    ) -> str: ...
+    @staticmethod
+    def public_from_raw(
+        algorithm: str,
+        raw_ek: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def secret_from_raw(
+        algorithm: str,
+        raw_dk: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+
+@final
+class AgileSignature:
+    @staticmethod
+    def generate_keypair(
+        algorithm: str = "ml-dsa-65",
+        policy: str = "cryptrec_category3_plus",
+    ) -> tuple[bytes, bytes]: ...
+    @staticmethod
+    def sign(
+        signing_key: bytes,
+        msg: bytes,
+        *,
+        ctx: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def sign_deterministic(
+        signing_key: bytes,
+        msg: bytes,
+        *,
+        ctx: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def verify(
+        verifying_key: bytes,
+        msg: bytes,
+        signature: bytes,
+        *,
+        ctx: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> None: ...
+    @staticmethod
+    def verify_with_keyring(
+        verifying_keys: Sequence[bytes],
+        msg: bytes,
+        signature: bytes,
+        *,
+        ctx: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> str: ...
+    @staticmethod
+    def inspect_verifying_key(
+        verifying_key: bytes,
+        *,
+        policy: str = "permissive",
+    ) -> str: ...
+    @staticmethod
+    def inspect_signature(signature: bytes) -> str: ...

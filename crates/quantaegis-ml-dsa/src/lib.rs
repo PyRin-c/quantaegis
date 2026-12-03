@@ -40,6 +40,55 @@ use core::fmt;
 use quantaegis_core::{
     CryptoRng, Error, Result, SecretBytes, Signature as SignatureTrait, Zeroize,
 };
+use quantaegis_sha3::Shake256;
+
+/// Streaming FIPS 204 External-mu (`mu = SHAKE256(tr || 0x00 || len(ctx) || ctx || M, 64)`)
+/// hasher for large messages, file streams, and HSM pre-hashing workflows.
+///
+/// Matches the Pure ML-DSA message representative `mu` bit-for-bit regardless of how the
+/// input message is chunked across [`MuHasher::update`] calls.
+pub struct MuHasher {
+    xof: Shake256,
+}
+
+impl MuHasher {
+    /// Initializes a streaming External-mu hasher from a 64-byte public key hash `tr`
+    /// and domain-separation context `ctx` (`|ctx| <= 255`).
+    pub fn new(tr: &[u8; params::TR_LEN], ctx: &[u8]) -> Result<Self> {
+        if ctx.len() > MAX_CTX_LEN {
+            return Err(Error::InvalidLength {
+                expected: MAX_CTX_LEN,
+                actual: ctx.len(),
+            });
+        }
+        let mut xof = Shake256::new();
+        xof.update(tr);
+        #[allow(clippy::cast_possible_truncation)]
+        let prefix = [0x00u8, ctx.len() as u8];
+        xof.update(&prefix);
+        xof.update(ctx);
+        Ok(Self { xof })
+    }
+
+    /// Absorbs the next message chunk into the streaming SHAKE256 sponge.
+    #[inline]
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.xof.update(chunk);
+    }
+
+    /// Finalizes the stream and returns the 64-byte FIPS 204 message representative `mu`.
+    pub fn finalize(self) -> [u8; MU_LEN] {
+        let mut mu = [0u8; MU_LEN];
+        self.xof.finalize_xof().squeeze(&mut mu);
+        mu
+    }
+}
+
+impl fmt::Debug for MuHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MuHasher(..)")
+    }
+}
 
 /// Defines a concrete FIPS 204 ML-DSA parameter set module and marker struct.
 macro_rules! define_ml_dsa_variant {
@@ -101,6 +150,16 @@ macro_rules! define_ml_dsa_variant {
                 /// Returns the 64-byte FIPS 204 public key hash `tr = SHAKE256(pk, 64)`.
                 pub fn tr(&self) -> [u8; 64] {
                     crate::mldsa::compute_tr(&self.bytes)
+                }
+
+                /// Creates a streaming [`MuHasher`] bound to this verifying key and `ctx`.
+                pub fn mu_hasher(&self, ctx: &[u8]) -> Result<MuHasher> {
+                    MuHasher::new(&self.tr(), ctx)
+                }
+
+                /// Verifies `sig` against a precomputed 64-byte External-mu representative `mu`.
+                pub fn verify_mu(&self, mu: &[u8; MU_LEN], sig: &Signature) -> Result<()> {
+                    hazmat::verify_mu_internal(self, mu, sig)
                 }
 
                 /// Verifies `sig` over `msg` and domain-separation context `ctx` (`|ctx| <= 255`).
@@ -168,6 +227,30 @@ macro_rules! define_ml_dsa_variant {
                 /// Returns the 64-byte public key hash `tr` stored inside this signing key.
                 pub fn tr(&self) -> [u8; 64] {
                     crate::mldsa::sk_tr(self.bytes.expose_secret())
+                }
+
+                /// Creates a streaming [`MuHasher`] bound to this signing key's public key hash `tr` and `ctx`.
+                pub fn mu_hasher(&self, ctx: &[u8]) -> Result<MuHasher> {
+                    MuHasher::new(&self.tr(), ctx)
+                }
+
+                /// Signs a precomputed 64-byte External-mu `mu` in hedged mode (fresh randomness).
+                pub fn sign_mu<R: CryptoRng + ?Sized>(
+                    &self,
+                    mu: &[u8; MU_LEN],
+                    rng: &mut R,
+                ) -> Result<Signature> {
+                    let mut rnd = [0u8; RND_LEN];
+                    rng.try_fill_bytes(&mut rnd)?;
+                    let res = hazmat::sign_mu_internal(self, mu, &rnd);
+                    rnd.zeroize();
+                    res
+                }
+
+                /// Signs a precomputed 64-byte External-mu `mu` in deterministic mode (`rnd = [0; 32]`).
+                pub fn sign_mu_deterministic(&self, mu: &[u8; MU_LEN]) -> Result<Signature> {
+                    let rnd = [0u8; RND_LEN];
+                    hazmat::sign_mu_internal(self, mu, &rnd)
                 }
 
                 /// Signs `msg` with context `ctx` using fresh OS/CSPRNG randomness (hedged mode,
@@ -387,6 +470,32 @@ macro_rules! define_ml_dsa_variant {
             ) -> Result<$mod_name::Signature> {
                 sk.sign_deterministic(msg, ctx)
             }
+
+            /// Signs a precomputed 64-byte External-mu `mu` in hedged mode.
+            pub fn sign_mu<R: CryptoRng + ?Sized>(
+                sk: &$mod_name::SigningKey,
+                mu: &[u8; MU_LEN],
+                rng: &mut R,
+            ) -> Result<$mod_name::Signature> {
+                sk.sign_mu(mu, rng)
+            }
+
+            /// Signs a precomputed 64-byte External-mu `mu` in deterministic mode (`rnd = [0; 32]`).
+            pub fn sign_mu_deterministic(
+                sk: &$mod_name::SigningKey,
+                mu: &[u8; MU_LEN],
+            ) -> Result<$mod_name::Signature> {
+                sk.sign_mu_deterministic(mu)
+            }
+
+            /// Verifies `sig` against a precomputed 64-byte External-mu `mu`.
+            pub fn verify_mu(
+                vk: &$mod_name::VerifyingKey,
+                mu: &[u8; MU_LEN],
+                sig: &$mod_name::Signature,
+            ) -> Result<()> {
+                vk.verify_mu(mu, sig)
+            }
         }
 
         impl SignatureTrait for $struct_name {
@@ -447,4 +556,46 @@ define_ml_dsa_variant! {
     params_mod: p87,
     doc_name: "ML-DSA-87",
     sec_cat: "5"
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod streaming_mu_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_mu_hasher_matches_oneshot_pure_ml_dsa() {
+        let seed = [0x42u8; SEED_LEN];
+        let (vk, sk) = MlDsa65::from_seed(&seed);
+        let msg = [0xABu8; 777];
+        let ctx = b"stream-ctx";
+
+        let mut signer_hasher = sk.mu_hasher(ctx).expect("valid ctx");
+        signer_hasher.update(&msg[..1]);
+        signer_hasher.update(&msg[1..137]);
+        signer_hasher.update(&msg[137..500]);
+        signer_hasher.update(&msg[500..]);
+        let signer_mu = signer_hasher.finalize();
+
+        let mut verifier_hasher = vk.mu_hasher(ctx).expect("valid ctx");
+        verifier_hasher.update(&msg[..333]);
+        verifier_hasher.update(&msg[333..]);
+        let verifier_mu = verifier_hasher.finalize();
+        assert_eq!(signer_mu, verifier_mu);
+
+        let sig_oneshot = MlDsa65::sign_deterministic(&sk, &msg, ctx).expect("oneshot sign");
+        let sig_mu = MlDsa65::sign_mu_deterministic(&sk, &signer_mu).expect("mu sign");
+        assert_eq!(sig_oneshot, sig_mu);
+
+        assert!(MlDsa65::verify(&vk, &msg, ctx, &sig_mu).is_ok());
+        assert!(MlDsa65::verify_mu(&vk, &verifier_mu, &sig_oneshot).is_ok());
+
+        let mut bad_mu = verifier_mu;
+        bad_mu[0] ^= 0x01;
+        assert_eq!(
+            MlDsa65::verify_mu(&vk, &bad_mu, &sig_oneshot),
+            Err(Error::InvalidSignature)
+        );
+        assert!(vk.mu_hasher(&[0u8; 256]).is_err());
+    }
 }

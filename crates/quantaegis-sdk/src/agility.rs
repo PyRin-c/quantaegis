@@ -89,7 +89,7 @@ impl AgilePublicKey {
     }
 
     /// Encapsulates a fresh `(kem_ciphertext, shared_secret)` using the OS CSPRNG.
-    pub(crate) fn encaps(&self, policy: SecurityPolicy) -> Result<(Vec<u8>, SharedSecret)> {
+    pub fn encaps(&self, policy: SecurityPolicy) -> Result<(Vec<u8>, SharedSecret)> {
         policy.validate_kem(self.algorithm)?;
         let mut rng = OsRng;
         match &self.inner {
@@ -197,7 +197,7 @@ impl AgileSecretKey {
     }
 
     /// Decapsulates raw `kem_ct` bytes under `policy`.
-    pub(crate) fn decaps(&self, policy: SecurityPolicy, kem_ct: &[u8]) -> Result<SharedSecret> {
+    pub fn decaps(&self, policy: SecurityPolicy, kem_ct: &[u8]) -> Result<SharedSecret> {
         policy.validate_kem(self.algorithm)?;
         match &self.inner {
             SecretInner::MlKem512(dk) => {

@@ -57,6 +57,7 @@ Security = "https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md"
 dev = [
     "cffi>=1.17",
     "maturin>=1.8,<2.0",
+    "mypy>=1.14",
     "pytest>=8.0",
 ]
 

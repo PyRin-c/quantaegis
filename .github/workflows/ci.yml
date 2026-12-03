@@ -108,8 +108,11 @@ jobs:
           allow-prereleases: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install maturin, pytest, and cffi
+      - name: Install maturin, pytest, cffi, and mypy
         run: python -m pip install --upgrade pip maturin pytest cffi
+      - name: Install mypy on CPython targets
+        if: "!startsWith(matrix.python, 'pypy')"
+        run: python -m pip install mypy
       - name: Build C ABI shared library for cross-binding tests
         run: cargo build -p quantaegis-ffi --release
       - name: Build and install PyO3 wheel via maturin
@@ -119,6 +122,11 @@ jobs:
           python -m pip install --force-reinstall dist/*.whl
       - name: Run Python + C ABI pytest suite
         run: pytest -v
+      - name: Verify PEP 561 type stubs with mypy --strict & stubtest
+        if: "!startsWith(matrix.python, 'pypy')"
+        run: |
+          mypy --strict python/quantaegis
+          python -m mypy.stubtest quantaegis._native
 
   wasm:
     name: WebAssembly (wasm32 + Node.js)
@@ -155,6 +163,8 @@ jobs:
         run: |
           cargo run --release -p xtask -- sbom
           git diff --exit-code THIRD_PARTY_NOTICES.txt
+      - name: Enforce deny.toml supply-chain policy (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
 
   no-std:
     name: no_std Check
