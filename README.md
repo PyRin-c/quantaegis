@@ -117,8 +117,8 @@ ct, ss_sender = MlKem768.encaps(ek)
 assert MlKem768.decaps(dk, ct) == ss_sender
 
 pk, sk = MlDsa65.keygen()
-sig = MlDsa65.sign(sk, b"release-artifact", b"v1")
-MlDsa65.verify(pk, b"release-artifact", sig, b"v1")
+sig = MlDsa65.sign(sk, b"release-artifact", ctx=b"v1")
+MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 ```
 
 ### WebAssembly (`crates/quantaegis-wasm` + `wasm/`)

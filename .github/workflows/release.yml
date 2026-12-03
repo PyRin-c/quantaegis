@@ -1,0 +1,387 @@
+name: Release (PyPI Wheels, sdist, SBOM & Trusted Publishing)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: "Where to publish artifacts (use 'none' for a dry-run matrix build)"
+        type: choice
+        default: "none"
+        options:
+          - none
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Linux manylinux (x86_64 + aarch64): cp310-abi3 + 3.13t/3.14t/3.15t + PyPy
+  # ---------------------------------------------------------------------------
+  linux-manylinux:
+    name: Linux manylinux (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build manylinux wheels (cp310-abi3, 3.13t/3.14t, PyPy)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --find-interpreter
+          sccache: "true"
+          manylinux: auto
+      - name: Build manylinux abi3t-py315 wheel (Python 3.15t+ free-threaded)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --no-default-features --features extension-module,abi3t-py315
+          sccache: "true"
+          manylinux: auto
+      - name: Upload manylinux wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-manylinux-${{ matrix.target }}
+          path: dist/*.whl
+
+  # ---------------------------------------------------------------------------
+  # 2. Linux musllinux / Alpine (x86_64 + aarch64)
+  # ---------------------------------------------------------------------------
+  linux-musllinux:
+    name: Linux musllinux (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build musllinux_1_2 wheels (Alpine Linux cp310-abi3 + free-threaded)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --find-interpreter
+          sccache: "true"
+          manylinux: musllinux_1_2
+      - name: Build musllinux_1_2 abi3t-py315 wheel (Alpine Python 3.15t+)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --no-default-features --features extension-module,abi3t-py315
+          sccache: "true"
+          manylinux: musllinux_1_2
+      - name: Upload musllinux wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-musllinux-${{ matrix.target }}
+          path: dist/*.whl
+
+  # ---------------------------------------------------------------------------
+  # 3. macOS (Apple Silicon arm64 + Intel x86_64): abi3, 3.13t/3.14t/3.15t, PyPy
+  # ---------------------------------------------------------------------------
+  macos:
+    name: macOS (${{ matrix.target }} / Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64
+            python: "3.12"
+          - os: macos-latest
+            target: aarch64
+            python: "3.13t"
+          - os: macos-latest
+            target: aarch64
+            python: "3.14t"
+          - os: macos-latest
+            target: aarch64
+            python: "3.15t"
+          - os: macos-latest
+            target: aarch64
+            python: "pypy-3.10"
+          - os: macos-latest
+            target: aarch64
+            python: "pypy-3.11"
+          - os: macos-15-intel
+            target: x86_64
+            python: "3.12"
+          - os: macos-15-intel
+            target: x86_64
+            python: "3.13t"
+          - os: macos-15-intel
+            target: x86_64
+            python: "3.14t"
+          - os: macos-15-intel
+            target: x86_64
+            python: "3.15t"
+          - os: macos-15-intel
+            target: x86_64
+            python: "pypy-3.10"
+          - os: macos-15-intel
+            target: x86_64
+            python: "pypy-3.11"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build macOS wheel (default / cp310-abi3 / 3.13t / 3.14t / PyPy)
+        if: matrix.python != '3.15t'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python
+          sccache: "true"
+      - name: Build macOS abi3t-py315 wheel (Python 3.15t+)
+        if: matrix.python == '3.15t'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python --no-default-features --features extension-module,abi3t-py315
+          sccache: "true"
+      - name: Smoke-test macOS wheel
+        run: |
+          python -m pip install --upgrade pip pytest cffi
+          python -m pip install --force-reinstall dist/*.whl
+          pytest -v -k "not test_c_abi"
+      - name: Upload macOS wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}-${{ matrix.python }}
+          path: dist/*.whl
+
+  # ---------------------------------------------------------------------------
+  # 4. Windows (win_amd64 + win_arm64): abi3, 3.13t/3.14t/3.15t, PyPy (x64)
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows (${{ matrix.target }} / Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x64
+            python: "3.12"
+          - os: windows-latest
+            target: x64
+            python: "3.13t"
+          - os: windows-latest
+            target: x64
+            python: "3.14t"
+          - os: windows-latest
+            target: x64
+            python: "3.15t"
+          - os: windows-latest
+            target: x64
+            python: "pypy-3.10"
+          - os: windows-latest
+            target: x64
+            python: "pypy-3.11"
+          - os: windows-11-arm
+            target: aarch64
+            python: "3.12"
+          - os: windows-11-arm
+            target: aarch64
+            python: "3.13t"
+          - os: windows-11-arm
+            target: aarch64
+            python: "3.14t"
+          - os: windows-11-arm
+            target: aarch64
+            python: "3.15t"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows wheel (default / cp310-abi3 / 3.13t / 3.14t / PyPy)
+        if: matrix.python != '3.15t'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python
+          sccache: "true"
+      - name: Build Windows abi3t-py315 wheel (Python 3.15t+)
+        if: matrix.python == '3.15t'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python --no-default-features --features extension-module,abi3t-py315
+          sccache: "true"
+      - name: Smoke-test Windows wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pytest cffi
+          $whl = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          python -m pip install --force-reinstall $whl
+          pytest -v -k "not test_c_abi"
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-${{ matrix.target }}-${{ matrix.python }}
+          path: dist/*.whl
+
+  # ---------------------------------------------------------------------------
+  # 5. Source Distribution (sdist) + Clean Source-Build Verification + SBOM
+  # ---------------------------------------------------------------------------
+  sdist-and-sbom:
+    name: Build sdist, Verify Source Build & Generate SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate CycloneDX 1.5 SBOM & verify THIRD_PARTY_NOTICES.txt is synced
+        run: |
+          cargo run --release -p xtask -- sbom
+          git diff --exit-code THIRD_PARTY_NOTICES.txt
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Verify sdist builds and passes pytest in clean venv
+        run: |
+          python -m pip install --upgrade pip maturin pytest
+          python -m pip install --no-binary quantaegis dist/*.tar.gz
+          pytest -v -k "not test_c_abi"
+      - name: Upload sdist and SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist-and-sbom
+          path: |
+            dist/*.tar.gz
+            target/sbom/quantaegis-workspace.cdx.json
+            THIRD_PARTY_NOTICES.txt
+
+  # ---------------------------------------------------------------------------
+  # 6. Collect All Distributions, Run Strict Twine Metadata Check & Checksums
+  # ---------------------------------------------------------------------------
+  verify-distributions:
+    name: Verify All Distributions (twine check + SHA-256)
+    needs: [linux-manylinux, linux-musllinux, macos, windows, sdist-and-sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+      - name: Gather distributions and verify with twine check --strict
+        run: |
+          mkdir -p dist sbom
+          find all-artifacts -name '*.whl' -o -name '*.tar.gz' | xargs -I{} cp {} dist/
+          cp all-artifacts/sdist-and-sbom/quantaegis-workspace.cdx.json sbom/
+          cp all-artifacts/sdist-and-sbom/THIRD_PARTY_NOTICES.txt sbom/
+          ls -lh dist/
+          python -m pip install --upgrade pip twine
+          twine check --strict dist/*
+          (cd dist && sha256sum * > ../sbom/SHA256SUMS.txt)
+          cat sbom/SHA256SUMS.txt
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: |
+            dist/
+            sbom/
+
+  # ---------------------------------------------------------------------------
+  # 7A. Publish to TestPyPI (OIDC Trusted Publishing + PEP 740 Attestations)
+  # ---------------------------------------------------------------------------
+  publish-testpypi:
+    name: Publish to TestPyPI (OIDC + PEP 740)
+    needs: [verify-distributions]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/quantaegis
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: bundle
+      - name: Publish to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: bundle/dist/
+
+  # ---------------------------------------------------------------------------
+  # 7B. Publish to PyPI (OIDC Trusted Publishing + PEP 740 Attestations)
+  # ---------------------------------------------------------------------------
+  publish-pypi:
+    name: Publish to PyPI (OIDC + PEP 740)
+    needs: [verify-distributions]
+    if: >
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/quantaegis
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: bundle
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: bundle/dist/
+
+  # ---------------------------------------------------------------------------
+  # 8. Attach SBOM, Third-Party Notices & SHA-256 Checksums to GitHub Release
+  # ---------------------------------------------------------------------------
+  github-release:
+    name: Create GitHub Release with SBOM & Checksums
+    needs: [publish-pypi]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release-bundle
+          path: bundle
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') || contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
+          files: |
+            bundle/sbom/quantaegis-workspace.cdx.json
+            bundle/sbom/THIRD_PARTY_NOTICES.txt
+            bundle/sbom/SHA256SUMS.txt

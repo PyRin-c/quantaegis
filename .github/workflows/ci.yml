@@ -34,7 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy -p xtask --all-targets -- -D warnings
-      - run: cargo clippy -p quantaegis-python --features extension-module -- -D warnings
+      - run: cargo clippy -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
       - run: cargo clippy -p quantaegis-wasm --all-targets -- -D warnings
       - run: cargo clippy -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
 
@@ -76,17 +76,36 @@ jobs:
           ./target/release/quantaegis_smoke
 
   python:
-    name: Python PyO3 + maturin (${{ matrix.os }})
+    name: Python PyO3 + maturin (${{ matrix.os }} / ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.14t"
+          - os: ubuntu-latest
+            python: "3.15"
+          - os: ubuntu-latest
+            python: "pypy-3.11"
+          - os: windows-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.14t"
+          - os: macos-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.14t"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install maturin, pytest, and cffi
@@ -94,6 +113,7 @@ jobs:
       - name: Build C ABI shared library for cross-binding tests
         run: cargo build -p quantaegis-ffi --release
       - name: Build and install PyO3 wheel via maturin
+        shell: bash
         run: |
           maturin build --release --out dist
           python -m pip install --force-reinstall dist/*.whl
@@ -131,8 +151,10 @@ jobs:
         run: cargo run --release -p xtask -- asm-audit
       - name: Live bidirectional interop against Go stdlib (crypto/mlkem & crypto/mldsa)
         run: cargo run --release -p xtask -- interop
-      - name: Supply-chain gate & reproducible CycloneDX 1.5 SBOM
-        run: cargo run --release -p xtask -- sbom
+      - name: Supply-chain gate, CycloneDX 1.5 SBOM & THIRD_PARTY_NOTICES check
+        run: |
+          cargo run --release -p xtask -- sbom
+          git diff --exit-code THIRD_PARTY_NOTICES.txt
 
   no-std:
     name: no_std Check

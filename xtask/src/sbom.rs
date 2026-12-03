@@ -763,6 +763,35 @@ pub(crate) fn run() -> Result<(), String> {
     fs::write(&out_path, sbom.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
 
+    // Emit deterministic THIRD_PARTY_NOTICES.txt bundled into PyPI wheels and sdists.
+    let mut notices = String::with_capacity(8 * 1024);
+    notices.push_str("QuantAegis - Third-Party Software Notices\n");
+    notices.push_str("=========================================\n\n");
+    notices.push_str(
+        "QuantAegis itself is licensed under the Apache License, Version 2.0 (see LICENSE).\n",
+    );
+    notices.push_str(
+        "Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-ml-kem,\n",
+    );
+    notices.push_str(
+        "quantaegis-ml-dsa, quantaegis-slh-dsa) have ZERO third-party runtime dependencies.\n\n",
+    );
+    notices.push_str(
+        "Layer 2/3 crates and compiled Python wheels incorporate the following open-source\n",
+    );
+    notices
+        .push_str("Rust crates from crates.io (generated deterministically by `xtask sbom`):\n\n");
+    for pkg in pkg_list.iter().filter(|p| !p.is_workspace) {
+        let _ = writeln!(
+            notices,
+            "- {} {} | License: {} | https://crates.io/crates/{}/{}",
+            pkg.name, pkg.version, pkg.license, pkg.name, pkg.version
+        );
+    }
+    let notices_path = PathBuf::from("THIRD_PARTY_NOTICES.txt");
+    fs::write(&notices_path, notices.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", notices_path.display()))?;
+
     let digest = Sha3_256::digest(sbom.as_bytes());
     let mut digest_hex = String::with_capacity(64);
     for b in digest {
@@ -787,5 +816,9 @@ pub(crate) fn run() -> Result<(), String> {
         sbom.len()
     );
     println!("         SHA3-256: {digest_hex}");
+    println!(
+        "  [PASS] Generated wheel/sdist notices: {} ({ext_count} third-party crates)",
+        notices_path.display()
+    );
     Ok(())
 }

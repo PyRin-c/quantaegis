@@ -2,10 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import sys
+import sysconfig
 import pytest
 
 import quantaegis
-from quantaegis import MlKem512, MlKem768, MlKem1024, QuantAegisError
+from quantaegis import MlDsa65, MlKem512, MlKem768, MlKem1024, QuantAegisError, XWing
 
 
 @pytest.mark.parametrize(
@@ -135,13 +137,31 @@ def test_fips_202_sha3_and_shake_match_hashlib() -> None:
         assert quantaegis.shake256(msg, 200) == hashlib.shake_256(msg).digest(200)
 
 
-def test_multithreaded_gil_release() -> None:
-    def worker(_: int) -> bool:
+def test_multithreaded_gil_release_and_free_threading() -> None:
+    # On free-threaded CPython (3.13t / 3.14t / 3.15t), importing `quantaegis`
+    # must NOT re-enable the GIL (PyO3 `#[pymodule(gil_used = false)]`).
+    if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
+        is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+        assert callable(is_gil_enabled)
+        assert is_gil_enabled() is False
+
+    def worker(idx: int) -> bool:
         ek, dk = MlKem768.keygen()
         ct, ss1 = MlKem768.encaps(ek)
-        ss2 = MlKem768.decaps(dk, ct)
-        return ss1 == ss2
+        if MlKem768.decaps(dk, ct) != ss1:
+            return False
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(worker, range(16)))
+        x_ek, x_dk = XWing.keygen()
+        x_ct, x_ss1 = XWing.encaps(x_ek)
+        if XWing.decaps(x_dk, x_ct) != x_ss1:
+            return False
+
+        pk, sk = MlDsa65.keygen()
+        msg = f"thread-worker-{idx}".encode()
+        sig = MlDsa65.sign(sk, msg, ctx=b"mt")
+        MlDsa65.verify(pk, msg, sig, ctx=b"mt")
+        return True
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(24)))
     assert all(results)
