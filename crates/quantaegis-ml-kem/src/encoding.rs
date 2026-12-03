@@ -302,8 +302,8 @@ mod tests {
     #[test]
     fn byte_encode_decode_12_and_modulus_check() {
         let mut poly = Poly::zero();
-        for i in 0..N {
-            poly.coeffs[i] = ((i * 13 + 7) % (Q as usize)) as u16;
+        for (i, coeff) in poly.coeffs.iter_mut().enumerate() {
+            *coeff = ((i * 13 + 7) % (Q as usize)) as u16;
         }
         let mut buf = [0u8; 384];
         byte_encode_12(&poly, &mut buf);
@@ -328,8 +328,8 @@ mod tests {
     #[test]
     fn specialized_compressed_codecs_match_bit_reference() {
         let mut poly = Poly::zero();
-        for i in 0..N {
-            poly.coeffs[i] = ((i * 59 + 123) % (Q as usize)) as u16;
+        for (i, coeff) in poly.coeffs.iter_mut().enumerate() {
+            *coeff = ((i * 59 + 123) % (Q as usize)) as u16;
         }
 
         macro_rules! verify_d {

@@ -118,14 +118,14 @@ mod tests {
     fn ref_cbd(bytes: &[u8], eta: usize) -> Poly {
         let bit = |idx: usize| -> u16 { u16::from((bytes[idx / 8] >> (idx % 8)) & 1) };
         let mut poly = Poly::zero();
-        for i in 0..N {
+        for (i, coeff) in poly.coeffs.iter_mut().enumerate() {
             let mut x = 0u16;
             let mut y = 0u16;
             for j in 0..eta {
                 x += bit(2 * i * eta + j);
                 y += bit(2 * i * eta + eta + j);
             }
-            poly.coeffs[i] = sub_mod(x, y);
+            *coeff = sub_mod(x, y);
         }
         poly
     }

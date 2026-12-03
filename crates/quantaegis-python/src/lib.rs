@@ -1719,8 +1719,8 @@ fn slh_dsa_private_from_pkcs8_der(
 }
 
 /// Native Rust extension module `quantaegis._native` (free-threaded / no-GIL safe).
-#[pymodule(gil_used = false)]
-fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_native", gil_used = false)]
+fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Exception hierarchy
     m.add("QuantAegisError", py.get_type::<QuantAegisError>())?;

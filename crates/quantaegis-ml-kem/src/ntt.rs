@@ -206,8 +206,8 @@ mod tests {
     #[test]
     fn ntt_intt_roundtrip() {
         let mut f = Poly::zero();
-        for i in 0..N {
-            f.coeffs[i] = ((i * 73 + 19) % (Q as usize)) as u16;
+        for (i, coeff) in f.coeffs.iter_mut().enumerate() {
+            *coeff = ((i * 73 + 19) % (Q as usize)) as u16;
         }
         let orig = f.clone();
         ntt(&mut f);

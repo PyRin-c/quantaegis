@@ -117,9 +117,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 3. macOS (Apple Silicon arm64 + Intel x86_64): cp310-abi3, 3.14t, 3.15t abi3t, PyPy 3.11
+  #    Consolidated to 2 runners to stay well under GitHub macOS concurrency limits & share target/
   # ---------------------------------------------------------------------------
   macos:
-    name: macOS (${{ matrix.target }} / Python ${{ matrix.python }})
+    name: macOS (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -127,65 +128,95 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64
-            python: "3.12"
-          - os: macos-latest
-            target: aarch64
-            python: "3.14t"
-          - os: macos-latest
-            target: aarch64
-            python: "3.15t"
-          - os: macos-latest
-            target: aarch64
-            python: "pypy-3.11"
           - os: macos-15-intel
             target: x86_64
-            python: "3.12"
-          - os: macos-15-intel
-            target: x86_64
-            python: "3.14t"
-          - os: macos-15-intel
-            target: x86_64
-            python: "3.15t"
-          - os: macos-15-intel
-            target: x86_64
-            python: "pypy-3.11"
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-          allow-prereleases: true
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build macOS wheel (cp310-abi3 / 3.14t / PyPy 3.11)
-        if: matrix.python != '3.15t'
+          python-version: "3.12"
+      - name: Build macOS cp310-abi3 wheel (CPython 3.10+)
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python
+          args: --release --out dist-312 -i python
           sccache: "true"
-      - name: Build macOS abi3t-py315 wheel (Python 3.15t+)
-        if: matrix.python == '3.15t'
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          args: --release --out dist -i python --no-default-features --features extension-module,abi3t-py315
-          sccache: "true"
-      - name: Smoke-test macOS wheel
+      - name: Smoke-test macOS cp310-abi3 wheel
         run: |
+          python -VV
           python -m pip install --upgrade pip pytest
-          python -m pip install --force-reinstall dist/*.whl
+          python -m pip install --force-reinstall dist-312/*.whl
           python -m pytest -v -k "not test_c_abi"
-      - name: Upload macOS wheel
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+      - name: Build macOS cp314t wheel (Python 3.14t free-threaded)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist-314t -i python
+          sccache: "true"
+      - name: Smoke-test macOS cp314t wheel
+        run: |
+          python -VV
+          python -m pip install --upgrade pip pytest
+          python -m pip install --force-reinstall dist-314t/*.whl
+          python -m pytest -v -k "not test_c_abi"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15t"
+          allow-prereleases: true
+      - name: Build macOS abi3t-py315 wheel (Python 3.15t+ free-threaded)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist-315t -i python --no-default-features --features extension-module,abi3t-py315
+          sccache: "true"
+      - name: Smoke-test macOS abi3t-py315 wheel
+        run: |
+          python -VV
+          python -m pip install --upgrade pip pytest
+          python -m pip install --force-reinstall dist-315t/*.whl
+          python -m pytest -v -k "not test_c_abi"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "pypy-3.11"
+      - name: Build macOS PyPy 3.11 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist-pypy311 -i python
+          sccache: "true"
+      - name: Smoke-test macOS PyPy 3.11 wheel
+        run: |
+          python -VV
+          python -m pip install --upgrade pip pytest
+          python -m pip install --force-reinstall dist-pypy311/*.whl
+          python -m pytest -v -k "not test_c_abi"
+
+      - name: Collect macOS wheels
+        run: |
+          mkdir -p dist
+          cp dist-*/*.whl dist/
+          ls -lh dist/
+      - name: Upload macOS wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.target }}-${{ matrix.python }}
+          name: wheels-macos-${{ matrix.target }}
           path: dist/*.whl
 
   # ---------------------------------------------------------------------------
   # 4. Windows (win_amd64 + win_arm64): cp310-abi3, 3.14t, 3.15t abi3t, PyPy 3.11 (x64)
+  #    Consolidated to 2 runners to share Cargo target/ and avoid VM startup overhead
   # ---------------------------------------------------------------------------
   windows:
-    name: Windows (${{ matrix.target }} / Python ${{ matrix.python }})
+    name: Windows (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -193,57 +224,101 @@ jobs:
         include:
           - os: windows-latest
             target: x64
-            python: "3.12"
-          - os: windows-latest
-            target: x64
-            python: "3.14t"
-          - os: windows-latest
-            target: x64
-            python: "3.15t"
-          - os: windows-latest
-            target: x64
-            python: "pypy-3.11"
+            build_pypy: true
           - os: windows-11-arm
             target: aarch64
-            python: "3.12"
-          - os: windows-11-arm
-            target: aarch64
-            python: "3.14t"
-          - os: windows-11-arm
-            target: aarch64
-            python: "3.15t"
+            build_pypy: false
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-          allow-prereleases: true
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows wheel (cp310-abi3 / 3.14t / PyPy 3.11)
-        if: matrix.python != '3.15t'
+          python-version: "3.12"
+      - name: Build Windows cp310-abi3 wheel (CPython 3.10+)
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python
+          args: --release --out dist-312 -i python
           sccache: "true"
-      - name: Build Windows abi3t-py315 wheel (Python 3.15t+)
-        if: matrix.python == '3.15t'
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          args: --release --out dist -i python --no-default-features --features extension-module,abi3t-py315
-          sccache: "true"
-      - name: Smoke-test Windows wheel
+      - name: Smoke-test Windows cp310-abi3 wheel
         shell: pwsh
         run: |
+          python -VV
           python -m pip install --upgrade pip pytest
-          $whl = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          $whl = (Get-ChildItem dist-312\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -m pytest -v -k "not test_c_abi"
-      - name: Upload Windows wheel
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+      - name: Build Windows cp314t wheel (Python 3.14t free-threaded)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist-314t -i python
+          sccache: "true"
+      - name: Smoke-test Windows cp314t wheel
+        shell: pwsh
+        run: |
+          python -VV
+          python -m pip install --upgrade pip pytest
+          $whl = (Get-ChildItem dist-314t\*.whl | Select-Object -First 1).FullName
+          python -m pip install --force-reinstall $whl
+          python -m pytest -v -k "not test_c_abi"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15t"
+          allow-prereleases: true
+      - name: Build Windows abi3t-py315 wheel (Python 3.15t+ free-threaded)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist-315t -i python --no-default-features --features extension-module,abi3t-py315
+          sccache: "true"
+      - name: Smoke-test Windows abi3t-py315 wheel
+        shell: pwsh
+        run: |
+          python -VV
+          python -m pip install --upgrade pip pytest
+          $whl = (Get-ChildItem dist-315t\*.whl | Select-Object -First 1).FullName
+          python -m pip install --force-reinstall $whl
+          python -m pytest -v -k "not test_c_abi"
+
+      - if: matrix.build_pypy
+        uses: actions/setup-python@v5
+        with:
+          python-version: "pypy-3.11"
+      - name: Build Windows PyPy 3.11 wheel
+        if: matrix.build_pypy
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist-pypy311 -i python
+          sccache: "true"
+      - name: Smoke-test Windows PyPy 3.11 wheel
+        if: matrix.build_pypy
+        shell: pwsh
+        run: |
+          python -VV
+          python -m pip install --upgrade pip pytest
+          $whl = (Get-ChildItem dist-pypy311\*.whl | Select-Object -First 1).FullName
+          python -m pip install --force-reinstall $whl
+          python -m pytest -v -k "not test_c_abi"
+
+      - name: Collect Windows wheels
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem dist-*\*.whl | Copy-Item -Destination dist\
+          Get-ChildItem dist\
+      - name: Upload Windows wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-windows-${{ matrix.target }}-${{ matrix.python }}
+          name: wheels-windows-${{ matrix.target }}
           path: dist/*.whl
 
   # ---------------------------------------------------------------------------
@@ -272,7 +347,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip maturin pytest
           python -m pip install --no-binary quantaegis dist/*.tar.gz
-          pytest -v -k "not test_c_abi"
+          python -m pytest -v -k "not test_c_abi"
       - name: Upload sdist and SBOM
         uses: actions/upload-artifact@v4
         with:
@@ -296,10 +371,10 @@ jobs:
       - name: Gather distributions and verify with twine check --strict
         run: |
           mkdir -p dist sbom
-          find all-artifacts -name '*.whl' -o -name '*.tar.gz' | xargs -I{} cp {} dist/
-          cp all-artifacts/sdist-and-sbom/quantaegis-workspace.cdx.json sbom/
-          cp all-artifacts/sdist-and-sbom/THIRD_PARTY_NOTICES.txt sbom/
-          ls -lh dist/
+          find all-artifacts \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
+          find all-artifacts -name 'quantaegis-workspace.cdx.json' -exec cp {} sbom/ \;
+          find all-artifacts -name 'THIRD_PARTY_NOTICES.txt' -exec cp {} sbom/ \;
+          ls -lh dist/ sbom/
           python -m pip install --upgrade pip twine
           twine check --strict dist/*
           (cd dist && sha256sum * > ../sbom/SHA256SUMS.txt)
