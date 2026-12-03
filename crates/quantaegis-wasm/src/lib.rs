@@ -1,0 +1,1059 @@
+//! Standalone WebAssembly (`wasm32-unknown-unknown`) runtime for the `quantaegis-*` workspace.
+//!
+//! Exposes FIPS 202 (SHA-3 / SHAKE), FIPS 203 (ML-KEM-512/768/1024), CFRG X-Wing,
+//! FIPS 204 (ML-DSA-44/65/87), IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`, and
+//! FIPS 205 (SLH-DSA-SHAKE-128f/192f/256f) via a minimal linear-memory ABI compatible
+//! with browsers, Node.js, Deno, Bun, and Cloudflare Workers without any external JS
+//! bindgen CLI requirement.
+//!
+//! # Host Import Requirement (on `wasm32`)
+//! The host environment provides a single CSPRNG import under module `"env"`:
+//! `quantaegis_host_random_bytes(ptr: *mut u8, len: usize) -> i32` (backed by `WebCrypto`
+//! `globalThis.crypto.getRandomValues`, returning `0` on success).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use core::slice;
+use std::alloc::{Layout, alloc, dealloc};
+
+use quantaegis_core::{CryptoRng, Error, Kem, Result, Signature, Zeroize};
+use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
+use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
+use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
+use quantaegis_sha3::{Sha3_256, Shake256};
+use quantaegis_slh_dsa::{
+    SlhDsaShake128f, SlhDsaShake192f, SlhDsaShake256f, slh_dsa_shake_128f, slh_dsa_shake_192f,
+    slh_dsa_shake_256f,
+};
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    fn quantaegis_host_random_bytes(ptr: *mut u8, len: usize) -> i32;
+}
+
+/// Host CSPRNG adapter (`crypto.getRandomValues` on `wasm32`, OS `getrandom` on native targets).
+struct HostRng;
+
+impl CryptoRng for HostRng {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+        if dest.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // SAFETY: `dest` is a valid writable slice of length `dest.len()` in WASM linear memory.
+            let rc = unsafe { quantaegis_host_random_bytes(dest.as_mut_ptr(), dest.len()) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(Error::RngFailure)
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            getrandom::fill(dest).map_err(|_| Error::RngFailure)
+        }
+    }
+}
+
+/// Status code mapping matching `quantaegis-ffi` (`QUANTAEGIS_OK = 0`, negative on errors).
+const fn map_err(err: Error) -> i32 {
+    match err {
+        Error::InvalidLength { .. } => -2,
+        Error::InvalidEncapsulationKey => -3,
+        Error::InvalidDecapsulationKey => -4,
+        Error::InvalidCiphertext => -5,
+        Error::RngFailure => -6,
+        Error::InvalidVerifyingKey => -7,
+        Error::InvalidSigningKey => -8,
+        Error::InvalidSignature => -9,
+        _ => -99,
+    }
+}
+
+unsafe fn in_slice<'a>(
+    ptr: *const u8,
+    len: usize,
+    allow_empty_null: bool,
+) -> core::result::Result<&'a [u8], i32> {
+    if ptr.is_null() {
+        if allow_empty_null && len == 0 {
+            return Ok(&[]);
+        }
+        return Err(-1);
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes in linear memory.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn out_slice<'a>(
+    ptr: *mut u8,
+    len: usize,
+    allow_empty_null: bool,
+) -> core::result::Result<&'a mut [u8], i32> {
+    if ptr.is_null() {
+        if allow_empty_null && len == 0 {
+            return Ok(&mut []);
+        }
+        return Err(-1);
+    }
+    // SAFETY: Caller guarantees `ptr` is valid and non-aliasing for writes of `len` bytes.
+    Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
+}
+
+unsafe fn exact_in<'a, const N: usize>(
+    ptr: *const u8,
+    len: usize,
+) -> core::result::Result<&'a [u8; N], i32> {
+    let s = unsafe { in_slice(ptr, len, false)? };
+    s.try_into().map_err(|_| -2)
+}
+
+unsafe fn exact_out<'a, const N: usize>(
+    ptr: *mut u8,
+    len: usize,
+) -> core::result::Result<&'a mut [u8; N], i32> {
+    let s = unsafe { out_slice(ptr, len, false)? };
+    s.try_into().map_err(|_| -2)
+}
+
+/// Returns WASM ABI version (`1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_abi_version() -> u32 {
+    1
+}
+
+/// Allocates `len` bytes in WASM linear memory (returns null if `len == 0` or allocation fails).
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return core::ptr::null_mut();
+    }
+    let Ok(layout) = Layout::from_size_align(len, 1) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `len > 0` and alignment 1 is always valid.
+    unsafe { alloc(layout) }
+}
+
+/// Frees `len` bytes previously allocated with [`quantaegis_wasm_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(len, 1) {
+        // SAFETY: Caller passes pointer/length originally returned by `quantaegis_wasm_alloc`.
+        unsafe { dealloc(ptr, layout) };
+    }
+}
+
+/// Zeroizes `len` bytes in linear memory (DSE-resistant) and then frees the buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_zeroize_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Caller passes valid allocated buffer of length `len`.
+    let buf = unsafe { slice::from_raw_parts_mut(ptr, len) };
+    buf.zeroize();
+    unsafe { quantaegis_wasm_free(ptr, len) };
+}
+
+/// Computes `SHA3-256(input)` into 32-byte `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_sha3_256(
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
+        return -1;
+    };
+    let Ok(dst) = (unsafe { exact_out::<32>(out, out_len) }) else {
+        return -2;
+    };
+    *dst = Sha3_256::digest(inp);
+    0
+}
+
+/// Computes `SHAKE256(input, out_len * 8)` into `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_shake256(
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
+        return -1;
+    };
+    let Ok(dst) = (unsafe { out_slice(out, out_len, true) }) else {
+        return -1;
+    };
+    Shake256::xof(inp, dst);
+    0
+}
+
+macro_rules! define_wasm_ml_kem {
+    ($scheme:ident, $mod_name:ident, $keygen:ident, $encaps:ident, $decaps:ident) => {
+        /// Generates an ML-KEM keypair using the `WebCrypto` host CSPRNG.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $keygen(
+            ek_out: *mut u8,
+            ek_len: usize,
+            dk_out: *mut u8,
+            dk_len: usize,
+        ) -> i32 {
+            let ek_dst = match unsafe { exact_out::<{ $mod_name::EK_LEN }>(ek_out, ek_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let dk_dst = match unsafe { exact_out::<{ $mod_name::DK_LEN }>(dk_out, dk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let mut rng = HostRng;
+            let (ek, dk) = match $scheme::keygen(&mut rng) {
+                Ok(p) => p,
+                Err(e) => return map_err(e),
+            };
+            ek_dst.copy_from_slice(ek.as_bytes());
+            dk_dst.copy_from_slice(dk.expose_bytes());
+            0
+        }
+
+        /// Encapsulates a shared secret to `ek` using the `WebCrypto` host CSPRNG.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $encaps(
+            ek: *const u8,
+            ek_len: usize,
+            ct_out: *mut u8,
+            ct_len: usize,
+            ss_out: *mut u8,
+            ss_len: usize,
+        ) -> i32 {
+            let ek_bytes = match unsafe { in_slice(ek, ek_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ct_dst = match unsafe { exact_out::<{ $mod_name::CT_LEN }>(ct_out, ct_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ss_dst = match unsafe { exact_out::<32>(ss_out, ss_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_ek = match $mod_name::EncapsulationKey::from_bytes(ek_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let mut rng = HostRng;
+            let (ct, ss) = match $scheme::encaps(&parsed_ek, &mut rng) {
+                Ok(p) => p,
+                Err(e) => return map_err(e),
+            };
+            ct_dst.copy_from_slice(ct.as_bytes());
+            ss_dst.copy_from_slice(ss.expose_secret());
+            0
+        }
+
+        /// Decapsulates `ct` using `dk` (with constant-time implicit rejection).
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $decaps(
+            dk: *const u8,
+            dk_len: usize,
+            ct: *const u8,
+            ct_len: usize,
+            ss_out: *mut u8,
+            ss_len: usize,
+        ) -> i32 {
+            let dk_bytes = match unsafe { in_slice(dk, dk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ct_bytes = match unsafe { in_slice(ct, ct_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ss_dst = match unsafe { exact_out::<32>(ss_out, ss_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_dk = match $mod_name::DecapsulationKey::from_bytes(dk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let parsed_ct = match $mod_name::Ciphertext::from_bytes(ct_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let ss = match $scheme::decaps(&parsed_dk, &parsed_ct) {
+                Ok(s) => s,
+                Err(e) => return map_err(e),
+            };
+            ss_dst.copy_from_slice(ss.expose_secret());
+            0
+        }
+    };
+}
+
+define_wasm_ml_kem!(
+    MlKem512,
+    ml_kem_512,
+    quantaegis_wasm_ml_kem_512_keygen,
+    quantaegis_wasm_ml_kem_512_encaps,
+    quantaegis_wasm_ml_kem_512_decaps
+);
+define_wasm_ml_kem!(
+    MlKem768,
+    ml_kem_768,
+    quantaegis_wasm_ml_kem_768_keygen,
+    quantaegis_wasm_ml_kem_768_encaps,
+    quantaegis_wasm_ml_kem_768_decaps
+);
+define_wasm_ml_kem!(
+    MlKem1024,
+    ml_kem_1024,
+    quantaegis_wasm_ml_kem_1024_keygen,
+    quantaegis_wasm_ml_kem_1024_encaps,
+    quantaegis_wasm_ml_kem_1024_decaps
+);
+
+/// Generates an X-Wing hybrid KEM keypair (`ek = 1216 B`, `dk = 32 B`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_xwing_keygen(
+    ek_out: *mut u8,
+    ek_len: usize,
+    dk_out: *mut u8,
+    dk_len: usize,
+) -> i32 {
+    let ek_dst = match unsafe { exact_out::<{ xwing::EK_LEN }>(ek_out, ek_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let dk_dst = match unsafe { exact_out::<{ xwing::DK_LEN }>(dk_out, dk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let mut rng = HostRng;
+    let (ek, dk) = match XWing::keygen(&mut rng) {
+        Ok(p) => p,
+        Err(e) => return map_err(e),
+    };
+    ek_dst.copy_from_slice(ek.as_bytes());
+    dk_dst.copy_from_slice(dk.expose_bytes());
+    0
+}
+
+/// Deterministic X-Wing keypair derivation (`GenerateKeyPairDerand(sk)`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_xwing_keygen_derand(
+    sk: *const u8,
+    sk_len: usize,
+    ek_out: *mut u8,
+    ek_len: usize,
+    dk_out: *mut u8,
+    dk_len: usize,
+) -> i32 {
+    let sk_arr = match unsafe { exact_in::<{ xwing::DK_LEN }>(sk, sk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ek_dst = match unsafe { exact_out::<{ xwing::EK_LEN }>(ek_out, ek_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let dk_dst = match unsafe { exact_out::<{ xwing::DK_LEN }>(dk_out, dk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let (ek, dk) = xwing::hazmat::keygen_derand(sk_arr);
+    ek_dst.copy_from_slice(ek.as_bytes());
+    dk_dst.copy_from_slice(dk.expose_bytes());
+    0
+}
+
+/// Encapsulates a shared secret to an X-Wing public key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_xwing_encaps(
+    ek: *const u8,
+    ek_len: usize,
+    ct_out: *mut u8,
+    ct_len: usize,
+    ss_out: *mut u8,
+    ss_len: usize,
+) -> i32 {
+    let ek_bytes = match unsafe { in_slice(ek, ek_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ct_dst = match unsafe { exact_out::<{ xwing::CT_LEN }>(ct_out, ct_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ss_dst = match unsafe { exact_out::<32>(ss_out, ss_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_ek = match xwing::EncapsulationKey::from_bytes(ek_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let mut rng = HostRng;
+    let (ct, ss) = match XWing::encaps(&parsed_ek, &mut rng) {
+        Ok(p) => p,
+        Err(e) => return map_err(e),
+    };
+    ct_dst.copy_from_slice(ct.as_bytes());
+    ss_dst.copy_from_slice(ss.expose_secret());
+    0
+}
+
+/// Deterministic X-Wing encapsulation (`EncapsulateDerand(pk, eseed)`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_xwing_encaps_derand(
+    ek: *const u8,
+    ek_len: usize,
+    eseed: *const u8,
+    eseed_len: usize,
+    ct_out: *mut u8,
+    ct_len: usize,
+    ss_out: *mut u8,
+    ss_len: usize,
+) -> i32 {
+    let ek_bytes = match unsafe { in_slice(ek, ek_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let eseed_arr = match unsafe { exact_in::<{ xwing::ENCAPS_SEED_LEN }>(eseed, eseed_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ct_dst = match unsafe { exact_out::<{ xwing::CT_LEN }>(ct_out, ct_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ss_dst = match unsafe { exact_out::<32>(ss_out, ss_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_ek = match xwing::EncapsulationKey::from_bytes(ek_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let (ct, ss) = match xwing::hazmat::encaps_derand(&parsed_ek, eseed_arr) {
+        Ok(p) => p,
+        Err(e) => return map_err(e),
+    };
+    ct_dst.copy_from_slice(ct.as_bytes());
+    ss_dst.copy_from_slice(ss.expose_secret());
+    0
+}
+
+/// Decapsulates an X-Wing ciphertext.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_xwing_decaps(
+    dk: *const u8,
+    dk_len: usize,
+    ct: *const u8,
+    ct_len: usize,
+    ss_out: *mut u8,
+    ss_len: usize,
+) -> i32 {
+    let dk_bytes = match unsafe { in_slice(dk, dk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ct_bytes = match unsafe { in_slice(ct, ct_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ss_dst = match unsafe { exact_out::<32>(ss_out, ss_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_dk = match xwing::DecapsulationKey::from_bytes(dk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let parsed_ct = match xwing::Ciphertext::from_bytes(ct_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let ss = match XWing::decaps(&parsed_dk, &parsed_ct) {
+        Ok(s) => s,
+        Err(e) => return map_err(e),
+    };
+    ss_dst.copy_from_slice(ss.expose_secret());
+    0
+}
+
+macro_rules! define_wasm_ml_dsa {
+    ($scheme:ident, $mod_name:ident, $keygen:ident, $from_seed:ident, $sign:ident, $sign_det:ident, $verify:ident) => {
+        /// Generates an ML-DSA keypair using the `WebCrypto` host CSPRNG.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $keygen(
+            pk_out: *mut u8,
+            pk_len: usize,
+            sk_out: *mut u8,
+            sk_len: usize,
+        ) -> i32 {
+            let pk_dst = match unsafe { exact_out::<{ $mod_name::PK_LEN }>(pk_out, pk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sk_dst = match unsafe { exact_out::<{ $mod_name::SK_LEN }>(sk_out, sk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let mut rng = HostRng;
+            let (vk, sk) = match $scheme::keygen(&mut rng) {
+                Ok(p) => p,
+                Err(e) => return map_err(e),
+            };
+            pk_dst.copy_from_slice(vk.as_bytes());
+            sk_dst.copy_from_slice(sk.expose_bytes());
+            0
+        }
+
+        /// Derives an ML-DSA keypair deterministically from a 32-byte seed `xi`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $from_seed(
+            seed: *const u8,
+            seed_len: usize,
+            pk_out: *mut u8,
+            pk_len: usize,
+            sk_out: *mut u8,
+            sk_len: usize,
+        ) -> i32 {
+            let seed_arr = match unsafe { exact_in::<32>(seed, seed_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let pk_dst = match unsafe { exact_out::<{ $mod_name::PK_LEN }>(pk_out, pk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sk_dst = match unsafe { exact_out::<{ $mod_name::SK_LEN }>(sk_out, sk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let (vk, sk) = $scheme::from_seed(seed_arr);
+            pk_dst.copy_from_slice(vk.as_bytes());
+            sk_dst.copy_from_slice(sk.expose_bytes());
+            0
+        }
+
+        /// Signs `msg` with context `ctx` in hedged mode.
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $sign(
+            sk: *const u8,
+            sk_len: usize,
+            msg: *const u8,
+            msg_len: usize,
+            ctx: *const u8,
+            ctx_len: usize,
+            sig_out: *mut u8,
+            sig_len: usize,
+        ) -> i32 {
+            let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sig_dst = match unsafe { exact_out::<{ $mod_name::SIG_LEN }>(sig_out, sig_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_sk = match $mod_name::SigningKey::from_bytes(sk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let mut rng = HostRng;
+            let sig = match $scheme::sign(&parsed_sk, msg_bytes, ctx_bytes, &mut rng) {
+                Ok(s) => s,
+                Err(e) => return map_err(e),
+            };
+            sig_dst.copy_from_slice(sig.as_bytes());
+            0
+        }
+
+        /// Signs `msg` with context `ctx` in deterministic mode (`rnd = 0`).
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $sign_det(
+            sk: *const u8,
+            sk_len: usize,
+            msg: *const u8,
+            msg_len: usize,
+            ctx: *const u8,
+            ctx_len: usize,
+            sig_out: *mut u8,
+            sig_len: usize,
+        ) -> i32 {
+            let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sig_dst = match unsafe { exact_out::<{ $mod_name::SIG_LEN }>(sig_out, sig_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_sk = match $mod_name::SigningKey::from_bytes(sk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let sig = match $scheme::sign_deterministic(&parsed_sk, msg_bytes, ctx_bytes) {
+                Ok(s) => s,
+                Err(e) => return map_err(e),
+            };
+            sig_dst.copy_from_slice(sig.as_bytes());
+            0
+        }
+
+        /// Verifies an ML-DSA signature over `msg` and `ctx`.
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $verify(
+            pk: *const u8,
+            pk_len: usize,
+            msg: *const u8,
+            msg_len: usize,
+            ctx: *const u8,
+            ctx_len: usize,
+            sig: *const u8,
+            sig_len: usize,
+        ) -> i32 {
+            let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sig_bytes = match unsafe { in_slice(sig, sig_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_vk = match $mod_name::VerifyingKey::from_bytes(pk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let parsed_sig = match $mod_name::Signature::from_bytes(sig_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            match $scheme::verify(&parsed_vk, msg_bytes, ctx_bytes, &parsed_sig) {
+                Ok(()) => 0,
+                Err(e) => map_err(e),
+            }
+        }
+    };
+}
+
+define_wasm_ml_dsa!(
+    MlDsa44,
+    ml_dsa_44,
+    quantaegis_wasm_ml_dsa_44_keygen,
+    quantaegis_wasm_ml_dsa_44_from_seed,
+    quantaegis_wasm_ml_dsa_44_sign,
+    quantaegis_wasm_ml_dsa_44_sign_deterministic,
+    quantaegis_wasm_ml_dsa_44_verify
+);
+define_wasm_ml_dsa!(
+    MlDsa65,
+    ml_dsa_65,
+    quantaegis_wasm_ml_dsa_65_keygen,
+    quantaegis_wasm_ml_dsa_65_from_seed,
+    quantaegis_wasm_ml_dsa_65_sign,
+    quantaegis_wasm_ml_dsa_65_sign_deterministic,
+    quantaegis_wasm_ml_dsa_65_verify
+);
+define_wasm_ml_dsa!(
+    MlDsa87,
+    ml_dsa_87,
+    quantaegis_wasm_ml_dsa_87_keygen,
+    quantaegis_wasm_ml_dsa_87_from_seed,
+    quantaegis_wasm_ml_dsa_87_sign,
+    quantaegis_wasm_ml_dsa_87_sign_deterministic,
+    quantaegis_wasm_ml_dsa_87_verify
+);
+
+/// Generates a composite `MLDSA65-Ed25519-SHA512` keypair (`pk = 1984 B`, `sk = 64 B`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_mldsa65_ed25519_keygen(
+    pk_out: *mut u8,
+    pk_len: usize,
+    sk_out: *mut u8,
+    sk_len: usize,
+) -> i32 {
+    let pk_dst = match unsafe { exact_out::<{ mldsa65_ed25519::PK_LEN }>(pk_out, pk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let sk_dst = match unsafe { exact_out::<{ mldsa65_ed25519::SK_LEN }>(sk_out, sk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let mut rng = HostRng;
+    let (vk, sk) = match MlDsa65Ed25519::keygen(&mut rng) {
+        Ok(p) => p,
+        Err(e) => return map_err(e),
+    };
+    pk_dst.copy_from_slice(vk.as_bytes());
+    sk_dst.copy_from_slice(sk.expose_bytes());
+    0
+}
+
+/// Derives a composite `MLDSA65-Ed25519-SHA512` keypair from a 64-byte composite seed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_mldsa65_ed25519_from_seed(
+    seed: *const u8,
+    seed_len: usize,
+    pk_out: *mut u8,
+    pk_len: usize,
+    sk_out: *mut u8,
+    sk_len: usize,
+) -> i32 {
+    let seed_arr = match unsafe { exact_in::<{ mldsa65_ed25519::SK_LEN }>(seed, seed_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let pk_dst = match unsafe { exact_out::<{ mldsa65_ed25519::PK_LEN }>(pk_out, pk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let sk_dst = match unsafe { exact_out::<{ mldsa65_ed25519::SK_LEN }>(sk_out, sk_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let (vk, sk) = MlDsa65Ed25519::from_seed(seed_arr);
+    pk_dst.copy_from_slice(vk.as_bytes());
+    sk_dst.copy_from_slice(sk.expose_bytes());
+    0
+}
+
+/// Signs `msg` with context `ctx` using composite `MLDSA65-Ed25519-SHA512` (hedged mode).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_mldsa65_ed25519_sign(
+    sk: *const u8,
+    sk_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    sig_out: *mut u8,
+    sig_len: usize,
+) -> i32 {
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let sig_dst = match unsafe { exact_out::<{ mldsa65_ed25519::SIG_LEN }>(sig_out, sig_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_sk = match mldsa65_ed25519::SigningKey::from_bytes(sk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let mut rng = HostRng;
+    let sig = match MlDsa65Ed25519::sign(&parsed_sk, msg_bytes, ctx_bytes, &mut rng) {
+        Ok(s) => s,
+        Err(e) => return map_err(e),
+    };
+    sig_dst.copy_from_slice(sig.as_bytes());
+    0
+}
+
+/// Signs `msg` with context `ctx` using composite `MLDSA65-Ed25519-SHA512` (deterministic mode).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_mldsa65_ed25519_sign_deterministic(
+    sk: *const u8,
+    sk_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    sig_out: *mut u8,
+    sig_len: usize,
+) -> i32 {
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let sig_dst = match unsafe { exact_out::<{ mldsa65_ed25519::SIG_LEN }>(sig_out, sig_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_sk = match mldsa65_ed25519::SigningKey::from_bytes(sk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let sig = match MlDsa65Ed25519::sign_deterministic(&parsed_sk, msg_bytes, ctx_bytes) {
+        Ok(s) => s,
+        Err(e) => return map_err(e),
+    };
+    sig_dst.copy_from_slice(sig.as_bytes());
+    0
+}
+
+/// Verifies a composite `MLDSA65-Ed25519-SHA512` signature.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_mldsa65_ed25519_verify(
+    pk: *const u8,
+    pk_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> i32 {
+    let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let sig_bytes = match unsafe { in_slice(sig, sig_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_vk = match mldsa65_ed25519::VerifyingKey::from_bytes(pk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let parsed_sig = match mldsa65_ed25519::Signature::from_bytes(sig_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    match MlDsa65Ed25519::verify(&parsed_vk, msg_bytes, ctx_bytes, &parsed_sig) {
+        Ok(()) => 0,
+        Err(e) => map_err(e),
+    }
+}
+
+macro_rules! define_wasm_slh_dsa {
+    ($scheme:ident, $mod_name:ident, $keygen:ident, $sign:ident, $sign_det:ident, $verify:ident) => {
+        /// Generates a FIPS 205 SLH-DSA keypair using the `WebCrypto` host CSPRNG.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $keygen(
+            pk_out: *mut u8,
+            pk_len: usize,
+            sk_out: *mut u8,
+            sk_len: usize,
+        ) -> i32 {
+            let pk_dst = match unsafe { exact_out::<{ $mod_name::PK_LEN }>(pk_out, pk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sk_dst = match unsafe { exact_out::<{ $mod_name::SK_LEN }>(sk_out, sk_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let mut rng = HostRng;
+            let (vk, sk) = match $scheme::keygen(&mut rng) {
+                Ok(p) => p,
+                Err(e) => return map_err(e),
+            };
+            pk_dst.copy_from_slice(vk.as_bytes());
+            sk_dst.copy_from_slice(sk.expose_bytes());
+            0
+        }
+
+        /// Signs `msg` with context `ctx` directly into WASM linear memory (hedged mode).
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $sign(
+            sk: *const u8,
+            sk_len: usize,
+            msg: *const u8,
+            msg_len: usize,
+            ctx: *const u8,
+            ctx_len: usize,
+            sig_out: *mut u8,
+            sig_len: usize,
+        ) -> i32 {
+            let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sig_dst = match unsafe { exact_out::<{ $mod_name::SIG_LEN }>(sig_out, sig_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_sk = match $mod_name::SigningKey::from_bytes(sk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            let mut rng = HostRng;
+            match parsed_sk.sign_into(msg_bytes, ctx_bytes, &mut rng, sig_dst) {
+                Ok(()) => 0,
+                Err(e) => map_err(e),
+            }
+        }
+
+        /// Signs `msg` with context `ctx` directly into WASM linear memory (deterministic mode).
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $sign_det(
+            sk: *const u8,
+            sk_len: usize,
+            msg: *const u8,
+            msg_len: usize,
+            ctx: *const u8,
+            ctx_len: usize,
+            sig_out: *mut u8,
+            sig_len: usize,
+        ) -> i32 {
+            let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sig_dst = match unsafe { exact_out::<{ $mod_name::SIG_LEN }>(sig_out, sig_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_sk = match $mod_name::SigningKey::from_bytes(sk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            match parsed_sk.sign_deterministic_into(msg_bytes, ctx_bytes, sig_dst) {
+                Ok(()) => 0,
+                Err(e) => map_err(e),
+            }
+        }
+
+        /// Verifies a FIPS 205 SLH-DSA signature directly in WASM linear memory.
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $verify(
+            pk: *const u8,
+            pk_len: usize,
+            msg: *const u8,
+            msg_len: usize,
+            ctx: *const u8,
+            ctx_len: usize,
+            sig: *const u8,
+            sig_len: usize,
+        ) -> i32 {
+            let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let msg_bytes = match unsafe { in_slice(msg, msg_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let ctx_bytes = match unsafe { in_slice(ctx, ctx_len, true) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let sig_bytes = match unsafe { in_slice(sig, sig_len, false) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let parsed_vk = match $mod_name::VerifyingKey::from_bytes(pk_bytes) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            match parsed_vk.verify_bytes(msg_bytes, ctx_bytes, sig_bytes) {
+                Ok(()) => 0,
+                Err(e) => map_err(e),
+            }
+        }
+    };
+}
+
+define_wasm_slh_dsa!(
+    SlhDsaShake128f,
+    slh_dsa_shake_128f,
+    quantaegis_wasm_slh_dsa_shake_128f_keygen,
+    quantaegis_wasm_slh_dsa_shake_128f_sign,
+    quantaegis_wasm_slh_dsa_shake_128f_sign_deterministic,
+    quantaegis_wasm_slh_dsa_shake_128f_verify
+);
+define_wasm_slh_dsa!(
+    SlhDsaShake192f,
+    slh_dsa_shake_192f,
+    quantaegis_wasm_slh_dsa_shake_192f_keygen,
+    quantaegis_wasm_slh_dsa_shake_192f_sign,
+    quantaegis_wasm_slh_dsa_shake_192f_sign_deterministic,
+    quantaegis_wasm_slh_dsa_shake_192f_verify
+);
+define_wasm_slh_dsa!(
+    SlhDsaShake256f,
+    slh_dsa_shake_256f,
+    quantaegis_wasm_slh_dsa_shake_256f_keygen,
+    quantaegis_wasm_slh_dsa_shake_256f_sign,
+    quantaegis_wasm_slh_dsa_shake_256f_sign_deterministic,
+    quantaegis_wasm_slh_dsa_shake_256f_verify
+);

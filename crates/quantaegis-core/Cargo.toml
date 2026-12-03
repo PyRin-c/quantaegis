@@ -1,0 +1,16 @@
+[package]
+name = "quantaegis-core"
+description = "Core traits, constant-time primitives, secret memory wrappers, and errors for the quantaegis-* workspace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[lints]
+workspace = true

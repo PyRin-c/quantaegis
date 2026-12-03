@@ -1,0 +1,20 @@
+[package]
+name = "quantaegis-ml-kem"
+description = "From-scratch, pure-Rust, no_std, constant-time NIST FIPS 203 (ML-KEM-512/768/1024) implementation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = ["quantaegis-core/std", "quantaegis-sha3/std"]
+
+[dependencies]
+quantaegis-core = { path = "../quantaegis-core" }
+quantaegis-sha3 = { path = "../quantaegis-sha3" }
+
+[lints]
+workspace = true

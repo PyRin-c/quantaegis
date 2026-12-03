@@ -1,0 +1,297 @@
+//! Crypto-agile self-describing key containers supporting seamless algorithm migration.
+
+use core::fmt;
+
+use quantaegis_core::{Error, Kem, Result, SharedSecret, Zeroize};
+use quantaegis_hybrid::{XWing, xwing};
+use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
+
+use crate::OsRng;
+use crate::algorithm::KemAlgorithm;
+use crate::policy::SecurityPolicy;
+
+const PUBLIC_WIRE_MAGIC: &[u8; 4] = b"QAPK";
+const SECRET_WIRE_MAGIC: &[u8; 4] = b"QASK";
+const WIRE_VERSION: u8 = 0x01;
+
+/// Self-describing, validated crypto-agile public encapsulation key.
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgilePublicKey {
+    algorithm: KemAlgorithm,
+    inner: PublicInner,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum PublicInner {
+    MlKem512(Box<ml_kem_512::EncapsulationKey>),
+    MlKem768(Box<ml_kem_768::EncapsulationKey>),
+    MlKem1024(Box<ml_kem_1024::EncapsulationKey>),
+    XWing(Box<xwing::EncapsulationKey>),
+}
+
+impl AgilePublicKey {
+    /// Returns the KEM algorithm associated with this key.
+    #[inline]
+    pub const fn algorithm(&self) -> KemAlgorithm {
+        self.algorithm
+    }
+
+    /// Returns the raw algorithm-specific encapsulation key bytes.
+    pub fn raw_bytes(&self) -> &[u8] {
+        match &self.inner {
+            PublicInner::MlKem512(ek) => ek.as_bytes(),
+            PublicInner::MlKem768(ek) => ek.as_bytes(),
+            PublicInner::MlKem1024(ek) => ek.as_bytes(),
+            PublicInner::XWing(ek) => ek.as_bytes(),
+        }
+    }
+
+    /// Imports raw key bytes for an explicit `algorithm` and enforces `policy` + spec validation.
+    pub fn from_raw(policy: SecurityPolicy, algorithm: KemAlgorithm, bytes: &[u8]) -> Result<Self> {
+        policy.validate_kem(algorithm)?;
+        let inner = match algorithm {
+            KemAlgorithm::MlKem512 => {
+                PublicInner::MlKem512(Box::new(ml_kem_512::EncapsulationKey::from_bytes(bytes)?))
+            }
+            KemAlgorithm::MlKem768 => {
+                PublicInner::MlKem768(Box::new(ml_kem_768::EncapsulationKey::from_bytes(bytes)?))
+            }
+            KemAlgorithm::MlKem1024 => {
+                PublicInner::MlKem1024(Box::new(ml_kem_1024::EncapsulationKey::from_bytes(bytes)?))
+            }
+            KemAlgorithm::XWing => {
+                PublicInner::XWing(Box::new(xwing::EncapsulationKey::from_bytes(bytes)?))
+            }
+        };
+        Ok(Self { algorithm, inner })
+    }
+
+    /// Serializes this public key into a self-describing versioned binary format:
+    /// `PQPK || 0x01 || alg_id(u16 BE) || raw_key_bytes`.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let raw = self.raw_bytes();
+        let mut out = Vec::with_capacity(7 + raw.len());
+        out.extend_from_slice(PUBLIC_WIRE_MAGIC);
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&self.algorithm.wire_id().to_be_bytes());
+        out.extend_from_slice(raw);
+        out
+    }
+
+    /// Deserializes a self-describing public key and enforces `policy` + spec key checks.
+    pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 7 || &bytes[0..4] != PUBLIC_WIRE_MAGIC || bytes[4] != WIRE_VERSION {
+            return Err(Error::InvalidEncapsulationKey);
+        }
+        let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
+        let alg = KemAlgorithm::from_wire_id(alg_id).map_err(|_| Error::InvalidEncapsulationKey)?;
+        Self::from_raw(policy, alg, &bytes[7..])
+    }
+
+    /// Encapsulates a fresh `(kem_ciphertext, shared_secret)` using the OS CSPRNG.
+    pub(crate) fn encaps(&self, policy: SecurityPolicy) -> Result<(Vec<u8>, SharedSecret)> {
+        policy.validate_kem(self.algorithm)?;
+        let mut rng = OsRng;
+        match &self.inner {
+            PublicInner::MlKem512(ek) => {
+                let (ct, ss) = MlKem512::encaps(ek, &mut rng)?;
+                Ok((ct.as_bytes().to_vec(), ss))
+            }
+            PublicInner::MlKem768(ek) => {
+                let (ct, ss) = MlKem768::encaps(ek, &mut rng)?;
+                Ok((ct.as_bytes().to_vec(), ss))
+            }
+            PublicInner::MlKem1024(ek) => {
+                let (ct, ss) = MlKem1024::encaps(ek, &mut rng)?;
+                Ok((ct.as_bytes().to_vec(), ss))
+            }
+            PublicInner::XWing(ek) => {
+                let (ct, ss) = XWing::encaps(ek, &mut rng)?;
+                Ok((ct.as_bytes().to_vec(), ss))
+            }
+        }
+    }
+}
+
+impl fmt::Debug for AgilePublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AgilePublicKey({}, {} bytes)",
+            self.algorithm.name(),
+            self.raw_bytes().len()
+        )
+    }
+}
+
+/// Self-describing crypto-agile secret decapsulation key (automatically zeroized on drop).
+pub struct AgileSecretKey {
+    algorithm: KemAlgorithm,
+    inner: SecretInner,
+}
+
+enum SecretInner {
+    MlKem512(Box<ml_kem_512::DecapsulationKey>),
+    MlKem768(Box<ml_kem_768::DecapsulationKey>),
+    MlKem1024(Box<ml_kem_1024::DecapsulationKey>),
+    XWing(xwing::DecapsulationKey),
+}
+
+impl AgileSecretKey {
+    /// Returns the KEM algorithm associated with this secret key.
+    #[inline]
+    pub const fn algorithm(&self) -> KemAlgorithm {
+        self.algorithm
+    }
+
+    /// Explicitly borrows the raw algorithm-specific secret key bytes.
+    pub fn expose_raw_bytes(&self) -> &[u8] {
+        match &self.inner {
+            SecretInner::MlKem512(dk) => dk.expose_bytes(),
+            SecretInner::MlKem768(dk) => dk.expose_bytes(),
+            SecretInner::MlKem1024(dk) => dk.expose_bytes(),
+            SecretInner::XWing(dk) => dk.expose_bytes(),
+        }
+    }
+
+    /// Imports raw secret key bytes for an explicit `algorithm`, validating policy and FIPS 203 §7.3.
+    pub fn from_raw(policy: SecurityPolicy, algorithm: KemAlgorithm, bytes: &[u8]) -> Result<Self> {
+        policy.validate_kem(algorithm)?;
+        let inner = match algorithm {
+            KemAlgorithm::MlKem512 => {
+                SecretInner::MlKem512(Box::new(ml_kem_512::DecapsulationKey::from_bytes(bytes)?))
+            }
+            KemAlgorithm::MlKem768 => {
+                SecretInner::MlKem768(Box::new(ml_kem_768::DecapsulationKey::from_bytes(bytes)?))
+            }
+            KemAlgorithm::MlKem1024 => {
+                SecretInner::MlKem1024(Box::new(ml_kem_1024::DecapsulationKey::from_bytes(bytes)?))
+            }
+            KemAlgorithm::XWing => SecretInner::XWing(xwing::DecapsulationKey::from_bytes(bytes)?),
+        };
+        Ok(Self { algorithm, inner })
+    }
+
+    /// Serializes this secret key into a self-describing versioned binary format:
+    /// `PQSK || 0x01 || alg_id(u16 BE) || raw_secret_bytes`.
+    ///
+    /// Callers MUST zeroize the returned `Vec<u8>` after writing it to secure storage.
+    pub fn expose_wire_bytes(&self) -> Vec<u8> {
+        let raw = self.expose_raw_bytes();
+        let mut out = Vec::with_capacity(7 + raw.len());
+        out.extend_from_slice(SECRET_WIRE_MAGIC);
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&self.algorithm.wire_id().to_be_bytes());
+        out.extend_from_slice(raw);
+        out
+    }
+
+    /// Deserializes a self-describing secret key and enforces `policy` + spec key checks.
+    pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC || bytes[4] != WIRE_VERSION {
+            return Err(Error::InvalidDecapsulationKey);
+        }
+        let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
+        let alg = KemAlgorithm::from_wire_id(alg_id).map_err(|_| Error::InvalidDecapsulationKey)?;
+        Self::from_raw(policy, alg, &bytes[7..])
+    }
+
+    /// Decapsulates raw `kem_ct` bytes under `policy`.
+    pub(crate) fn decaps(&self, policy: SecurityPolicy, kem_ct: &[u8]) -> Result<SharedSecret> {
+        policy.validate_kem(self.algorithm)?;
+        match &self.inner {
+            SecretInner::MlKem512(dk) => {
+                let ct = ml_kem_512::Ciphertext::from_bytes(kem_ct)?;
+                MlKem512::decaps(dk, &ct)
+            }
+            SecretInner::MlKem768(dk) => {
+                let ct = ml_kem_768::Ciphertext::from_bytes(kem_ct)?;
+                MlKem768::decaps(dk, &ct)
+            }
+            SecretInner::MlKem1024(dk) => {
+                let ct = ml_kem_1024::Ciphertext::from_bytes(kem_ct)?;
+                MlKem1024::decaps(dk, &ct)
+            }
+            SecretInner::XWing(dk) => {
+                let ct = xwing::Ciphertext::from_bytes(kem_ct)?;
+                XWing::decaps(dk, &ct)
+            }
+        }
+    }
+}
+
+impl Zeroize for AgileSecretKey {
+    fn zeroize(&mut self) {
+        match &mut self.inner {
+            SecretInner::MlKem512(dk) => dk.zeroize(),
+            SecretInner::MlKem768(dk) => dk.zeroize(),
+            SecretInner::MlKem1024(dk) => dk.zeroize(),
+            SecretInner::XWing(dk) => dk.zeroize(),
+        }
+    }
+}
+
+impl fmt::Debug for AgileSecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AgileSecretKey({}, [REDACTED; {} bytes])",
+            self.algorithm.name(),
+            self.expose_raw_bytes().len()
+        )
+    }
+}
+
+/// Generated crypto-agile `(AgilePublicKey, AgileSecretKey)` pair.
+pub struct AgileKeyPair {
+    /// Public encapsulation key.
+    pub public: AgilePublicKey,
+    /// Private decapsulation key (zeroized on drop).
+    pub secret: AgileSecretKey,
+}
+
+impl AgileKeyPair {
+    /// Generates a fresh key pair for `algorithm` under `policy` using the OS CSPRNG.
+    pub fn generate(policy: SecurityPolicy, algorithm: KemAlgorithm) -> Result<Self> {
+        policy.validate_kem(algorithm)?;
+        let mut rng = OsRng;
+        let (pub_inner, sec_inner) = match algorithm {
+            KemAlgorithm::MlKem512 => {
+                let (ek, dk) = MlKem512::keygen(&mut rng)?;
+                (
+                    PublicInner::MlKem512(Box::new(ek)),
+                    SecretInner::MlKem512(Box::new(dk)),
+                )
+            }
+            KemAlgorithm::MlKem768 => {
+                let (ek, dk) = MlKem768::keygen(&mut rng)?;
+                (
+                    PublicInner::MlKem768(Box::new(ek)),
+                    SecretInner::MlKem768(Box::new(dk)),
+                )
+            }
+            KemAlgorithm::MlKem1024 => {
+                let (ek, dk) = MlKem1024::keygen(&mut rng)?;
+                (
+                    PublicInner::MlKem1024(Box::new(ek)),
+                    SecretInner::MlKem1024(Box::new(dk)),
+                )
+            }
+            KemAlgorithm::XWing => {
+                let (ek, dk) = XWing::keygen(&mut rng)?;
+                (PublicInner::XWing(Box::new(ek)), SecretInner::XWing(dk))
+            }
+        };
+
+        Ok(Self {
+            public: AgilePublicKey {
+                algorithm,
+                inner: pub_inner,
+            },
+            secret: AgileSecretKey {
+                algorithm,
+                inner: sec_inner,
+            },
+        })
+    }
+}

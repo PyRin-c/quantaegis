@@ -1,0 +1,20 @@
+[package]
+name = "quantaegis-slh-dsa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust, no_std, zero-unsafe, zero-external-dep implementation of NIST FIPS 205 SLH-DSA (SHAKE-128s/f, 192s/f, 256s/f)"
+
+[features]
+default = []
+std = ["quantaegis-core/std", "quantaegis-sha3/std"]
+
+[dependencies]
+quantaegis-core = { path = "../quantaegis-core" }
+quantaegis-sha3 = { path = "../quantaegis-sha3" }
+
+[lints]
+workspace = true

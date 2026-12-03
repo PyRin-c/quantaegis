@@ -1,0 +1,216 @@
+//! Algorithm identifiers and metadata for crypto-agile key management and envelopes.
+
+use quantaegis_core::{Error, Result};
+
+/// Supported Key Encapsulation Mechanism (KEM) algorithms.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum KemAlgorithm {
+    /// NIST FIPS 203 ML-KEM-512 (NIST Security Category 1).
+    MlKem512 = 0x0101,
+    /// NIST FIPS 203 ML-KEM-768 (NIST Security Category 3).
+    MlKem768 = 0x0102,
+    /// NIST FIPS 203 ML-KEM-1024 (NIST Security Category 5).
+    MlKem1024 = 0x0103,
+    /// IETF/CFRG X-Wing Hybrid KEM (`ML-KEM-768` + `X25519`, NIST Category 3 + Classical 128-bit).
+    XWing = 0x0201,
+}
+
+impl KemAlgorithm {
+    /// Stable 16-bit big-endian wire identifier used in `AgilePublicKey` and `Envelope` headers.
+    #[inline]
+    pub const fn wire_id(self) -> u16 {
+        self as u16
+    }
+
+    /// Parses a 16-bit wire identifier.
+    pub const fn from_wire_id(id: u16) -> Result<Self> {
+        match id {
+            0x0101 => Ok(Self::MlKem512),
+            0x0102 => Ok(Self::MlKem768),
+            0x0103 => Ok(Self::MlKem1024),
+            0x0201 => Ok(Self::XWing),
+            _ => Err(Error::InvalidCiphertext),
+        }
+    }
+
+    /// Canonical human-readable algorithm name (suitable for CBOM / inventory reporting).
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MlKem512 => "ML-KEM-512",
+            Self::MlKem768 => "ML-KEM-768",
+            Self::MlKem1024 => "ML-KEM-1024",
+            Self::XWing => "X-Wing",
+        }
+    }
+
+    /// NIST Post-Quantum Security Category (`1`, `3`, or `5`).
+    #[inline]
+    pub const fn nist_category(self) -> u8 {
+        match self {
+            Self::MlKem512 => 1,
+            Self::MlKem768 | Self::XWing => 3,
+            Self::MlKem1024 => 5,
+        }
+    }
+
+    /// Returns `true` if this algorithm combines both classical and post-quantum security.
+    #[inline]
+    pub const fn is_hybrid(self) -> bool {
+        matches!(self, Self::XWing)
+    }
+
+    /// Returns the official RFC 9935 / NIST CSOR OID string if standardized for X.509/PKCS#8.
+    #[inline]
+    pub const fn oid(self) -> Option<&'static str> {
+        match self {
+            Self::MlKem512 => Some("2.16.840.1.101.3.4.4.1"),
+            Self::MlKem768 => Some("2.16.840.1.101.3.4.4.2"),
+            Self::MlKem1024 => Some("2.16.840.1.101.3.4.4.3"),
+            Self::XWing => None,
+        }
+    }
+}
+
+/// Supported 256-bit quantum-resistant Authenticated Encryption with Associated Data (AEAD) schemes.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
+pub enum AeadAlgorithm {
+    /// AES-256-GCM (NIST SP 800-38D, 256-bit key, 96-bit nonce, 128-bit tag).
+    #[default]
+    Aes256Gcm = 0x01,
+    /// ChaCha20-Poly1305 (RFC 8439, 256-bit key, 96-bit nonce, 128-bit tag).
+    ChaCha20Poly1305 = 0x02,
+}
+
+impl AeadAlgorithm {
+    /// Stable 8-bit wire identifier used in `Envelope` headers.
+    #[inline]
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    /// Parses an 8-bit wire identifier.
+    pub const fn from_wire_id(id: u8) -> Result<Self> {
+        match id {
+            0x01 => Ok(Self::Aes256Gcm),
+            0x02 => Ok(Self::ChaCha20Poly1305),
+            _ => Err(Error::InvalidCiphertext),
+        }
+    }
+
+    /// Canonical algorithm name.
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "AES-256-GCM",
+            Self::ChaCha20Poly1305 => "ChaCha20-Poly1305",
+        }
+    }
+}
+
+/// Supported Post-Quantum & Hybrid Digital Signature algorithms.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SignatureAlgorithm {
+    /// NIST FIPS 204 ML-DSA-44 (NIST Security Category 2).
+    MlDsa44 = 0x0301,
+    /// NIST FIPS 204 ML-DSA-65 (NIST Security Category 3).
+    MlDsa65 = 0x0302,
+    /// NIST FIPS 204 ML-DSA-87 (NIST Security Category 5).
+    MlDsa87 = 0x0303,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-128s (NIST Category 1, hash-only, small signature).
+    SlhDsaShake128s = 0x0401,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-128f (NIST Category 1, hash-only, fast signing).
+    SlhDsaShake128f = 0x0402,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-192s (NIST Category 3, hash-only, small signature).
+    SlhDsaShake192s = 0x0403,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-192f (NIST Category 3, hash-only, fast signing).
+    SlhDsaShake192f = 0x0404,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-256s (NIST Category 5, hash-only, small signature).
+    SlhDsaShake256s = 0x0405,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-256f (NIST Category 5, hash-only, fast signing).
+    SlhDsaShake256f = 0x0406,
+    /// IETF LAMPS Composite ML-DSA (`MLDSA65-Ed25519-SHA512`, NIST Category 3 + Classical 128-bit).
+    MlDsa65Ed25519 = 0x0501,
+}
+
+impl SignatureAlgorithm {
+    /// Stable 16-bit big-endian wire identifier used in agile signature keys and envelopes.
+    #[inline]
+    pub const fn wire_id(self) -> u16 {
+        self as u16
+    }
+
+    /// Parses a 16-bit wire identifier.
+    pub const fn from_wire_id(id: u16) -> Result<Self> {
+        match id {
+            0x0301 => Ok(Self::MlDsa44),
+            0x0302 => Ok(Self::MlDsa65),
+            0x0303 => Ok(Self::MlDsa87),
+            0x0401 => Ok(Self::SlhDsaShake128s),
+            0x0402 => Ok(Self::SlhDsaShake128f),
+            0x0403 => Ok(Self::SlhDsaShake192s),
+            0x0404 => Ok(Self::SlhDsaShake192f),
+            0x0405 => Ok(Self::SlhDsaShake256s),
+            0x0406 => Ok(Self::SlhDsaShake256f),
+            0x0501 => Ok(Self::MlDsa65Ed25519),
+            _ => Err(Error::InvalidSignature),
+        }
+    }
+
+    /// Canonical human-readable algorithm name (suitable for CBOM / inventory reporting).
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::SlhDsaShake128s => "SLH-DSA-SHAKE-128s",
+            Self::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            Self::SlhDsaShake192s => "SLH-DSA-SHAKE-192s",
+            Self::SlhDsaShake192f => "SLH-DSA-SHAKE-192f",
+            Self::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
+            Self::SlhDsaShake256f => "SLH-DSA-SHAKE-256f",
+            Self::MlDsa65Ed25519 => "MLDSA65-Ed25519-SHA512",
+        }
+    }
+
+    /// NIST Post-Quantum Security Category (`1`, `2`, `3`, or `5`).
+    #[inline]
+    pub const fn nist_category(self) -> u8 {
+        match self {
+            Self::SlhDsaShake128s | Self::SlhDsaShake128f => 1,
+            Self::MlDsa44 => 2,
+            Self::MlDsa65
+            | Self::SlhDsaShake192s
+            | Self::SlhDsaShake192f
+            | Self::MlDsa65Ed25519 => 3,
+            Self::MlDsa87 | Self::SlhDsaShake256s | Self::SlhDsaShake256f => 5,
+        }
+    }
+
+    /// Returns `true` if this algorithm combines classical and post-quantum security.
+    #[inline]
+    pub const fn is_hybrid(self) -> bool {
+        matches!(self, Self::MlDsa65Ed25519)
+    }
+
+    /// Returns the official RFC 9881 / RFC 9909 NIST CSOR OID string if standardized.
+    #[inline]
+    pub const fn oid(self) -> Option<&'static str> {
+        match self {
+            Self::MlDsa44 => Some("2.16.840.1.101.3.4.3.17"),
+            Self::MlDsa65 => Some("2.16.840.1.101.3.4.3.18"),
+            Self::MlDsa87 => Some("2.16.840.1.101.3.4.3.19"),
+            Self::SlhDsaShake128s => Some("2.16.840.1.101.3.4.3.26"),
+            Self::SlhDsaShake128f => Some("2.16.840.1.101.3.4.3.27"),
+            Self::SlhDsaShake192s => Some("2.16.840.1.101.3.4.3.28"),
+            Self::SlhDsaShake192f => Some("2.16.840.1.101.3.4.3.29"),
+            Self::SlhDsaShake256s => Some("2.16.840.1.101.3.4.3.30"),
+            Self::SlhDsaShake256f => Some("2.16.840.1.101.3.4.3.31"),
+            Self::MlDsa65Ed25519 => None,
+        }
+    }
+}

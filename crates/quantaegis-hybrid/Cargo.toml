@@ -1,0 +1,25 @@
+[package]
+name = "quantaegis-hybrid"
+description = "Post-quantum / classical hybrid KEMs (CFRG X-Wing) and composite signatures (IETF LAMPS MLDSA65-Ed25519-SHA512) in pure no_std Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = ["quantaegis-core/std", "quantaegis-sha3/std", "quantaegis-ml-kem/std", "quantaegis-ml-dsa/std"]
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+quantaegis-core = { path = "../quantaegis-core" }
+quantaegis-ml-dsa = { path = "../quantaegis-ml-dsa" }
+quantaegis-ml-kem = { path = "../quantaegis-ml-kem" }
+quantaegis-sha3 = { path = "../quantaegis-sha3" }
+sha2 = { version = "0.10", default-features = false }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+
+[lints]
+workspace = true

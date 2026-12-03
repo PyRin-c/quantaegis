@@ -1,0 +1,53 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Lockfile policy:
+# Uncomment Cargo.lock once this workspace ships binary crates / pinned CI verification.
+# Pure library crates conventionally omit Cargo.lock.
+# Cargo.lock
+
+# Benchmarks, profiling, and coverage
+*.profraw
+*.profdata
+lcov.info
+tarpaulin-report.*
+/target/criterion/
+
+# Fuzzing artifacts and local corpora
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+
+# External test vectors cache (if fetched dynamically)
+/.cache/
+
+# Python / maturin / pytest artifacts
+/.venv/
+/dist/
+/build/
+*.whl
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+python/quantaegis/*.pyd
+python/quantaegis/*.so
+python/quantaegis/*.dylib
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Internal / private documentation (never published)
+/docs_inside/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini

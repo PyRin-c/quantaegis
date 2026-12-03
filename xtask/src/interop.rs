@@ -1,0 +1,408 @@
+//! Live bidirectional ML-KEM-768 and ML-KEM-1024 interoperability verification against
+//! Go's official FIPS 140 standard library `crypto/mlkem`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use quantaegis_core::{CryptoRng, Error, Kem, Result as PqcResult, Signature};
+use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
+use quantaegis_ml_kem::{MlKem768, MlKem1024, ml_kem_768, ml_kem_1024};
+
+struct OsRng;
+
+impl CryptoRng for OsRng {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> PqcResult<()> {
+        getrandom::fill(dest).map_err(|_| Error::RngFailure)
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[(b >> 4) as usize]));
+        out.push(char::from(HEX[(b & 0x0F) as usize]));
+    }
+    out
+}
+
+fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err(String::from("odd hex length"));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = decode_nibble(chunk[0])?;
+        let lo = decode_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn decode_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex byte: {b}")),
+    }
+}
+
+fn send_cmd<W: Write, R: BufRead>(
+    stdin: &mut W,
+    stdout: &mut R,
+    cmd: &str,
+) -> Result<String, String> {
+    writeln!(stdin, "{cmd}").map_err(|e| format!("write to go helper failed: {e}"))?;
+    stdin.flush().map_err(|e| format!("flush failed: {e}"))?;
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .map_err(|e| format!("read from go helper failed: {e}"))?;
+    Ok(line.trim().to_string())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run() -> Result<(), String> {
+    const ROUNDS: usize = 50;
+    println!(
+        "=== [Phase 2] Bidirectional Interop: Rust quantaegis-ml-kem <-> Go stdlib crypto/mlkem ==="
+    );
+
+    let mut child = Command::new("go")
+        .args(["run", "tests/interop/go_mlkem_interop.go"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch Go interop helper (is `go` installed?): {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| String::from("failed to capture go stdin"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| String::from("failed to capture go stdout"))?;
+    let mut stdout = BufReader::new(stdout_pipe);
+    let mut rng = OsRng;
+
+    // 1. ML-KEM-768 bidirectional handshakes
+    for round in 0..ROUNDS {
+        // Direction A: Rust KeyGen -> Go Encaps -> Rust Decaps
+        let (ek, dk) = MlKem768::keygen(&mut rng).map_err(|e| e.to_string())?;
+        let resp = send_cmd(
+            &mut stdin,
+            &mut stdout,
+            &format!("ENCAPS 768 {}", to_hex(ek.as_bytes())),
+        )?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != "OK" {
+            return Err(format!(
+                "768 Rust->Go encaps failed at round {round}: {resp}"
+            ));
+        }
+        let ct_bytes = from_hex(parts[1])?;
+        let ss_go = from_hex(parts[2])?;
+        let ct = ml_kem_768::Ciphertext::from_bytes(&ct_bytes).map_err(|e| e.to_string())?;
+        let ss_rust = MlKem768::decaps(&dk, &ct).map_err(|e| e.to_string())?;
+        if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
+            return Err(format!(
+                "768 Rust->Go shared secret mismatch at round {round}"
+            ));
+        }
+
+        // Tamper 1 bit -> Rust implicit rejection must differ from Go shared secret
+        let mut bad_ct = ct_bytes;
+        let bad_idx = round % bad_ct.len();
+        bad_ct[bad_idx] ^= 0x01;
+        let bad_ct_parsed =
+            ml_kem_768::Ciphertext::from_bytes(&bad_ct).map_err(|e| e.to_string())?;
+        let ss_rej = MlKem768::decaps(&dk, &bad_ct_parsed).map_err(|e| e.to_string())?;
+        if ss_rej.expose_secret().as_slice() == ss_go.as_slice() {
+            return Err(format!("768 implicit rejection failed at round {round}"));
+        }
+
+        // Direction B: Go KeyGen -> Rust Encaps -> Go Decaps
+        let resp = send_cmd(&mut stdin, &mut stdout, "KEYGEN 768")?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != "OK" {
+            return Err(format!("768 Go keygen failed at round {round}: {resp}"));
+        }
+        let go_seed_hex = parts[1];
+        let go_ek_bytes = from_hex(parts[2])?;
+        let go_ek = ml_kem_768::EncapsulationKey::from_bytes(&go_ek_bytes)
+            .map_err(|e| format!("Rust rejected valid Go ML-KEM-768 ek: {e}"))?;
+        let (ct_rust, ss_rust) = MlKem768::encaps(&go_ek, &mut rng).map_err(|e| e.to_string())?;
+
+        let resp = send_cmd(
+            &mut stdin,
+            &mut stdout,
+            &format!("DECAPS 768 {go_seed_hex} {}", to_hex(ct_rust.as_bytes())),
+        )?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 2 || parts[0] != "OK" {
+            return Err(format!("768 Go decaps failed at round {round}: {resp}"));
+        }
+        let ss_go = from_hex(parts[1])?;
+        if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
+            return Err(format!(
+                "768 Go->Rust shared secret mismatch at round {round}"
+            ));
+        }
+    }
+    println!(
+        "  [PASS] ML-KEM-768:  {ROUNDS} Rust->Go + {ROUNDS} Go->Rust live handshakes & tampering checks"
+    );
+
+    // 2. ML-KEM-1024 bidirectional handshakes
+    for round in 0..ROUNDS {
+        // Direction A: Rust KeyGen -> Go Encaps -> Rust Decaps
+        let (ek, dk) = MlKem1024::keygen(&mut rng).map_err(|e| e.to_string())?;
+        let resp = send_cmd(
+            &mut stdin,
+            &mut stdout,
+            &format!("ENCAPS 1024 {}", to_hex(ek.as_bytes())),
+        )?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != "OK" {
+            return Err(format!(
+                "1024 Rust->Go encaps failed at round {round}: {resp}"
+            ));
+        }
+        let ct_bytes = from_hex(parts[1])?;
+        let ss_go = from_hex(parts[2])?;
+        let ct = ml_kem_1024::Ciphertext::from_bytes(&ct_bytes).map_err(|e| e.to_string())?;
+        let ss_rust = MlKem1024::decaps(&dk, &ct).map_err(|e| e.to_string())?;
+        if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
+            return Err(format!(
+                "1024 Rust->Go shared secret mismatch at round {round}"
+            ));
+        }
+
+        // Direction B: Go KeyGen -> Rust Encaps -> Go Decaps
+        let resp = send_cmd(&mut stdin, &mut stdout, "KEYGEN 1024")?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != "OK" {
+            return Err(format!("1024 Go keygen failed at round {round}: {resp}"));
+        }
+        let go_seed_hex = parts[1];
+        let go_ek_bytes = from_hex(parts[2])?;
+        let go_ek = ml_kem_1024::EncapsulationKey::from_bytes(&go_ek_bytes)
+            .map_err(|e| format!("Rust rejected valid Go ML-KEM-1024 ek: {e}"))?;
+        let (ct_rust, ss_rust) = MlKem1024::encaps(&go_ek, &mut rng).map_err(|e| e.to_string())?;
+
+        let resp = send_cmd(
+            &mut stdin,
+            &mut stdout,
+            &format!("DECAPS 1024 {go_seed_hex} {}", to_hex(ct_rust.as_bytes())),
+        )?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 2 || parts[0] != "OK" {
+            return Err(format!("1024 Go decaps failed at round {round}: {resp}"));
+        }
+        let ss_go = from_hex(parts[1])?;
+        if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
+            return Err(format!(
+                "1024 Go->Rust shared secret mismatch at round {round}"
+            ));
+        }
+    }
+    println!("  [PASS] ML-KEM-1024: {ROUNDS} Rust->Go + {ROUNDS} Go->Rust live handshakes");
+
+    // 3. Invalid encapsulation key agreement (coeff 0 == 3329)
+    let (ek, _dk) = MlKem768::keygen(&mut rng).map_err(|e| e.to_string())?;
+    let mut bad_ek = *ek.as_bytes();
+    bad_ek[0] = 0x01;
+    bad_ek[1] = (bad_ek[1] & 0xF0) | 0x0D;
+    let rust_rejected = ml_kem_768::EncapsulationKey::from_bytes(&bad_ek).is_err();
+    let go_resp = send_cmd(
+        &mut stdin,
+        &mut stdout,
+        &format!("ENCAPS 768 {}", to_hex(&bad_ek)),
+    )?;
+    if !rust_rejected || !go_resp.starts_with("ERR") {
+        return Err(format!(
+            "invalid ek agreement failed: rust_rejected={rust_rejected}, go_resp={go_resp}"
+        ));
+    }
+    println!("  [PASS] Invalid ek (coeff == 3329) rejected identically by both Rust and Go");
+
+    let _ = writeln!(stdin, "QUIT");
+    let _ = child.wait();
+
+    run_mldsa_interop(&mut rng)?;
+    Ok(())
+}
+
+fn opt_hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        String::from("-")
+    } else {
+        to_hex(bytes)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mldsa_variant<S, V, G>(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    rng: &mut OsRng,
+    tag: &str,
+    rounds: usize,
+    parse_vk: impl Fn(&[u8]) -> PqcResult<V>,
+    parse_sig: impl Fn(&[u8]) -> PqcResult<G>,
+    vk_bytes: impl Fn(&V) -> &[u8],
+    sig_bytes: impl Fn(&G) -> &[u8],
+) -> Result<(), String>
+where
+    S: Signature<VerifyingKey = V, Sig = G>,
+{
+    for round in 0..rounds {
+        let msg = format!("interop-mldsa-{tag}-round-{round}");
+        let ctx = if round % 2 == 0 {
+            format!("ctx-{round}")
+        } else {
+            String::new()
+        };
+
+        // Direction A: Rust KeyGen + Sign -> Go Verify
+        let (vk, sk) = S::keygen(rng).map_err(|e| e.to_string())?;
+        let sig = S::sign(&sk, msg.as_bytes(), ctx.as_bytes(), rng).map_err(|e| e.to_string())?;
+        let resp = send_cmd(
+            stdin,
+            stdout,
+            &format!(
+                "VERIFY {tag} {} {} {} {}",
+                to_hex(vk_bytes(&vk)),
+                opt_hex(msg.as_bytes()),
+                opt_hex(ctx.as_bytes()),
+                to_hex(sig_bytes(&sig))
+            ),
+        )?;
+        if resp != "OK" {
+            return Err(format!(
+                "ML-DSA-{tag} Rust->Go verify failed at round {round}: {resp}"
+            ));
+        }
+
+        // Tampered signature must be rejected by Go too.
+        let mut bad_sig = sig_bytes(&sig).to_vec();
+        let flip_idx = round % bad_sig.len();
+        bad_sig[flip_idx] ^= 0x01;
+        let resp_bad = send_cmd(
+            stdin,
+            stdout,
+            &format!(
+                "VERIFY {tag} {} {} {} {}",
+                to_hex(vk_bytes(&vk)),
+                opt_hex(msg.as_bytes()),
+                opt_hex(ctx.as_bytes()),
+                to_hex(&bad_sig)
+            ),
+        )?;
+        if !resp_bad.starts_with("ERR") {
+            return Err(format!(
+                "ML-DSA-{tag} Go accepted tampered Rust signature at round {round}"
+            ));
+        }
+
+        // Direction B: Go KeyGen + Sign -> Rust Verify
+        let resp = send_cmd(
+            stdin,
+            stdout,
+            &format!(
+                "KEYGEN_SIGN {tag} {} {}",
+                opt_hex(msg.as_bytes()),
+                opt_hex(ctx.as_bytes())
+            ),
+        )?;
+        let parts: Vec<&str> = resp.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != "OK" {
+            return Err(format!(
+                "ML-DSA-{tag} Go keygen/sign failed at round {round}: {resp}"
+            ));
+        }
+        let go_vk = parse_vk(&from_hex(parts[1])?).map_err(|e| e.to_string())?;
+        let go_sig = parse_sig(&from_hex(parts[2])?).map_err(|e| e.to_string())?;
+        S::verify(&go_vk, msg.as_bytes(), ctx.as_bytes(), &go_sig).map_err(|e| {
+            format!("ML-DSA-{tag} Rust rejected valid Go signature at round {round}: {e}")
+        })?;
+    }
+    println!("  [PASS] ML-DSA-{tag}: {rounds} Rust->Go + {rounds} Go->Rust live signatures");
+    Ok(())
+}
+
+fn run_mldsa_interop(rng: &mut OsRng) -> Result<(), String> {
+    const ROUNDS: usize = 20;
+    // `crypto/mldsa` was added in Go 1.26; skip gracefully on older Go toolchains.
+    let has_mldsa = Command::new("go")
+        .args(["doc", "crypto/mldsa"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_mldsa {
+        println!("  [SKIP] Go toolchain does not include crypto/mldsa (requires Go 1.26+)");
+        return Ok(());
+    }
+
+    println!(
+        "=== [Phase 4] Bidirectional Interop: Rust quantaegis-ml-dsa <-> Go stdlib crypto/mldsa ==="
+    );
+    let mut child = Command::new("go")
+        .args(["run", "tests/interop/go_mldsa_interop.go"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch Go ML-DSA interop helper: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| String::from("failed to capture go stdin"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| String::from("failed to capture go stdout"))?;
+    let mut stdout = BufReader::new(stdout_pipe);
+
+    run_mldsa_variant::<MlDsa44, _, _>(
+        &mut stdin,
+        &mut stdout,
+        rng,
+        "44",
+        ROUNDS,
+        ml_dsa_44::VerifyingKey::from_bytes,
+        ml_dsa_44::Signature::from_bytes,
+        |v| v.as_bytes(),
+        |s| s.as_bytes(),
+    )?;
+    run_mldsa_variant::<MlDsa65, _, _>(
+        &mut stdin,
+        &mut stdout,
+        rng,
+        "65",
+        ROUNDS,
+        ml_dsa_65::VerifyingKey::from_bytes,
+        ml_dsa_65::Signature::from_bytes,
+        |v| v.as_bytes(),
+        |s| s.as_bytes(),
+    )?;
+    run_mldsa_variant::<MlDsa87, _, _>(
+        &mut stdin,
+        &mut stdout,
+        rng,
+        "87",
+        ROUNDS,
+        ml_dsa_87::VerifyingKey::from_bytes,
+        ml_dsa_87::Signature::from_bytes,
+        |v| v.as_bytes(),
+        |s| s.as_bytes(),
+    )?;
+
+    let _ = writeln!(stdin, "QUIT");
+    let _ = child.wait();
+    Ok(())
+}

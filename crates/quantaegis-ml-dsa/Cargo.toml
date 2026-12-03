@@ -1,0 +1,20 @@
+[package]
+name = "quantaegis-ml-dsa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust, no_std, zero-unsafe implementation of NIST FIPS 204 ML-DSA (ML-DSA-44 / 65 / 87)"
+
+[features]
+default = []
+std = ["quantaegis-core/std", "quantaegis-sha3/std"]
+
+[dependencies]
+quantaegis-core = { path = "../quantaegis-core" }
+quantaegis-sha3 = { path = "../quantaegis-sha3" }
+
+[lints]
+workspace = true

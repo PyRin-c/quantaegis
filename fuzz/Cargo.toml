@@ -1,0 +1,20 @@
+[package]
+name = "quantaegis-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+quantaegis-ml-kem = { path = "../crates/quantaegis-ml-kem" }
+quantaegis-sha3 = { path = "../crates/quantaegis-sha3" }
+
+[[bin]]
+name = "ml_kem_parse_decaps"
+path = "fuzz_targets/ml_kem_parse_decaps.rs"
+test = false
+doc = false
+bench = false

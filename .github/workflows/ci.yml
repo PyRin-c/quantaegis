@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy (Rust + C ABI + PyO3 + WASM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy -p xtask --all-targets -- -D warnings
+      - run: cargo clippy -p quantaegis-python --features extension-module -- -D warnings
+      - run: cargo clippy -p quantaegis-wasm --all-targets -- -D warnings
+      - run: cargo clippy -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
+
+  test:
+    name: Rust & C ABI Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets
+      - run: cargo test --doc
+      - run: cargo test --release -- --ignored
+
+  c-abi-smoke:
+    name: C11 Smoke Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p quantaegis-ffi --release
+      - name: Compile and run C11 smoke test against libquantaegis_ffi
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I crates/quantaegis-ffi/include \
+            crates/quantaegis-ffi/examples/smoke.c \
+            -L target/release -lquantaegis_ffi \
+            -Wl,-rpath,target/release \
+            -o target/release/quantaegis_smoke
+          ./target/release/quantaegis_smoke
+
+  python:
+    name: Python PyO3 + maturin (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install maturin, pytest, and cffi
+        run: python -m pip install --upgrade pip maturin pytest cffi
+      - name: Build C ABI shared library for cross-binding tests
+        run: cargo build -p quantaegis-ffi --release
+      - name: Build and install PyO3 wheel via maturin
+        run: |
+          maturin build --release --out dist
+          python -m pip install --force-reinstall dist/*.whl
+      - name: Run Python + C ABI pytest suite
+        run: pytest -v
+
+  wasm:
+    name: WebAssembly (wasm32 + Node.js)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build standalone quantaegis_wasm.wasm binary
+        run: cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release
+      - name: Run Node.js WebAssembly test suite
+        run: node --test wasm/test/quantaegis.test.mjs
+
+  hardening:
+    name: Pre-Audit Hardening, Interop & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - uses: Swatinem/rust-cache@v2
+      - name: Release assembly audit (Layer 1 zero division & zeroize DSE check)
+        run: cargo run --release -p xtask -- asm-audit
+      - name: Live bidirectional interop against Go stdlib (crypto/mlkem & crypto/mldsa)
+        run: cargo run --release -p xtask -- interop
+      - name: Supply-chain gate & reproducible CycloneDX 1.5 SBOM
+        run: cargo run --release -p xtask -- sbom
+
+  no-std:
+    name: no_std Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf,wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
+
+  doc:
+    name: Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps

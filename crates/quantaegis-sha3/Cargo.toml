@@ -1,0 +1,19 @@
+[package]
+name = "quantaegis-sha3"
+description = "From-scratch, pure-Rust, no_std FIPS 202 (SHA-3 and SHAKE XOF) implementation for the quantaegis-* workspace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = ["quantaegis-core/std"]
+
+[dependencies]
+quantaegis-core = { path = "../quantaegis-core" }
+
+[lints]
+workspace = true

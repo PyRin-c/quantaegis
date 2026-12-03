@@ -1,0 +1,23 @@
+[package]
+name = "quantaegis-sdk"
+description = "Commercial migration & crypto-agility SDK (policies, KEM+AEAD envelope encryption, ML-DSA signing agility, key rotation, RFC 9935 & RFC 9881 DER/PEM)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+getrandom = "0.4"
+quantaegis-core = { path = "../quantaegis-core", features = ["std"] }
+quantaegis-hybrid = { path = "../quantaegis-hybrid", features = ["std"] }
+quantaegis-ml-dsa = { path = "../quantaegis-ml-dsa", features = ["std"] }
+quantaegis-ml-kem = { path = "../quantaegis-ml-kem", features = ["std"] }
+quantaegis-sha3 = { path = "../quantaegis-sha3", features = ["std"] }
+quantaegis-slh-dsa = { path = "../quantaegis-slh-dsa", features = ["std"] }
+
+[lints]
+workspace = true

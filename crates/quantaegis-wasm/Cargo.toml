@@ -1,0 +1,43 @@
+[package]
+name = "quantaegis-wasm"
+description = "Standalone WebAssembly (wasm32-unknown-unknown) runtime for FIPS 202/203/204/205 and IETF Hybrid PQC (Browser / Node.js / Cloudflare Workers)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "quantaegis_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+quantaegis-core = { path = "../quantaegis-core" }
+quantaegis-hybrid = { path = "../quantaegis-hybrid" }
+quantaegis-ml-dsa = { path = "../quantaegis-ml-dsa" }
+quantaegis-ml-kem = { path = "../quantaegis-ml-kem" }
+quantaegis-sha3 = { path = "../quantaegis-sha3" }
+quantaegis-slh-dsa = { path = "../quantaegis-slh-dsa" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.4"
+
+# Layer 3 WASM linear-memory FFI boundary: unsafe is strictly confined to validated
+# pointer/length conversions and allocator exports, while all Layer 1/2 crates stay #![forbid(unsafe_code)].
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+missing_safety_doc = "allow"

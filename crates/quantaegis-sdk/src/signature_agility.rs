@@ -1,0 +1,810 @@
+//! Crypto-agile digital signature keys, self-describing wire formats, and zero-downtime
+//! verification keyrings across **ML-DSA** (FIPS 204), **SLH-DSA** (FIPS 205), and
+//! **Composite `MLDSA65-Ed25519-SHA512`** (IETF LAMPS hybrid).
+
+use core::fmt;
+
+use quantaegis_core::{Error, Result, Signature as SignatureTrait, Zeroize};
+use quantaegis_hybrid::{MlDsa65Ed25519, mldsa65_ed25519};
+use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
+use quantaegis_slh_dsa::{
+    SlhDsaShake128f, SlhDsaShake128s, SlhDsaShake192f, SlhDsaShake192s, SlhDsaShake256f,
+    SlhDsaShake256s, slh_dsa_shake_128f, slh_dsa_shake_128s, slh_dsa_shake_192f,
+    slh_dsa_shake_192s, slh_dsa_shake_256f, slh_dsa_shake_256s,
+};
+
+use crate::OsRng;
+use crate::algorithm::SignatureAlgorithm;
+use crate::policy::SecurityPolicy;
+
+const VERIFYING_KEY_MAGIC: [u8; 4] = *b"QAVK";
+const SIGNING_KEY_MAGIC: [u8; 4] = *b"QASG";
+const SIGNATURE_MAGIC: [u8; 4] = *b"QADS";
+const WIRE_VERSION: u8 = 1;
+const WIRE_HEADER_LEN: usize = 4 + 1 + 2 + 4;
+
+#[derive(Clone, Eq, PartialEq)]
+enum VerifyingInner {
+    MlDsa44(Box<ml_dsa_44::VerifyingKey>),
+    MlDsa65(Box<ml_dsa_65::VerifyingKey>),
+    MlDsa87(Box<ml_dsa_87::VerifyingKey>),
+    SlhDsaShake128s(Box<slh_dsa_shake_128s::VerifyingKey>),
+    SlhDsaShake128f(Box<slh_dsa_shake_128f::VerifyingKey>),
+    SlhDsaShake192s(Box<slh_dsa_shake_192s::VerifyingKey>),
+    SlhDsaShake192f(Box<slh_dsa_shake_192f::VerifyingKey>),
+    SlhDsaShake256s(Box<slh_dsa_shake_256s::VerifyingKey>),
+    SlhDsaShake256f(Box<slh_dsa_shake_256f::VerifyingKey>),
+    MlDsa65Ed25519(Box<mldsa65_ed25519::VerifyingKey>),
+}
+
+/// Self-describing crypto-agile public verifying key (`ML-DSA`, `SLH-DSA`, or `MLDSA65-Ed25519`).
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgileVerifyingKey {
+    inner: VerifyingInner,
+}
+
+impl AgileVerifyingKey {
+    /// Returns the signature algorithm of this verifying key.
+    pub const fn algorithm(&self) -> SignatureAlgorithm {
+        match &self.inner {
+            VerifyingInner::MlDsa44(_) => SignatureAlgorithm::MlDsa44,
+            VerifyingInner::MlDsa65(_) => SignatureAlgorithm::MlDsa65,
+            VerifyingInner::MlDsa87(_) => SignatureAlgorithm::MlDsa87,
+            VerifyingInner::SlhDsaShake128s(_) => SignatureAlgorithm::SlhDsaShake128s,
+            VerifyingInner::SlhDsaShake128f(_) => SignatureAlgorithm::SlhDsaShake128f,
+            VerifyingInner::SlhDsaShake192s(_) => SignatureAlgorithm::SlhDsaShake192s,
+            VerifyingInner::SlhDsaShake192f(_) => SignatureAlgorithm::SlhDsaShake192f,
+            VerifyingInner::SlhDsaShake256s(_) => SignatureAlgorithm::SlhDsaShake256s,
+            VerifyingInner::SlhDsaShake256f(_) => SignatureAlgorithm::SlhDsaShake256f,
+            VerifyingInner::MlDsa65Ed25519(_) => SignatureAlgorithm::MlDsa65Ed25519,
+        }
+    }
+
+    /// Returns the raw algorithm verifying key bytes without agile framing.
+    pub fn raw_bytes(&self) -> &[u8] {
+        match &self.inner {
+            VerifyingInner::MlDsa44(k) => k.as_bytes(),
+            VerifyingInner::MlDsa65(k) => k.as_bytes(),
+            VerifyingInner::MlDsa87(k) => k.as_bytes(),
+            VerifyingInner::SlhDsaShake128s(k) => k.as_bytes(),
+            VerifyingInner::SlhDsaShake128f(k) => k.as_bytes(),
+            VerifyingInner::SlhDsaShake192s(k) => k.as_bytes(),
+            VerifyingInner::SlhDsaShake192f(k) => k.as_bytes(),
+            VerifyingInner::SlhDsaShake256s(k) => k.as_bytes(),
+            VerifyingInner::SlhDsaShake256f(k) => k.as_bytes(),
+            VerifyingInner::MlDsa65Ed25519(k) => k.as_bytes(),
+        }
+    }
+
+    /// Constructs an agile verifying key from raw algorithm bytes, enforcing `policy`.
+    pub fn from_raw(policy: SecurityPolicy, alg: SignatureAlgorithm, raw: &[u8]) -> Result<Self> {
+        policy.validate_signature(alg)?;
+        let inner = match alg {
+            SignatureAlgorithm::MlDsa44 => {
+                VerifyingInner::MlDsa44(Box::new(ml_dsa_44::VerifyingKey::from_bytes(raw)?))
+            }
+            SignatureAlgorithm::MlDsa65 => {
+                VerifyingInner::MlDsa65(Box::new(ml_dsa_65::VerifyingKey::from_bytes(raw)?))
+            }
+            SignatureAlgorithm::MlDsa87 => {
+                VerifyingInner::MlDsa87(Box::new(ml_dsa_87::VerifyingKey::from_bytes(raw)?))
+            }
+            SignatureAlgorithm::SlhDsaShake128s => VerifyingInner::SlhDsaShake128s(Box::new(
+                slh_dsa_shake_128s::VerifyingKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake128f => VerifyingInner::SlhDsaShake128f(Box::new(
+                slh_dsa_shake_128f::VerifyingKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake192s => VerifyingInner::SlhDsaShake192s(Box::new(
+                slh_dsa_shake_192s::VerifyingKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake192f => VerifyingInner::SlhDsaShake192f(Box::new(
+                slh_dsa_shake_192f::VerifyingKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake256s => VerifyingInner::SlhDsaShake256s(Box::new(
+                slh_dsa_shake_256s::VerifyingKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake256f => VerifyingInner::SlhDsaShake256f(Box::new(
+                slh_dsa_shake_256f::VerifyingKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::MlDsa65Ed25519 => VerifyingInner::MlDsa65Ed25519(Box::new(
+                mldsa65_ed25519::VerifyingKey::from_bytes(raw)?,
+            )),
+        };
+        Ok(Self { inner })
+    }
+
+    /// Serializes into self-describing wire bytes (`PQVK || ver || alg_id || len || raw`).
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let raw = self.raw_bytes();
+        let mut out = Vec::with_capacity(WIRE_HEADER_LEN + raw.len());
+        out.extend_from_slice(&VERIFYING_KEY_MAGIC);
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&self.algorithm().wire_id().to_be_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(raw);
+        out
+    }
+
+    /// Deserializes from self-describing wire bytes while enforcing `policy`.
+    pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+        let (alg, raw) = parse_wire_frame(VERIFYING_KEY_MAGIC, bytes, Error::InvalidVerifyingKey)?;
+        Self::from_raw(policy, alg, raw)
+    }
+
+    /// Verifies an agile signature `sig` over `msg` and context `ctx` while enforcing `policy`.
+    pub fn verify(
+        &self,
+        policy: SecurityPolicy,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &AgileSignature,
+    ) -> Result<()> {
+        let alg = self.algorithm();
+        policy.validate_signature(alg)?;
+        if sig.algorithm() != alg {
+            return Err(Error::InvalidSignature);
+        }
+        let raw = sig.raw_bytes();
+        match &self.inner {
+            VerifyingInner::MlDsa44(vk) => {
+                let s = ml_dsa_44::Signature::from_bytes(raw)?;
+                MlDsa44::verify(vk, msg, ctx, &s)
+            }
+            VerifyingInner::MlDsa65(vk) => {
+                let s = ml_dsa_65::Signature::from_bytes(raw)?;
+                MlDsa65::verify(vk, msg, ctx, &s)
+            }
+            VerifyingInner::MlDsa87(vk) => {
+                let s = ml_dsa_87::Signature::from_bytes(raw)?;
+                MlDsa87::verify(vk, msg, ctx, &s)
+            }
+            VerifyingInner::SlhDsaShake128s(vk) => vk.verify_bytes(msg, ctx, raw),
+            VerifyingInner::SlhDsaShake128f(vk) => vk.verify_bytes(msg, ctx, raw),
+            VerifyingInner::SlhDsaShake192s(vk) => vk.verify_bytes(msg, ctx, raw),
+            VerifyingInner::SlhDsaShake192f(vk) => vk.verify_bytes(msg, ctx, raw),
+            VerifyingInner::SlhDsaShake256s(vk) => vk.verify_bytes(msg, ctx, raw),
+            VerifyingInner::SlhDsaShake256f(vk) => vk.verify_bytes(msg, ctx, raw),
+            VerifyingInner::MlDsa65Ed25519(vk) => {
+                let s = mldsa65_ed25519::Signature::from_bytes(raw)?;
+                MlDsa65Ed25519::verify(vk, msg, ctx, &s)
+            }
+        }
+    }
+
+    /// Verifies `sig` against a keyring of trusted verifying keys for zero-downtime migration
+    /// across signature algorithms (e.g., `ML-DSA-65`, `MLDSA65-Ed25519-SHA512`, `SLH-DSA-SHAKE-192f`).
+    pub fn verify_with_keyring(
+        policy: SecurityPolicy,
+        keyring: &[&Self],
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &AgileSignature,
+    ) -> Result<SignatureAlgorithm> {
+        let sig_alg = sig.algorithm();
+        policy.validate_signature(sig_alg)?;
+        for vk in keyring {
+            if vk.algorithm() == sig_alg && vk.verify(policy, msg, ctx, sig).is_ok() {
+                return Ok(sig_alg);
+            }
+        }
+        Err(Error::InvalidSignature)
+    }
+}
+
+impl fmt::Debug for AgileVerifyingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AgileVerifyingKey({}, {} bytes)",
+            self.algorithm().name(),
+            self.raw_bytes().len()
+        )
+    }
+}
+
+enum SigningInner {
+    MlDsa44(Box<ml_dsa_44::SigningKey>),
+    MlDsa65(Box<ml_dsa_65::SigningKey>),
+    MlDsa87(Box<ml_dsa_87::SigningKey>),
+    SlhDsaShake128s(Box<slh_dsa_shake_128s::SigningKey>),
+    SlhDsaShake128f(Box<slh_dsa_shake_128f::SigningKey>),
+    SlhDsaShake192s(Box<slh_dsa_shake_192s::SigningKey>),
+    SlhDsaShake192f(Box<slh_dsa_shake_192f::SigningKey>),
+    SlhDsaShake256s(Box<slh_dsa_shake_256s::SigningKey>),
+    SlhDsaShake256f(Box<slh_dsa_shake_256f::SigningKey>),
+    MlDsa65Ed25519(Box<mldsa65_ed25519::SigningKey>),
+}
+
+/// Self-describing crypto-agile private signing key (zeroized on drop, redacted in `Debug`).
+pub struct AgileSigningKey {
+    inner: SigningInner,
+}
+
+/// Helper to sign SLH-DSA directly into a heap-allocated `Vec<u8>` without 50 KiB stack frames.
+fn alloc_slh_sig_buf<const SIG_LEN: usize, F>(f: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(&mut [u8; SIG_LEN]) -> Result<()>,
+{
+    let mut boxed = vec![0u8; SIG_LEN].into_boxed_slice();
+    let arr: &mut [u8; SIG_LEN] = boxed
+        .as_mut()
+        .try_into()
+        .map_err(|_| Error::InvalidLength {
+            expected: SIG_LEN,
+            actual: 0,
+        })?;
+    f(arr)?;
+    Ok(boxed.into_vec())
+}
+
+impl AgileSigningKey {
+    /// Returns the signature algorithm of this signing key.
+    pub const fn algorithm(&self) -> SignatureAlgorithm {
+        match &self.inner {
+            SigningInner::MlDsa44(_) => SignatureAlgorithm::MlDsa44,
+            SigningInner::MlDsa65(_) => SignatureAlgorithm::MlDsa65,
+            SigningInner::MlDsa87(_) => SignatureAlgorithm::MlDsa87,
+            SigningInner::SlhDsaShake128s(_) => SignatureAlgorithm::SlhDsaShake128s,
+            SigningInner::SlhDsaShake128f(_) => SignatureAlgorithm::SlhDsaShake128f,
+            SigningInner::SlhDsaShake192s(_) => SignatureAlgorithm::SlhDsaShake192s,
+            SigningInner::SlhDsaShake192f(_) => SignatureAlgorithm::SlhDsaShake192f,
+            SigningInner::SlhDsaShake256s(_) => SignatureAlgorithm::SlhDsaShake256s,
+            SigningInner::SlhDsaShake256f(_) => SignatureAlgorithm::SlhDsaShake256f,
+            SigningInner::MlDsa65Ed25519(_) => SignatureAlgorithm::MlDsa65Ed25519,
+        }
+    }
+
+    /// Exposes the raw signing key bytes.
+    pub fn expose_raw_bytes(&self) -> &[u8] {
+        match &self.inner {
+            SigningInner::MlDsa44(k) => k.expose_bytes(),
+            SigningInner::MlDsa65(k) => k.expose_bytes(),
+            SigningInner::MlDsa87(k) => k.expose_bytes(),
+            SigningInner::SlhDsaShake128s(k) => k.expose_bytes(),
+            SigningInner::SlhDsaShake128f(k) => k.expose_bytes(),
+            SigningInner::SlhDsaShake192s(k) => k.expose_bytes(),
+            SigningInner::SlhDsaShake192f(k) => k.expose_bytes(),
+            SigningInner::SlhDsaShake256s(k) => k.expose_bytes(),
+            SigningInner::SlhDsaShake256f(k) => k.expose_bytes(),
+            SigningInner::MlDsa65Ed25519(k) => k.expose_bytes(),
+        }
+    }
+
+    /// Imports raw signing key bytes while enforcing `policy` and algorithm validation.
+    pub fn from_raw(policy: SecurityPolicy, alg: SignatureAlgorithm, raw: &[u8]) -> Result<Self> {
+        policy.validate_signature(alg)?;
+        let inner = match alg {
+            SignatureAlgorithm::MlDsa44 => {
+                SigningInner::MlDsa44(Box::new(ml_dsa_44::SigningKey::from_bytes(raw)?))
+            }
+            SignatureAlgorithm::MlDsa65 => {
+                SigningInner::MlDsa65(Box::new(ml_dsa_65::SigningKey::from_bytes(raw)?))
+            }
+            SignatureAlgorithm::MlDsa87 => {
+                SigningInner::MlDsa87(Box::new(ml_dsa_87::SigningKey::from_bytes(raw)?))
+            }
+            SignatureAlgorithm::SlhDsaShake128s => SigningInner::SlhDsaShake128s(Box::new(
+                slh_dsa_shake_128s::SigningKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake128f => SigningInner::SlhDsaShake128f(Box::new(
+                slh_dsa_shake_128f::SigningKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake192s => SigningInner::SlhDsaShake192s(Box::new(
+                slh_dsa_shake_192s::SigningKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake192f => SigningInner::SlhDsaShake192f(Box::new(
+                slh_dsa_shake_192f::SigningKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake256s => SigningInner::SlhDsaShake256s(Box::new(
+                slh_dsa_shake_256s::SigningKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::SlhDsaShake256f => SigningInner::SlhDsaShake256f(Box::new(
+                slh_dsa_shake_256f::SigningKey::from_bytes(raw)?,
+            )),
+            SignatureAlgorithm::MlDsa65Ed25519 => SigningInner::MlDsa65Ed25519(Box::new(
+                mldsa65_ed25519::SigningKey::from_bytes(raw)?,
+            )),
+        };
+        Ok(Self { inner })
+    }
+
+    /// Serializes into self-describing wire bytes (`PQSG || ver || alg_id || len || raw`).
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn expose_wire_bytes(&self) -> Vec<u8> {
+        let raw = self.expose_raw_bytes();
+        let mut out = Vec::with_capacity(WIRE_HEADER_LEN + raw.len());
+        out.extend_from_slice(&SIGNING_KEY_MAGIC);
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&self.algorithm().wire_id().to_be_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(raw);
+        out
+    }
+
+    /// Deserializes from self-describing wire bytes while enforcing `policy`.
+    pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+        let (alg, raw) = parse_wire_frame(SIGNING_KEY_MAGIC, bytes, Error::InvalidSigningKey)?;
+        Self::from_raw(policy, alg, raw)
+    }
+
+    /// Signs `msg` with context `ctx` using fresh OS CSPRNG randomness (hedged mode).
+    pub fn sign(&self, policy: SecurityPolicy, msg: &[u8], ctx: &[u8]) -> Result<AgileSignature> {
+        let alg = self.algorithm();
+        policy.validate_signature(alg)?;
+        let mut rng = OsRng;
+        let raw = match &self.inner {
+            SigningInner::MlDsa44(sk) => MlDsa44::sign(sk, msg, ctx, &mut rng)?.as_bytes().to_vec(),
+            SigningInner::MlDsa65(sk) => MlDsa65::sign(sk, msg, ctx, &mut rng)?.as_bytes().to_vec(),
+            SigningInner::MlDsa87(sk) => MlDsa87::sign(sk, msg, ctx, &mut rng)?.as_bytes().to_vec(),
+            SigningInner::SlhDsaShake128s(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_128s::SIG_LEN }, _>(|out| {
+                    sk.sign_into(msg, ctx, &mut rng, out)
+                })?
+            }
+            SigningInner::SlhDsaShake128f(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_128f::SIG_LEN }, _>(|out| {
+                    sk.sign_into(msg, ctx, &mut rng, out)
+                })?
+            }
+            SigningInner::SlhDsaShake192s(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_192s::SIG_LEN }, _>(|out| {
+                    sk.sign_into(msg, ctx, &mut rng, out)
+                })?
+            }
+            SigningInner::SlhDsaShake192f(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_192f::SIG_LEN }, _>(|out| {
+                    sk.sign_into(msg, ctx, &mut rng, out)
+                })?
+            }
+            SigningInner::SlhDsaShake256s(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_256s::SIG_LEN }, _>(|out| {
+                    sk.sign_into(msg, ctx, &mut rng, out)
+                })?
+            }
+            SigningInner::SlhDsaShake256f(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_256f::SIG_LEN }, _>(|out| {
+                    sk.sign_into(msg, ctx, &mut rng, out)
+                })?
+            }
+            SigningInner::MlDsa65Ed25519(sk) => MlDsa65Ed25519::sign(sk, msg, ctx, &mut rng)?
+                .as_bytes()
+                .to_vec(),
+        };
+        Ok(AgileSignature { alg, raw })
+    }
+
+    /// Signs `msg` with context `ctx` in deterministic mode.
+    pub fn sign_deterministic(
+        &self,
+        policy: SecurityPolicy,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> Result<AgileSignature> {
+        let alg = self.algorithm();
+        policy.validate_signature(alg)?;
+        let raw = match &self.inner {
+            SigningInner::MlDsa44(sk) => MlDsa44::sign_deterministic(sk, msg, ctx)?
+                .as_bytes()
+                .to_vec(),
+            SigningInner::MlDsa65(sk) => MlDsa65::sign_deterministic(sk, msg, ctx)?
+                .as_bytes()
+                .to_vec(),
+            SigningInner::MlDsa87(sk) => MlDsa87::sign_deterministic(sk, msg, ctx)?
+                .as_bytes()
+                .to_vec(),
+            SigningInner::SlhDsaShake128s(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_128s::SIG_LEN }, _>(|out| {
+                    sk.sign_deterministic_into(msg, ctx, out)
+                })?
+            }
+            SigningInner::SlhDsaShake128f(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_128f::SIG_LEN }, _>(|out| {
+                    sk.sign_deterministic_into(msg, ctx, out)
+                })?
+            }
+            SigningInner::SlhDsaShake192s(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_192s::SIG_LEN }, _>(|out| {
+                    sk.sign_deterministic_into(msg, ctx, out)
+                })?
+            }
+            SigningInner::SlhDsaShake192f(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_192f::SIG_LEN }, _>(|out| {
+                    sk.sign_deterministic_into(msg, ctx, out)
+                })?
+            }
+            SigningInner::SlhDsaShake256s(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_256s::SIG_LEN }, _>(|out| {
+                    sk.sign_deterministic_into(msg, ctx, out)
+                })?
+            }
+            SigningInner::SlhDsaShake256f(sk) => {
+                alloc_slh_sig_buf::<{ slh_dsa_shake_256f::SIG_LEN }, _>(|out| {
+                    sk.sign_deterministic_into(msg, ctx, out)
+                })?
+            }
+            SigningInner::MlDsa65Ed25519(sk) => MlDsa65Ed25519::sign_deterministic(sk, msg, ctx)?
+                .as_bytes()
+                .to_vec(),
+        };
+        Ok(AgileSignature { alg, raw })
+    }
+}
+
+impl Zeroize for AgileSigningKey {
+    fn zeroize(&mut self) {
+        match &mut self.inner {
+            SigningInner::MlDsa44(k) => k.zeroize(),
+            SigningInner::MlDsa65(k) => k.zeroize(),
+            SigningInner::MlDsa87(k) => k.zeroize(),
+            SigningInner::SlhDsaShake128s(k) => k.zeroize(),
+            SigningInner::SlhDsaShake128f(k) => k.zeroize(),
+            SigningInner::SlhDsaShake192s(k) => k.zeroize(),
+            SigningInner::SlhDsaShake192f(k) => k.zeroize(),
+            SigningInner::SlhDsaShake256s(k) => k.zeroize(),
+            SigningInner::SlhDsaShake256f(k) => k.zeroize(),
+            SigningInner::MlDsa65Ed25519(k) => k.zeroize(),
+        }
+    }
+}
+
+impl Drop for AgileSigningKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for AgileSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AgileSigningKey({}, [REDACTED])",
+            self.algorithm().name()
+        )
+    }
+}
+
+/// Self-describing crypto-agile signature (`PQDS || ver || alg_id || len || raw_sig`).
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgileSignature {
+    alg: SignatureAlgorithm,
+    raw: Vec<u8>,
+}
+
+impl AgileSignature {
+    /// Returns the signature algorithm declared in this signature.
+    #[inline]
+    pub const fn algorithm(&self) -> SignatureAlgorithm {
+        self.alg
+    }
+
+    /// Returns the raw signature bytes.
+    #[inline]
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    /// Serializes into self-describing wire bytes.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(WIRE_HEADER_LEN + self.raw.len());
+        out.extend_from_slice(&SIGNATURE_MAGIC);
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&self.alg.wire_id().to_be_bytes());
+        out.extend_from_slice(&(self.raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(&self.raw);
+        out
+    }
+
+    /// Parses a self-describing agile signature wire frame.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self> {
+        let (alg, raw) = parse_wire_frame(SIGNATURE_MAGIC, bytes, Error::InvalidSignature)?;
+        let expected_len = match alg {
+            SignatureAlgorithm::MlDsa44 => ml_dsa_44::SIG_LEN,
+            SignatureAlgorithm::MlDsa65 => ml_dsa_65::SIG_LEN,
+            SignatureAlgorithm::MlDsa87 => ml_dsa_87::SIG_LEN,
+            SignatureAlgorithm::SlhDsaShake128s => slh_dsa_shake_128s::SIG_LEN,
+            SignatureAlgorithm::SlhDsaShake128f => slh_dsa_shake_128f::SIG_LEN,
+            SignatureAlgorithm::SlhDsaShake192s => slh_dsa_shake_192s::SIG_LEN,
+            SignatureAlgorithm::SlhDsaShake192f => slh_dsa_shake_192f::SIG_LEN,
+            SignatureAlgorithm::SlhDsaShake256s => slh_dsa_shake_256s::SIG_LEN,
+            SignatureAlgorithm::SlhDsaShake256f => slh_dsa_shake_256f::SIG_LEN,
+            SignatureAlgorithm::MlDsa65Ed25519 => mldsa65_ed25519::SIG_LEN,
+        };
+        if raw.len() != expected_len {
+            return Err(Error::InvalidLength {
+                expected: expected_len,
+                actual: raw.len(),
+            });
+        }
+        Ok(Self {
+            alg,
+            raw: raw.to_vec(),
+        })
+    }
+}
+
+impl fmt::Debug for AgileSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AgileSignature({}, {} bytes)",
+            self.alg.name(),
+            self.raw.len()
+        )
+    }
+}
+
+/// Generated crypto-agile signing keypair.
+pub struct AgileSigningKeyPair {
+    /// Public verifying key.
+    pub verifying: AgileVerifyingKey,
+    /// Private signing key (zeroized on drop).
+    pub signing: AgileSigningKey,
+}
+
+impl AgileSigningKeyPair {
+    /// Generates a fresh signing keypair using OS CSPRNG, enforcing `policy`.
+    pub fn generate(policy: SecurityPolicy, alg: SignatureAlgorithm) -> Result<Self> {
+        policy.validate_signature(alg)?;
+        let mut rng = OsRng;
+        let (verifying, signing) = match alg {
+            SignatureAlgorithm::MlDsa44 => {
+                let (vk, sk) = MlDsa44::keygen(&mut rng)?;
+                (
+                    VerifyingInner::MlDsa44(Box::new(vk)),
+                    SigningInner::MlDsa44(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::MlDsa65 => {
+                let (vk, sk) = MlDsa65::keygen(&mut rng)?;
+                (
+                    VerifyingInner::MlDsa65(Box::new(vk)),
+                    SigningInner::MlDsa65(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::MlDsa87 => {
+                let (vk, sk) = MlDsa87::keygen(&mut rng)?;
+                (
+                    VerifyingInner::MlDsa87(Box::new(vk)),
+                    SigningInner::MlDsa87(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::SlhDsaShake128s => {
+                let (vk, sk) = SlhDsaShake128s::keygen(&mut rng)?;
+                (
+                    VerifyingInner::SlhDsaShake128s(Box::new(vk)),
+                    SigningInner::SlhDsaShake128s(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::SlhDsaShake128f => {
+                let (vk, sk) = SlhDsaShake128f::keygen(&mut rng)?;
+                (
+                    VerifyingInner::SlhDsaShake128f(Box::new(vk)),
+                    SigningInner::SlhDsaShake128f(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::SlhDsaShake192s => {
+                let (vk, sk) = SlhDsaShake192s::keygen(&mut rng)?;
+                (
+                    VerifyingInner::SlhDsaShake192s(Box::new(vk)),
+                    SigningInner::SlhDsaShake192s(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::SlhDsaShake192f => {
+                let (vk, sk) = SlhDsaShake192f::keygen(&mut rng)?;
+                (
+                    VerifyingInner::SlhDsaShake192f(Box::new(vk)),
+                    SigningInner::SlhDsaShake192f(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::SlhDsaShake256s => {
+                let (vk, sk) = SlhDsaShake256s::keygen(&mut rng)?;
+                (
+                    VerifyingInner::SlhDsaShake256s(Box::new(vk)),
+                    SigningInner::SlhDsaShake256s(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::SlhDsaShake256f => {
+                let (vk, sk) = SlhDsaShake256f::keygen(&mut rng)?;
+                (
+                    VerifyingInner::SlhDsaShake256f(Box::new(vk)),
+                    SigningInner::SlhDsaShake256f(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::MlDsa65Ed25519 => {
+                let (vk, sk) = MlDsa65Ed25519::keygen(&mut rng)?;
+                (
+                    VerifyingInner::MlDsa65Ed25519(Box::new(vk)),
+                    SigningInner::MlDsa65Ed25519(Box::new(sk)),
+                )
+            }
+        };
+        Ok(Self {
+            verifying: AgileVerifyingKey { inner: verifying },
+            signing: AgileSigningKey { inner: signing },
+        })
+    }
+
+    /// Derives an ML-DSA signing keypair deterministically from a 32-byte FIPS 204 seed `xi`.
+    pub fn from_seed(
+        policy: SecurityPolicy,
+        alg: SignatureAlgorithm,
+        seed: &[u8; 32],
+    ) -> Result<Self> {
+        policy.validate_signature(alg)?;
+        let (verifying, signing) = match alg {
+            SignatureAlgorithm::MlDsa44 => {
+                let (vk, sk) = MlDsa44::from_seed(seed);
+                (
+                    VerifyingInner::MlDsa44(Box::new(vk)),
+                    SigningInner::MlDsa44(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::MlDsa65 => {
+                let (vk, sk) = MlDsa65::from_seed(seed);
+                (
+                    VerifyingInner::MlDsa65(Box::new(vk)),
+                    SigningInner::MlDsa65(Box::new(sk)),
+                )
+            }
+            SignatureAlgorithm::MlDsa87 => {
+                let (vk, sk) = MlDsa87::from_seed(seed);
+                (
+                    VerifyingInner::MlDsa87(Box::new(vk)),
+                    SigningInner::MlDsa87(Box::new(sk)),
+                )
+            }
+            _ => return Err(Error::InvalidSigningKey),
+        };
+        Ok(Self {
+            verifying: AgileVerifyingKey { inner: verifying },
+            signing: AgileSigningKey { inner: signing },
+        })
+    }
+}
+
+fn parse_wire_frame(
+    expected_magic: [u8; 4],
+    bytes: &[u8],
+    err: Error,
+) -> Result<(SignatureAlgorithm, &[u8])> {
+    if bytes.len() < WIRE_HEADER_LEN {
+        return Err(err);
+    }
+    if bytes[0..4] != expected_magic || bytes[4] != WIRE_VERSION {
+        return Err(err);
+    }
+    let alg = SignatureAlgorithm::from_wire_id(u16::from_be_bytes([bytes[5], bytes[6]]))
+        .map_err(|_| err)?;
+    let declared_len = usize::try_from(u32::from_be_bytes([
+        bytes[7], bytes[8], bytes[9], bytes[10],
+    ]))
+    .map_err(|_| err)?;
+    let payload = &bytes[WIRE_HEADER_LEN..];
+    if payload.len() != declared_len {
+        return Err(Error::InvalidLength {
+            expected: declared_len,
+            actual: payload.len(),
+        });
+    }
+    Ok((alg, payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agile_signing_policy_and_zero_downtime_cross_family_keyring_rotation() {
+        // CRYPTREC Category 3+ rejects ML-DSA-44 and SLH-DSA-SHAKE-128f
+        assert_eq!(
+            AgileSigningKeyPair::generate(
+                SecurityPolicy::CryptrecCategory3Plus,
+                SignatureAlgorithm::MlDsa44
+            )
+            .err(),
+            Some(Error::PolicyViolation)
+        );
+        assert_eq!(
+            AgileSigningKeyPair::generate(
+                SecurityPolicy::CryptrecCategory3Plus,
+                SignatureAlgorithm::SlhDsaShake128f
+            )
+            .err(),
+            Some(Error::PolicyViolation)
+        );
+
+        // HybridRequired rejects pure ML-DSA-65, accepts MLDSA65-Ed25519-SHA512!
+        assert_eq!(
+            AgileSigningKeyPair::generate(
+                SecurityPolicy::HybridRequired,
+                SignatureAlgorithm::MlDsa65
+            )
+            .err(),
+            Some(Error::PolicyViolation)
+        );
+
+        let kp_hybrid = AgileSigningKeyPair::generate(
+            SecurityPolicy::HybridRequired,
+            SignatureAlgorithm::MlDsa65Ed25519,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let kp_mldsa = AgileSigningKeyPair::generate(
+            SecurityPolicy::CryptrecCategory3Plus,
+            SignatureAlgorithm::MlDsa65,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let kp_slh = AgileSigningKeyPair::generate(
+            SecurityPolicy::CryptrecCategory3Plus,
+            SignatureAlgorithm::SlhDsaShake192f,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        let msg = b"cross-family PQC signed release manifest";
+        let ctx = b"ci-release-v2";
+
+        let sig_hybrid = kp_hybrid
+            .signing
+            .sign(SecurityPolicy::HybridRequired, msg, ctx)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig_mldsa = kp_mldsa
+            .signing
+            .sign(SecurityPolicy::CryptrecCategory3Plus, msg, ctx)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig_slh = kp_slh
+            .signing
+            .sign(SecurityPolicy::CryptrecCategory3Plus, msg, ctx)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        // Wire roundtrip and cross-family verification keyring (ML-DSA + Hybrid + SLH-DSA!)
+        let sig_hybrid_rt = AgileSignature::from_wire_bytes(&sig_hybrid.to_wire_bytes())
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig_mldsa_rt = AgileSignature::from_wire_bytes(&sig_mldsa.to_wire_bytes())
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig_slh_rt = AgileSignature::from_wire_bytes(&sig_slh.to_wire_bytes())
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let keyring = [&kp_hybrid.verifying, &kp_mldsa.verifying, &kp_slh.verifying];
+        assert_eq!(
+            AgileVerifyingKey::verify_with_keyring(
+                SecurityPolicy::CryptrecCategory3Plus,
+                &keyring,
+                msg,
+                ctx,
+                &sig_hybrid_rt
+            ),
+            Ok(SignatureAlgorithm::MlDsa65Ed25519)
+        );
+        assert_eq!(
+            AgileVerifyingKey::verify_with_keyring(
+                SecurityPolicy::CryptrecCategory3Plus,
+                &keyring,
+                msg,
+                ctx,
+                &sig_mldsa_rt
+            ),
+            Ok(SignatureAlgorithm::MlDsa65)
+        );
+        assert_eq!(
+            AgileVerifyingKey::verify_with_keyring(
+                SecurityPolicy::CryptrecCategory3Plus,
+                &keyring,
+                msg,
+                ctx,
+                &sig_slh_rt
+            ),
+            Ok(SignatureAlgorithm::SlhDsaShake192f)
+        );
+    }
+}
