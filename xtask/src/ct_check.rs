@@ -7,6 +7,10 @@
 //! - An experiment fails if the uncropped (full-sample) Welch t-statistic or any of the
 //!   percentile-cropped t-statistics reaches the threshold, so a leak concentrated in the slowest
 //!   few percent of one class cannot be cropped away.
+//! - Three experiments are timed: ML-KEM-768 decapsulation of a valid versus a tampered
+//!   ciphertext, ML-KEM-768 decapsulation under two secret vectors that share one public key and
+//!   ciphertext, and the `quantaegis-core` `ct_eq_slice` / `ct_select_array` primitives. Nothing
+//!   else (ML-KEM-512/1024, ML-DSA, SLH-DSA, the hybrids) is covered.
 //!
 //! Shared CI runners are noisy: run this as a scheduled job and keep its output as an artifact
 //! rather than gating pull requests on it.
@@ -34,6 +38,10 @@ const MIN_SAMPLES_PER_CLASS: usize = 100;
 
 /// Percentiles of the combined distribution used as crop thresholds.
 const CROP_PERCENTILES: [usize; 4] = [50, 75, 90, 95];
+
+/// Length of the secret vector `s_hat` at the start of an ML-KEM-768 decapsulation key
+/// (FIPS 203: `384 * k` bytes, `k = 3`).
+const S_HAT_LEN: usize = 384 * 3;
 
 /// Minimum samples per class remaining after a crop for its t-statistic to be considered.
 const MIN_CROPPED_SAMPLES: usize = 50;
@@ -74,8 +82,13 @@ fn welch_t(samples_a: &[u64], samples_b: &[u64]) -> (f64, f64, f64) {
         b.push(x as f64);
     }
     let denom = (a.variance() / a.n + b.variance() / b.n).sqrt();
+    let diff = a.mean - b.mean;
     let t = if denom > 0.0 {
-        (a.mean - b.mean) / denom
+        diff / denom
+    } else if diff.abs() > 0.0 {
+        // No variance (or an empty class, where `denom` is NaN) but different means: the classes
+        // are perfectly separated. Report it as an unbounded statistic, not as "no difference".
+        f64::INFINITY.copysign(diff)
     } else {
         0.0
     };
@@ -307,36 +320,39 @@ pub(crate) fn run() -> Result<(), String> {
         },
     )?;
 
-    // Experiment 2: ML-KEM-768 Decaps (All-zero seed key vs High-entropy random key)
-    let (ek_zero, dk_zero) = ml_kem_768::hazmat::keygen_internal(&[0u8; 32], &[0u8; 32]);
-    let (ct_zero, _) = ml_kem_768::hazmat::encaps_internal(&ek_zero, &[0u8; 32]);
-    let (ek_rand, dk_rand) = ml_kem_768::hazmat::keygen_internal(&[0xA5u8; 32], &[0x5Au8; 32]);
-    let (ct_rand, _) = ml_kem_768::hazmat::encaps_internal(&ek_rand, &[0xF0u8; 32]);
+    // Experiment 2: ML-KEM-768 Decaps (same public key and ciphertext, different secret vector)
+    //
+    // Two independently generated keys cannot be compared directly: their public seeds `rho`
+    // differ, and expanding the matrix from `rho` is rejection sampling whose number of steps is
+    // specific to each (public) seed. With enough samples a t-test detects that public,
+    // key-specific cost and fails without any secret-dependent leak. To isolate the secret, both
+    // classes use the encapsulation key, `H(ek)`, `z` and ciphertext of key A. Class 1 replaces
+    // only the secret vector `s_hat` (the first `384 * k` bytes of the FIPS 203 decapsulation
+    // key) with the one of key B. It decrypts to a different message and takes the
+    // implicit-rejection path, which experiment 1 covers on its own.
+    let (ek_a, dk_a) = ml_kem_768::hazmat::keygen_internal(&[0u8; 32], &[0u8; 32]);
+    let (_, dk_b) = ml_kem_768::hazmat::keygen_internal(&[0xA5u8; 32], &[0x5Au8; 32]);
+    let (ct_a, _) = ml_kem_768::hazmat::encaps_internal(&ek_a, &[0xF0u8; 32]);
+    let mut other_secret = *dk_a.expose_bytes();
+    other_secret[..S_HAT_LEN].copy_from_slice(&dk_b.expose_bytes()[..S_HAT_LEN]);
+    let dk_other =
+        ml_kem_768::DecapsulationKey::from_bytes(&other_secret).map_err(|e| e.to_string())?;
 
-    let mut exp2_state = (
-        ml_kem_768::DecapsulationKey::from_bytes(dk_zero.expose_bytes())
-            .map_err(|e| e.to_string())?,
-        ct_zero.clone(),
-    );
+    let mut exp2_dk =
+        ml_kem_768::DecapsulationKey::from_bytes(dk_a.expose_bytes()).map_err(|e| e.to_string())?;
     run_dudect_experiment(
-        "ML-KEM-768 Decaps (zero-seed key vs random key)",
+        "ML-KEM-768 Decaps (same public key, different secret vector)",
         samples,
-        &mut exp2_state,
-        |(dk_slot, ct_slot), class| {
-            let (src_dk, src_ct) = if class == 0 {
-                (dk_zero.expose_bytes(), &ct_zero)
-            } else {
-                (dk_rand.expose_bytes(), &ct_rand)
-            };
-            if let Ok(parsed) = ml_kem_768::DecapsulationKey::from_bytes(src_dk) {
+        &mut exp2_dk,
+        |dk_slot, class| {
+            let src = if class == 0 { &dk_a } else { &dk_other };
+            if let Ok(parsed) = ml_kem_768::DecapsulationKey::from_bytes(src.expose_bytes()) {
                 *dk_slot = parsed;
             }
-            *ct_slot = src_ct.clone();
         },
-        |(dk_slot, ct_slot)| {
+        |dk_slot| {
             for _ in 0..DECAPS_BATCH {
-                let ss =
-                    ml_kem_768::hazmat::decaps_internal(black_box(dk_slot), black_box(ct_slot));
+                let ss = ml_kem_768::hazmat::decaps_internal(black_box(dk_slot), black_box(&ct_a));
                 black_box(ss);
             }
         },
@@ -394,6 +410,18 @@ mod tests {
         );
         assert!(verdict.raw_t.abs() >= DUDECT_THRESHOLD, "{verdict:?}");
         assert!(verdict.leaks(), "{verdict:?}");
+    }
+
+    #[test]
+    fn zero_variance_with_different_means_fails() {
+        // Perfectly separated classes have no variance; that must not read as "no difference".
+        let verdict = evaluate(&[100; 1_000], &[200; 1_000]);
+        assert!(verdict.raw_t.is_infinite(), "{verdict:?}");
+        assert!(verdict.leaks(), "{verdict:?}");
+        // An empty class is not evidence of constant time either.
+        assert!(evaluate(&[], &[200; 1_000]).leaks());
+        // Identical constant classes still pass.
+        assert!(!evaluate(&[100; 1_000], &[100; 1_000]).leaks());
     }
 
     #[test]

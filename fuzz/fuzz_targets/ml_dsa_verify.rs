@@ -6,6 +6,9 @@
 //! Input: `selector || payload`. `selector % 3` picks the parameter set; bit 7 selects whether
 //! `payload` is the signature itself or is XORed into a valid signature (keeping mutations close
 //! to well-formed encodings so the `z` norm and hint checks are exercised past the first byte).
+//! In the XOR mode `payload` is `offset (2 bytes, big-endian) || mask`, and `mask` is applied
+//! starting at `offset * SIG_LEN / 65536`. This reaches the hint bytes at the end of the
+//! signature (beyond libFuzzer's default 4,096-byte input limit for ML-DSA-87) with short inputs.
 
 use std::sync::LazyLock;
 
@@ -31,8 +34,12 @@ macro_rules! ml_dsa_case {
             let _ = $m::VerifyingKey::from_bytes(payload);
 
             let candidate: Vec<u8> = if xor_into_valid {
+                let Some((offset, mask)) = payload.split_first_chunk::<2>() else {
+                    return;
+                };
+                let start = usize::from(u16::from_be_bytes(*offset)) * valid_sig.len() / 65536;
                 let mut sig = valid_sig.clone();
-                for (byte, mask) in sig.iter_mut().zip(payload) {
+                for (byte, mask) in sig[start..].iter_mut().zip(mask) {
                     *byte ^= mask;
                 }
                 sig
@@ -63,7 +70,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let xor_into_valid = selector & 0x80 != 0;
-    match selector % 3 {
+    match (selector & 0x7F) % 3 {
         0 => case_44(xor_into_valid, payload),
         1 => case_65(xor_into_valid, payload),
         _ => case_87(xor_into_valid, payload),

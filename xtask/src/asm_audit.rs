@@ -13,7 +13,10 @@
 //! `AArch64` and Armv7-M (e.g. `thumbv7em-none-eabihf`, where Cortex-M `UDIV`/`SDIV` latency depends
 //! on the operands), `div*`/`rem*` on RISC-V and `i32`/`i64` `div_*`/`rem_*` on WebAssembly.
 //! Mnemonics are compared as whole tokens, so floating-point divisions (`divps`, `fdiv`, `f64.div`)
-//! and symbol names that merely contain `div` are not flagged. The check fails when no instruction
+//! and symbol names that merely contain `div` are not flagged. A reference to one of the
+//! compiler runtime's software division routines (`__udivti3`, `__aeabi_uldivmod`, ...) is flagged
+//! as well: targets without a wide enough divide instruction lower `/` and `%` to these calls, and
+//! they are not constant-time either. The check fails when no instruction
 //! was scanned or when a public entry point that must be emitted (e.g.
 //! `ml_kem_768::hazmat::decaps_internal`) is missing, so an empty, truncated or wrong-crate assembly
 //! file cannot pass vacuously.
@@ -44,6 +47,14 @@
 //!   inlining or LTO; that would require inspecting the final linked artifacts.
 //! - Register tracking is a linear scan in program order (the latest definition wins), not a full
 //!   data-flow analysis. It is conservative for the straight-line code LLVM emits for these routines.
+//! - "Not the stack" is decided syntactically: only addresses written relative to the stack pointer
+//!   are excluded. A routine that zero-filled a local buffer through a frame pointer, through a
+//!   register copied from the stack pointer, or by calling `memset`/`bzero` on a stack address would
+//!   be accepted. The `zeroize_*` routines have no such local, and the failure this check exists
+//!   for (the zeroing loop removed, leaving only the `black_box` spill) contains no zero value at
+//!   all, so it is still rejected.
+//! - Some legitimate zeroing forms are not recognised and fail loudly instead of passing
+//!   (`rep stos`, `and $0`, `dc zva`, indirect `__imp_memset` calls). None occurs in current codegen.
 //! - `--target` needs the target's `core` library (`rustup target add <triple>`). `x86_64`,
 //!   `AArch64`, Arm/Thumb, RISC-V and wasm targets are understood.
 
@@ -87,6 +98,35 @@ const FORBIDDEN_DIV_MNEMONICS: &[&str] = &[
     "i32.rem_s",
     "i64.rem_u",
     "i64.rem_s",
+];
+
+/// Software integer division / remainder routines of compiler-rt and libgcc, without leading
+/// underscores. Code that references one performs a variable-time division through a call.
+const DIVISION_HELPERS: &[&str] = &[
+    "udivsi3",
+    "divsi3",
+    "umodsi3",
+    "modsi3",
+    "udivmodsi4",
+    "divmodsi4",
+    "udivdi3",
+    "divdi3",
+    "umoddi3",
+    "moddi3",
+    "udivmoddi4",
+    "divmoddi4",
+    "udivti3",
+    "divti3",
+    "umodti3",
+    "modti3",
+    "udivmodti4",
+    "divmodti4",
+    "aeabi_uidiv",
+    "aeabi_idiv",
+    "aeabi_uidivmod",
+    "aeabi_idivmod",
+    "aeabi_uldivmod",
+    "aeabi_ldivmod",
 ];
 
 /// Arm condition-code suffixes (`udivne` inside an IT block, `beq`, ...).
@@ -305,6 +345,25 @@ fn is_division_mnemonic(mnemonic: &str) -> bool {
     })
 }
 
+/// Returns whether `insn` references a software division routine (`callq __udivti3@PLT`,
+/// `bl __aeabi_uldivmod`, wasm `call __udivti3`, a tail call `b __aeabi_uidiv`, ...).
+///
+/// Operands are reduced to a bare symbol name first (indirection `*`, relocation suffixes such as
+/// `@PLT` or `(PLT)`, and leading underscores removed) and compared as a whole, so a Rust symbol
+/// that merely contains such a name does not match.
+fn references_division_helper(insn: &Instruction) -> bool {
+    insn.operands.iter().any(|operand| {
+        let symbol = operand
+            .trim()
+            .trim_start_matches('*')
+            .split(['@', '(', '+', ' '])
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('_');
+        DIVISION_HELPERS.contains(&symbol)
+    })
+}
+
 /// Returns whether the mangled `symbol` contains the `path` segments in order, each encoded as
 /// `<decimal length><identifier>` as both legacy (`_ZN...E`) and v0 (`_R...`) mangling do.
 fn symbol_matches(symbol: &str, path: &[String]) -> bool {
@@ -407,13 +466,15 @@ fn check_division_free(
         .flat_map(|func| {
             func.instructions
                 .iter()
-                .filter(|insn| is_division_mnemonic(&insn.mnemonic))
+                .filter(|insn| {
+                    is_division_mnemonic(&insn.mnemonic) || references_division_helper(insn)
+                })
                 .map(move |insn| format!("line {} in `{}`: {}", insn.line, func.name, insn.text))
         })
         .collect();
     if !violations.is_empty() {
         problems.push(format!(
-            "found {} hardware division instruction(s):\n    {}",
+            "found {} hardware division instruction(s) or software division call(s):\n    {}",
             violations.len(),
             violations.join("\n    ")
         ));
@@ -627,7 +688,7 @@ fn audit_crate(
     let mut problems = Vec::new();
     match check_division_free(&asm, &expected) {
         Ok(report) => println!(
-            "  [PASS] {pkg} ({}): scanned {} instructions in {} functions, {}/{} expected symbols present -> 0 hardware division instructions ({label})",
+            "  [PASS] {pkg} ({}): scanned {} instructions in {} functions, {}/{} expected symbols present -> 0 hardware division instructions, 0 software division calls ({label})",
             asm_path.display(),
             report.instructions,
             report.functions,
@@ -809,6 +870,68 @@ foo:
         }
         for benign in ["vdiv.f32", "fdiv", "udivx", "sdivxx"] {
             assert!(!is_division_mnemonic(benign), "{benign}");
+        }
+    }
+
+    #[test]
+    fn software_division_helper_calls_detected() {
+        for (text, triple) in [
+            (
+                "foo:\n\tcallq\t__udivti3@PLT\n\tretq\n",
+                "x86_64-unknown-linux-gnu",
+            ),
+            ("foo:\n\tjmp\t__umodti3@PLT\n", "x86_64-unknown-linux-gnu"),
+            ("foo:\n\tcallq\t___udivti3\n\tretq\n", "x86_64-apple-darwin"),
+            (
+                "foo:\n\tbl\t__aeabi_uldivmod\n\tbx\tlr\n",
+                "thumbv7em-none-eabihf",
+            ),
+            (
+                "foo:\n\tbl\t__aeabi_uidiv(PLT)\n\tbx\tlr\n",
+                "thumbv7em-none-eabihf",
+            ),
+            ("foo:\n\tb\t__aeabi_idivmod\n", "thumbv7em-none-eabihf"),
+            (
+                "foo:\n\tbl\t__udivti3\n\tret\n",
+                "aarch64-unknown-linux-gnu",
+            ),
+            (
+                "foo:\n\tcall\t__umoddi3\n\tret\n",
+                "riscv32imac-unknown-none-elf",
+            ),
+            (
+                "foo:\n\tcall\t__udivti3\n\tend_function\n",
+                "wasm32-unknown-unknown",
+            ),
+        ] {
+            let asm = parse(text, triple);
+            let err = check_division_free(&asm, &[]).err().unwrap_or_default();
+            assert!(
+                err.contains("found 1 hardware division"),
+                "{triple}: {text:?}: {err}"
+            );
+        }
+        // Other runtime calls, and Rust symbols that contain a helper's name, are not flagged.
+        for (text, triple) in [
+            (
+                "foo:\n\tcallq\tmemset@PLT\n\tretq\n",
+                "x86_64-unknown-linux-gnu",
+            ),
+            (
+                "foo:\n\tcallq\t__multi3@PLT\n\tretq\n",
+                "x86_64-unknown-linux-gnu",
+            ),
+            (
+                "foo:\n\tcallq\t_ZN3foo9__udivti317h0123456789abcdefE\n\tretq\n",
+                "x86_64-unknown-linux-gnu",
+            ),
+            (
+                "foo:\n\tbl\t__aeabi_memclr\n\tbx\tlr\n",
+                "thumbv7em-none-eabihf",
+            ),
+        ] {
+            let asm = parse(text, triple);
+            assert!(check_division_free(&asm, &[]).is_ok(), "{triple}: {text:?}");
         }
     }
 

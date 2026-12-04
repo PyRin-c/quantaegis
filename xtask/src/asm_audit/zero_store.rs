@@ -3,8 +3,14 @@
 //! Register-machine targets are scanned linearly while tracking which registers currently hold
 //! zero (the latest definition in program order wins); WebAssembly uses a small operand-stack model.
 //! Unknown instructions conservatively invalidate the registers (or stack slots) they may write, so
-//! the recognisers can produce false failures on unusual code but never count a register-to-register
-//! move or a stack spill as a zeroing store.
+//! the recognisers can produce false failures on unusual code. A register-to-register move, or a
+//! spill of a non-zero value, is never counted as a zeroing store.
+//!
+//! This is a syntactic check, not a proof. "Stack" means "addressed relative to the stack
+//! pointer": a zero written through a frame pointer or through a register copied from the stack
+//! pointer, and a `memset`/`bzero` call whose destination is a stack address, are accepted.
+//! Partial-register writes and a few rarely emitted instructions are modelled coarsely. See the
+//! limitations in the parent module's documentation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
