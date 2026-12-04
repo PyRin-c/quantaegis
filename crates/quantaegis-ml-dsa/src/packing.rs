@@ -9,7 +9,7 @@
 use quantaegis_core::{Error, Result};
 
 use crate::field::{centered, sub_mod};
-use crate::params::{GAMMA1_44, GAMMA2_44, N};
+use crate::params::{GAMMA1_44, GAMMA2_44, N, T0_POLY_LEN};
 use crate::poly::Poly;
 
 /// Packs `t1` polynomial (256 coefficients in `[0, 1023]`, 10 bits each) into 320 bytes.
@@ -84,10 +84,13 @@ pub(crate) fn pack_t0(t0: &[i32; N], out: &mut [u8]) {
 /// Unpacks 416 bytes into `t0` polynomial in canonical `Z_q` representation (`4096 - u`).
 ///
 /// Implements FIPS 204 Algorithm 19 `BitUnpack(v, 2^{12} - 1, 2^{12})`.
-pub(crate) fn unpack_t0(bytes: &[u8]) -> Poly {
-    debug_assert_eq!(bytes.len(), 416);
+pub(crate) fn unpack_t0(bytes: &[u8; T0_POLY_LEN]) -> Poly {
     let mut poly = Poly::zero();
-    for (c, dst) in bytes.chunks_exact(13).zip(poly.coeffs.chunks_exact_mut(8)) {
+    // Take a fixed-size array and iterate a fixed number of 13-byte groups: splitting a slice of
+    // unknown length into 13-byte chunks divides the (public) length by 13, which the wasm32
+    // backend emits as `i32.div_u` and would break the "no hardware division" assembly gate.
+    for (k, dst) in poly.coeffs.chunks_exact_mut(8).enumerate() {
+        let c = &bytes[13 * k..13 * k + 13];
         let b: [u32; 13] = core::array::from_fn(|i| u32::from(c[i]));
         let u = [
             (b[0] | (b[1] << 8)) & 0x1FFF,

@@ -100,7 +100,7 @@ impl CryptoRng for OsRng {
 /// Generic mapping of a core [`Error`] to the Python exception hierarchy.
 ///
 /// [`Error::InvalidLength`] is not tied to a specific argument here and therefore maps to the base
-/// `QuantAegisError` (e.g. an over-long `ctx`). Parsing of caller-supplied keys, signatures, and
+/// `QuantAegisError`, as does [`Error::ContextTooLong`] (an over-long `ctx`). Parsing of caller-supplied keys, signatures, and
 /// ciphertexts must go through [`map_key_err`], [`map_signature_err`], or [`map_ciphertext_err`]
 /// so that a wrong-length input raises the documented subclass.
 fn map_qa_err(err: Error) -> PyErr {
@@ -415,6 +415,9 @@ macro_rules! define_py_ml_kem {
             }
 
             /// Deterministic `ML-KEM.KeyGen_internal(d, z)` (`FIPS 203, Algorithm 16`) for KAT testing.
+            ///
+            /// Hazardous outside known-answer tests: `d` and `z` must be fresh CSPRNG output that is
+            /// kept secret and never reused. Use `keygen()` in production.
             #[staticmethod]
             fn keygen_derand(
                 py: Python<'_>,
@@ -433,6 +436,9 @@ macro_rules! define_py_ml_kem {
             }
 
             /// Deterministic `ML-KEM.Encaps_internal(ek, m)` (`FIPS 203, Algorithm 17`) for KAT testing.
+            ///
+            /// Hazardous outside known-answer tests: reusing or predicting `m` reproduces the same
+            /// ciphertext and shared secret. Use `encaps()` in production.
             #[staticmethod]
             fn encaps_derand(
                 py: Python<'_>,
@@ -552,6 +558,9 @@ impl PyXWing {
     }
 
     /// Deterministic `GenerateKeyPairDerand(sk)` for KAT testing.
+    ///
+    /// Hazardous outside known-answer tests: `sk` must be fresh CSPRNG output that is kept secret.
+    /// Use `keygen()` in production.
     #[staticmethod]
     fn keygen_derand(py: Python<'_>, sk: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
         let sk_arr = exact_secret::<32>(sk, "sk", InvalidKeyError::new_err)?;
@@ -563,6 +572,9 @@ impl PyXWing {
     }
 
     /// Deterministic `EncapsulateDerand(ek, eseed)` for KAT testing.
+    ///
+    /// Hazardous outside known-answer tests: reusing or predicting `eseed` reproduces the same
+    /// ciphertext and shared secret. Use `encaps()` in production.
     #[staticmethod]
     fn encaps_derand(
         py: Python<'_>,
@@ -1701,8 +1713,8 @@ macro_rules! define_py_slh_dsa {
                 let ctx = ctx.unwrap_or(&[]);
                 py.detach(|| -> PyResult<()> {
                     let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk).map_err(map_key_err)?;
-                    // `verify_bytes` also reports an over-long `ctx` as `InvalidLength`, so the
-                    // signature length is classified here, before the call.
+                    // Classify a wrong-length signature here, before the call, so it raises
+                    // `VerificationError` regardless of which other argument is also invalid.
                     if sig.len() != $mod_name::SIG_LEN {
                         return Err(map_signature_err(Error::InvalidLength {
                             expected: $mod_name::SIG_LEN,

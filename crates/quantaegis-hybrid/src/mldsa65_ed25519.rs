@@ -52,8 +52,8 @@ const MAX_M_PRIME_LEN: usize = 32 + 30 + 1 + MAX_CTX_LEN + 64;
 /// Builds `M' = Prefix || Label || len(ctx) || ctx || SHA512(msg)` on the stack (no heap alloc).
 fn build_m_prime(msg: &[u8], ctx: &[u8]) -> Result<([u8; MAX_M_PRIME_LEN], usize)> {
     if ctx.len() > MAX_CTX_LEN {
-        return Err(Error::InvalidLength {
-            expected: MAX_CTX_LEN,
+        return Err(Error::ContextTooLong {
+            max: MAX_CTX_LEN,
             actual: ctx.len(),
         });
     }

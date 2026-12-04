@@ -60,7 +60,8 @@ impl CryptoRng for HostRng {
 /// Status code mapping matching `quantaegis-ffi` (`QUANTAEGIS_OK = 0`, negative on errors).
 const fn map_err(err: Error) -> i32 {
     match err {
-        Error::InvalidLength { .. } => -2,
+        // An over-long context string is reported as a length error (-2), as before.
+        Error::InvalidLength { .. } | Error::ContextTooLong { .. } => -2,
         Error::InvalidEncapsulationKey => -3,
         Error::InvalidDecapsulationKey => -4,
         Error::InvalidCiphertext => -5,

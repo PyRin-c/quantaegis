@@ -32,6 +32,14 @@ pub enum Error {
     RngFailure,
     /// Requested algorithm or parameter set violates the active security policy.
     PolicyViolation,
+    /// Domain-separation context string exceeded the maximum permitted length
+    /// (255 bytes for ML-DSA, SLH-DSA and the composite signature schemes).
+    ContextTooLong {
+        /// Maximum permitted context length in bytes.
+        max: usize,
+        /// Actual provided context length in bytes.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -48,6 +56,12 @@ impl fmt::Display for Error {
             Self::InvalidSignature => write!(f, "invalid signature"),
             Self::RngFailure => write!(f, "cryptographic RNG failure"),
             Self::PolicyViolation => write!(f, "algorithm violates active security policy"),
+            Self::ContextTooLong { max, actual } => {
+                write!(
+                    f,
+                    "context string too long: at most {max} bytes allowed, got {actual}"
+                )
+            }
         }
     }
 }

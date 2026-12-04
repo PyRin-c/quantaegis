@@ -35,7 +35,6 @@
 //!   buffers never overlap anything.
 
 #![deny(unsafe_op_in_unsafe_fn)]
-#![deny(clippy::missing_safety_doc)]
 
 use core::ffi::{c_char, c_int};
 use core::panic::AssertUnwindSafe;
@@ -91,7 +90,8 @@ pub enum PqcStatus {
 impl From<Error> for PqcStatus {
     fn from(err: Error) -> Self {
         match err {
-            Error::InvalidLength { .. } => Self::InvalidLength,
+            // Keeps the C ABI stable: an over-long context string is a length error for C callers.
+            Error::InvalidLength { .. } | Error::ContextTooLong { .. } => Self::InvalidLength,
             Error::InvalidEncapsulationKey => Self::InvalidEncapsulationKey,
             Error::InvalidDecapsulationKey => Self::InvalidDecapsulationKey,
             Error::InvalidCiphertext => Self::InvalidCiphertext,

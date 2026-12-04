@@ -56,8 +56,8 @@ impl MuHasher {
     /// and domain-separation context `ctx` (`|ctx| <= 255`).
     pub fn new(tr: &[u8; params::TR_LEN], ctx: &[u8]) -> Result<Self> {
         if ctx.len() > MAX_CTX_LEN {
-            return Err(Error::InvalidLength {
-                expected: MAX_CTX_LEN,
+            return Err(Error::ContextTooLong {
+                max: MAX_CTX_LEN,
                 actual: ctx.len(),
             });
         }

@@ -173,15 +173,15 @@ fn hedged_signing_and_adversarial_tampering_checks() {
     let long_ctx = [b'a'; 256];
     assert_eq!(
         MlDsa65::sign(&sk, msg, &long_ctx, &mut rng),
-        Err(Error::InvalidLength {
-            expected: 255,
+        Err(Error::ContextTooLong {
+            max: 255,
             actual: 256
         })
     );
     assert_eq!(
         MlDsa65::verify(&vk, msg, &long_ctx, &sig1),
-        Err(Error::InvalidLength {
-            expected: 255,
+        Err(Error::ContextTooLong {
+            max: 255,
             actual: 256
         })
     );

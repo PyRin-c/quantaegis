@@ -62,6 +62,21 @@ typedef int32_t quantaegis_status_t;
  * ========================================================================== */
 
 /* ============================================================================
+ * Caller-Supplied Randomness (*_keygen_derand, *_encaps_derand,
+ * *_keygen_from_seed, *_sign_deterministic)
+ *
+ * These functions exist for known-answer tests and for re-deriving keys from
+ * seeds the caller already stores securely. Their security rests entirely on
+ * the caller: d / z / m / sk / eseed / seed MUST come from a CSPRNG, MUST be
+ * kept secret, and MUST never be reused. Reusing m or eseed in
+ * *_encaps_derand yields the same ciphertext and shared secret every time.
+ * Prefer the randomized functions (keygen, encaps, sign) in production.
+ * *_sign_deterministic is permitted by FIPS 204 / FIPS 205 but gives up the
+ * per-signature randomness that hardens signing against fault and
+ * side-channel attacks.
+ * ========================================================================== */
+
+/* ============================================================================
  * Algorithm Byte Size Constants (NIST FIPS 202 / 203 / 204 / 205 & IETF Hybrids)
  * ========================================================================== */
 

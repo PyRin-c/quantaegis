@@ -1,10 +1,10 @@
 //! Live bidirectional ML-KEM-768 and ML-KEM-1024 interoperability verification against
 //! Go's official FIPS 140 standard library `crypto/mlkem`.
 //!
-//! When the Go toolchain (or Go's `crypto/mldsa`, Go 1.26+) is unavailable the corresponding
-//! checks are reported as `[SKIP]`. By default a SKIP does not fail the run (convenient for local
-//! development); in strict mode (`--strict` or `QUANTAEGIS_INTEROP_STRICT=1`, intended for CI)
-//! every SKIP is a failure.
+//! A missing Go toolchain is always an error. When Go is present but lacks `crypto/mldsa`
+//! (Go 1.26+), the ML-DSA checks are reported as `[SKIP]`. By default a SKIP does not fail the run
+//! (convenient for local development with an older Go); in strict mode (`--strict` or
+//! `QUANTAEGIS_INTEROP_STRICT=1`, intended for CI) every SKIP is a failure.
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -33,7 +33,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(String::from("odd hex length"));
     }
     let bytes = s.as_bytes();
@@ -125,11 +125,12 @@ pub(crate) fn run(strict_flag: bool) -> Result<(), String> {
     if strict {
         println!("  [INFO] strict mode: every SKIP is treated as a failure");
     }
+    // A missing toolchain is always fatal (as before strict mode existed), so a CI runner that
+    // lost Go can never turn the interop gate into a silent pass.
     if !go_available() {
-        return skip(
-            "Go toolchain not found on PATH (`go version` failed); ML-KEM and ML-DSA interop not run",
-            strict,
-        );
+        return Err(String::from(
+            "Go toolchain not found on PATH (`go version` failed); install Go 1.26+ to run the ML-KEM and ML-DSA interop checks",
+        ));
     }
 
     let mut child = Command::new("go")

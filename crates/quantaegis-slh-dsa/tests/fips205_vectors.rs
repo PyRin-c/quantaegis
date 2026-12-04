@@ -170,15 +170,15 @@ fn hedged_signing_context_and_tamper_resistance() {
     let long_ctx = [b'x'; 256];
     assert_eq!(
         SlhDsaShake128f::sign(&sk, msg, &long_ctx, &mut rng),
-        Err(Error::InvalidLength {
-            expected: 255,
+        Err(Error::ContextTooLong {
+            max: 255,
             actual: 256
         })
     );
     assert_eq!(
         SlhDsaShake128f::verify(&vk, msg, &long_ctx, &sig1),
-        Err(Error::InvalidLength {
-            expected: 255,
+        Err(Error::ContextTooLong {
+            max: 255,
             actual: 256
         })
     );

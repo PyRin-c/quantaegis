@@ -18,7 +18,7 @@ pub(crate) struct Sponge<const RATE: usize, const DOMAIN: u8> {
 
 impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
     const ASSERT_RATE_VALID: () = {
-        assert!(RATE > 0 && RATE <= 200 && RATE % 8 == 0);
+        assert!(RATE > 0 && RATE <= 200 && RATE.is_multiple_of(8));
     };
 
     /// Creates a new zero-initialized sponge in the absorbing phase.

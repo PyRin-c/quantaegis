@@ -130,7 +130,10 @@ fn sk_decode<const K: usize, const L: usize, const ETA: u32, const SK_LEN: usize
     }
     let mut t0 = [Poly::zero(); K];
     for poly in &mut t0 {
-        *poly = unpack_t0(&sk[off..off + T0_POLY_LEN]);
+        let t0_bytes: &[u8; T0_POLY_LEN] = sk[off..off + T0_POLY_LEN]
+            .try_into()
+            .map_err(|_| Error::InvalidSigningKey)?;
+        *poly = unpack_t0(t0_bytes);
         off += T0_POLY_LEN;
     }
     debug_assert_eq!(off, SK_LEN);
@@ -157,8 +160,8 @@ pub(crate) fn validate_sk<const K: usize, const L: usize, const ETA: u32, const 
 /// for Pure ML-DSA (FIPS 204 Algorithm 2 & 3).
 pub(crate) fn compute_pure_mu(tr: &[u8; TR_LEN], msg: &[u8], ctx: &[u8]) -> Result<[u8; MU_LEN]> {
     if ctx.len() > MAX_CTX_LEN {
-        return Err(Error::InvalidLength {
-            expected: MAX_CTX_LEN,
+        return Err(Error::ContextTooLong {
+            max: MAX_CTX_LEN,
             actual: ctx.len(),
         });
     }
@@ -357,6 +360,13 @@ pub(crate) fn sign_mu_internal<
             let nonce = kappa.wrapping_add(r as u16);
             *y_r = expand_mask_poly::<GAMMA1>(&rho_pp, nonce);
         }
+        // FIPS 204 ExpandMask encodes `kappa + r` as a 2-byte integer, so `kappa` must stay below
+        // 2^16. Each iteration is accepted with probability well above 1/10 for every parameter
+        // set, so reaching ~2^16 / L rejections has negligible probability for a functioning
+        // implementation. Hitting the bound therefore indicates corrupted inputs, a fault or a
+        // broken randomness source rather than an ordinary outcome; it is reported as
+        // `Error::RngFailure` (the closest existing "signing could not complete" condition)
+        // instead of silently wrapping the nonce, which would reuse masking vectors.
         #[allow(clippy::cast_possible_truncation)]
         let Some(next_kappa) = kappa.checked_add(L as u16) else {
             break Err(Error::RngFailure);
@@ -438,8 +448,10 @@ pub(crate) fn sign_mu_internal<
                 hint_weight += usize::from(bit);
             }
         }
-        let (_, weight_ok) = OMEGA.overflowing_sub(hint_weight);
-        reject_second |= u32::from(weight_ok);
+        // `OMEGA - hint_weight` borrows exactly when `hint_weight > OMEGA`, so the overflow flag is
+        // the rejection condition itself (computed without a data-dependent branch).
+        let (_, weight_exceeded) = OMEGA.overflowing_sub(hint_weight);
+        reject_second |= u32::from(weight_exceeded);
         if reject_second != 0 {
             continue;
         }

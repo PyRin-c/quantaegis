@@ -84,8 +84,8 @@ pub(crate) fn keygen_internal<
 #[inline]
 pub(crate) fn check_ctx(ctx: &[u8]) -> Result<()> {
     if ctx.len() > MAX_CTX_LEN {
-        return Err(Error::InvalidLength {
-            expected: MAX_CTX_LEN,
+        return Err(Error::ContextTooLong {
+            max: MAX_CTX_LEN,
             actual: ctx.len(),
         });
     }
