@@ -210,22 +210,18 @@ impl Kem for XWing {
     fn keygen<R: CryptoRng + ?Sized>(
         rng: &mut R,
     ) -> Result<(Self::EncapsulationKey, Self::DecapsulationKey)> {
-        let mut sk = [0u8; DK_LEN];
-        rng.try_fill_bytes(&mut sk)?;
-        let pair = keygen_derand_raw(&sk);
-        sk.zeroize();
-        Ok(pair)
+        let mut sk = SecretBytes::new([0u8; DK_LEN]);
+        rng.try_fill_bytes(sk.expose_secret_mut())?;
+        Ok(keygen_derand_raw(sk.expose_secret()))
     }
 
     fn encaps<R: CryptoRng + ?Sized>(
         ek: &Self::EncapsulationKey,
         rng: &mut R,
     ) -> Result<(Self::Ciphertext, Self::SharedSecret)> {
-        let mut eseed = [0u8; ENCAPS_SEED_LEN];
-        rng.try_fill_bytes(&mut eseed)?;
-        let res = encaps_derand_raw(ek, &eseed);
-        eseed.zeroize();
-        res
+        let mut eseed = SecretBytes::new([0u8; ENCAPS_SEED_LEN]);
+        rng.try_fill_bytes(eseed.expose_secret_mut())?;
+        encaps_derand_raw(ek, eseed.expose_secret())
     }
 
     fn decaps(dk: &Self::DecapsulationKey, ct: &Self::Ciphertext) -> Result<Self::SharedSecret> {
