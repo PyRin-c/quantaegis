@@ -318,10 +318,12 @@ mod rng_failure_tests {
     impl CryptoRng for FailAfterNCalls {
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
             self.calls += 1;
-            dest.fill(0xA5);
             if self.calls > self.succeed_calls {
+                let half = dest.len() / 2;
+                dest[..half].fill(0xA5);
                 return Err(Error::RngFailure);
             }
+            dest.fill(0xA5);
             Ok(())
         }
     }

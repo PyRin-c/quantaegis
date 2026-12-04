@@ -206,19 +206,23 @@ impl SigningKey {
         let (m_prime_buf, m_prime_len) = build_m_prime(msg, ctx)?;
         let m_prime = &m_prime_buf[..m_prime_len];
 
-        let mut mldsa_seed = [0u8; 32];
-        let mut ed_seed = [0u8; 32];
-        mldsa_seed.copy_from_slice(&self.seed.expose_secret()[..32]);
-        ed_seed.copy_from_slice(&self.seed.expose_secret()[32..]);
+        let mut mldsa_seed = SecretBytes::new([0u8; 32]);
+        mldsa_seed
+            .expose_secret_mut()
+            .copy_from_slice(&self.seed.expose_secret()[..32]);
 
-        let (_, mut mldsa_sk) = MlDsa65::from_seed(&mldsa_seed);
+        let (_, mut mldsa_sk) = MlDsa65::from_seed(mldsa_seed.expose_secret());
+        drop(mldsa_seed);
         let mldsa_sig_res = MlDsa65::sign(&mldsa_sk, m_prime, LABEL, rng);
-        mldsa_seed.zeroize();
         mldsa_sk.zeroize();
         let mldsa_sig = mldsa_sig_res?;
 
-        let ed_sk = EdSigningKey::from_bytes(&ed_seed);
-        ed_seed.zeroize();
+        let mut ed_seed = SecretBytes::new([0u8; 32]);
+        ed_seed
+            .expose_secret_mut()
+            .copy_from_slice(&self.seed.expose_secret()[32..]);
+        let ed_sk = EdSigningKey::from_bytes(ed_seed.expose_secret());
+        drop(ed_seed);
         let ed_sig = ed_sk.sign(m_prime);
 
         let mut out = [0u8; SIG_LEN];
@@ -232,19 +236,23 @@ impl SigningKey {
         let (m_prime_buf, m_prime_len) = build_m_prime(msg, ctx)?;
         let m_prime = &m_prime_buf[..m_prime_len];
 
-        let mut mldsa_seed = [0u8; 32];
-        let mut ed_seed = [0u8; 32];
-        mldsa_seed.copy_from_slice(&self.seed.expose_secret()[..32]);
-        ed_seed.copy_from_slice(&self.seed.expose_secret()[32..]);
+        let mut mldsa_seed = SecretBytes::new([0u8; 32]);
+        mldsa_seed
+            .expose_secret_mut()
+            .copy_from_slice(&self.seed.expose_secret()[..32]);
 
-        let (_, mut mldsa_sk) = MlDsa65::from_seed(&mldsa_seed);
+        let (_, mut mldsa_sk) = MlDsa65::from_seed(mldsa_seed.expose_secret());
+        drop(mldsa_seed);
         let mldsa_sig_res = MlDsa65::sign_deterministic(&mldsa_sk, m_prime, LABEL);
-        mldsa_seed.zeroize();
         mldsa_sk.zeroize();
         let mldsa_sig = mldsa_sig_res?;
 
-        let ed_sk = EdSigningKey::from_bytes(&ed_seed);
-        ed_seed.zeroize();
+        let mut ed_seed = SecretBytes::new([0u8; 32]);
+        ed_seed
+            .expose_secret_mut()
+            .copy_from_slice(&self.seed.expose_secret()[32..]);
+        let ed_sk = EdSigningKey::from_bytes(ed_seed.expose_secret());
+        drop(ed_seed);
         let ed_sig = ed_sk.sign(m_prime);
 
         let mut out = [0u8; SIG_LEN];
@@ -441,6 +449,25 @@ mod tests {
         assert_eq!(
             MlDsa65Ed25519::verify(&vk, msg, b"wrong", &sig),
             Err(Error::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn sign_propagates_rng_failure() {
+        struct FailRng;
+        impl CryptoRng for FailRng {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+                let half = dest.len() / 2;
+                dest[..half].fill(0xA5);
+                Err(Error::RngFailure)
+            }
+        }
+
+        let (_vk, sk) = MlDsa65Ed25519::from_seed(&[0x33u8; SK_LEN]);
+        let mut rng = FailRng;
+        assert_eq!(
+            MlDsa65Ed25519::sign(&sk, b"msg", b"ctx", &mut rng),
+            Err(Error::RngFailure)
         );
     }
 }

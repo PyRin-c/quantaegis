@@ -21,7 +21,7 @@ as defined in [RELEASING.md](RELEASING.md).
 - Consolidated CI macOS jobs (Rust tests, C11 smoke, Python 3.12 & 3.14t) from 4 concurrent `macos-latest` (`macos-26`) VMs onto 1 pinned `macos-15` Apple Silicon VM, pinned `release.yml` macOS arm64 builds to `macos-15`, and added docs/assets `paths-ignore` to eliminate macOS runner queue timeouts.
 
 ### Security
-- Wrapped transient RNG seed and signing randomness buffers in `SecretBytes` drop guards across `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`, and `quantaegis-hybrid`, guaranteeing zeroization on early `?` error returns (such as partial or multi-call RNG failures) and validating `ML-DSA` context length prior to drawing signing randomness.
+- Wrapped transient RNG seed, signing randomness, and composite Ed25519/ML-DSA seed buffers in `SecretBytes` drop guards across `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`, and `quantaegis-hybrid`, ensuring `Drop` invokes zeroization on early `?` error returns (such as partial or multi-call RNG failures), deferring composite Ed25519 seed extraction until after ML-DSA signing succeeds, and validating `ML-DSA` context length prior to drawing signing randomness.
 
 ---
 
