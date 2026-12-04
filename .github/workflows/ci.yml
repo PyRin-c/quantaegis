@@ -3,8 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "assets/**"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "RELEASING.md"
+      - ".github/CODEOWNERS"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "assets/**"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "RELEASING.md"
+      - ".github/CODEOWNERS"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+      - ".github/ISSUE_TEMPLATE/**"
   workflow_call:
 
 permissions:
@@ -89,7 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -103,12 +119,8 @@ jobs:
       - run: cargo test --locked --release -- --ignored
 
   c-abi-smoke:
-    name: C11 Smoke Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: C11 Smoke Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -146,10 +158,6 @@ jobs:
             python: "3.12"
           - os: windows-latest
             python: "3.14t"
-          - os: macos-latest
-            python: "3.12"
-          - os: macos-latest
-            python: "3.14t"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -183,6 +191,70 @@ jobs:
       - name: Verify PEP 561 type stubs with mypy --strict & stubtest
         if: "!startsWith(matrix.python, 'pypy')"
         run: |
+          mypy --strict python/quantaegis
+          python -m mypy.stubtest quantaegis._native
+
+  # Consolidated macOS Apple Silicon job: reduces macOS runner acquisitions per CI run
+  # from 4 concurrent VMs on congested `macos-latest` (`macos-26`) to 1 VM on `macos-15`,
+  # while keeping 100% of Rust, C11, and Python 3.12 / 3.14t coverage intact.
+  macos:
+    name: macOS (Rust, C11, Python 3.12 & 3.14t)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: macos-15
+      - name: Run Rust workspace, doctest, xtask, and release ignored tests
+        run: |
+          cargo test --locked --all-targets
+          cargo test --locked --doc
+          cargo test --locked -p xtask
+          cargo test --locked --release -- --ignored
+      - name: Build C ABI shared library and run C11 smoke test
+        run: |
+          cargo build --locked -p quantaegis-ffi --release
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I crates/quantaegis-ffi/include \
+            crates/quantaegis-ffi/examples/smoke.c \
+            -L target/release -lquantaegis_ffi \
+            -Wl,-rpath,target/release \
+            -o target/release/quantaegis_smoke
+          ./target/release/quantaegis_smoke
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Build and verify Python 3.12 wheel + C ABI + type stubs
+        env:
+          QUANTAEGIS_REQUIRE_C_ABI: "1"
+        run: |
+          python -VV
+          python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          maturin build --release --locked --out dist-312 -i python
+          python -m pip install --force-reinstall dist-312/*.whl
+          python -c "import cffi; print('cffi', cffi.__version__)"
+          python -m pytest -v python/tests/test_c_abi.py
+          python -m pytest -v
+          mypy --strict python/quantaegis
+          python -m mypy.stubtest quantaegis._native
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+      - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
+        env:
+          QUANTAEGIS_REQUIRE_C_ABI: "1"
+        run: |
+          python -VV
+          python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          maturin build --release --locked --out dist-314t -i python
+          python -m pip install --force-reinstall dist-314t/*.whl
+          python -c "import sys, cffi, quantaegis; assert not sys._is_gil_enabled(); print('free-threaded OK, cffi', cffi.__version__)"
+          python -m pytest -v python/tests/test_c_abi.py
+          python -m pytest -v
           mypy --strict python/quantaegis
           python -m mypy.stubtest quantaegis._native
 
