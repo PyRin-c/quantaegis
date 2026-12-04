@@ -14,7 +14,8 @@ const WASM_PATH = resolve(
 
 const toHex = (bytes) => Buffer.from(bytes).toString("hex");
 
-const qa = await initQuantAegisWasm(await readFile(WASM_PATH));
+const wasmBytes = await readFile(WASM_PATH);
+const qa = await initQuantAegisWasm(wasmBytes);
 
 test("WASM ABI metadata and FIPS 202 SHA3-256 / SHAKE256", () => {
   assert.equal(qa.abiVersion, 1);
@@ -150,4 +151,242 @@ test("WASM edge cases: empty message, oversized context rejection, and zero-leng
     () => qa.MlDsa65.sign(sk, "msg", new Uint8Array(256)),
     (err) => err instanceof QuantAegisWasmError && err.code === -2,
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Allocation-failure and pointer-normalisation harness.
+//
+// The glue has no test hook: `initQuantAegisWasm` resolves `WebAssembly.instantiate` when it is
+// called, so `initWithExports` swaps that function for the duration of the call and hands the
+// glue a substitute `exports` object (either the real module's exports with instrumented
+// allocator functions, or a fully fake module), capturing the glue's import object on the way.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * @param {(imports: WebAssembly.Imports, instantiate: typeof WebAssembly.instantiate) =>
+ *   object | Promise<object>} makeExports
+ */
+async function initWithExports(makeExports) {
+  const instantiate = WebAssembly.instantiate;
+  let imports = null;
+  WebAssembly.instantiate = async (_source, importObject) => {
+    imports = importObject;
+    return { instance: { exports: await makeExports(importObject, instantiate) } };
+  };
+  try {
+    // Any non-Module BufferSource selects the `{ instance }` result path; the source is ignored.
+    const glue = await initQuantAegisWasm(new Uint8Array(0));
+    return { glue, imports };
+  } finally {
+    WebAssembly.instantiate = instantiate;
+  }
+}
+
+/**
+ * Instantiates the real module with its allocator exports wrapped to record every allocation and
+ * release. `tracker.reset(n)` makes the n-th allocation (1-based; 0 = never) return null, exactly
+ * as `quantaegis_wasm_alloc` does when the Rust allocator is out of memory.
+ */
+async function createTrackedInstance() {
+  const tracker = {
+    failAt: 0,
+    allocCalls: 0,
+    /** @type {{ ptr: number, len: number }[]} */ allocs: [],
+    /** @type {{ ptr: number, len: number, zeroized: boolean }[]} */ frees: [],
+    reset(failAt = 0) {
+      this.failAt = failAt;
+      this.allocCalls = 0;
+      this.allocs = [];
+      this.frees = [];
+    },
+  };
+  const { glue } = await initWithExports(async (imports, instantiate) => {
+    const { instance } = await instantiate.call(WebAssembly, wasmBytes, imports);
+    const real = instance.exports;
+    return {
+      ...real,
+      quantaegis_wasm_alloc(len) {
+        tracker.allocCalls += 1;
+        if (tracker.allocCalls === tracker.failAt) return 0;
+        const ptr = real.quantaegis_wasm_alloc(len);
+        if (ptr !== 0) tracker.allocs.push({ ptr: ptr >>> 0, len });
+        return ptr;
+      },
+      quantaegis_wasm_free(ptr, len) {
+        tracker.frees.push({ ptr: ptr >>> 0, len, zeroized: false });
+        real.quantaegis_wasm_free(ptr, len);
+      },
+      quantaegis_wasm_zeroize_free(ptr, len) {
+        tracker.frees.push({ ptr: ptr >>> 0, len, zeroized: true });
+        real.quantaegis_wasm_zeroize_free(ptr, len);
+      },
+    };
+  });
+  return { glue, tracker };
+}
+
+const SECRET = "secret";
+const PUBLIC = "public";
+
+/** Asserts that each recorded allocation was released exactly once, via the path for its kind. */
+function assertReleasedOnce(tracker, kinds, label) {
+  assert.equal(tracker.allocs.length, kinds.length, `${label}: unexpected number of allocations`);
+  tracker.allocs.forEach(({ ptr, len }, i) => {
+    const which = `${label}: allocation #${i + 1} (${kinds[i]}, ${len} bytes)`;
+    const releases = tracker.frees.filter((f) => f.ptr === ptr);
+    assert.equal(releases.length, 1, `${which} must be freed exactly once`);
+    assert.equal(releases[0].len, len, `${which} freed with a different length`);
+    assert.equal(
+      releases[0].zeroized,
+      kinds[i] === SECRET,
+      `${which} must be released via ${kinds[i] === SECRET ? "quantaegis_wasm_zeroize_free" : "quantaegis_wasm_free"}`,
+    );
+  });
+  assert.equal(tracker.frees.length, tracker.allocs.length, `${label}: released an unknown region`);
+}
+
+test("WASM glue releases every region exactly once when an allocation fails", async (t) => {
+  const { glue, tracker } = await createTrackedInstance();
+  const msg = "allocation failure injection";
+  const ctx = "ctx";
+  const S = SECRET;
+  const P = PUBLIC;
+
+  // [label, operation, kind of each linear-memory allocation in the order the glue makes them]
+  const scenarios = [
+    ["sha3_256", (q) => q.sha3_256("abc"), [P, P]],
+    ["shake256", (q) => q.shake256("abc", 64), [P, P]],
+  ];
+  for (const name of ["MlKem512", "MlKem768", "MlKem1024", "XWing"]) {
+    const { ek, dk } = qa[name].keygen();
+    const { ct } = qa[name].encaps(ek);
+    scenarios.push(
+      [`${name}.keygen`, (q) => q[name].keygen(), [P, S]],
+      [`${name}.encaps`, (q) => q[name].encaps(ek), [P, P, S]],
+      [`${name}.decaps`, (q) => q[name].decaps(dk, ct), [S, P, S]],
+    );
+  }
+  const skSeed = new Uint8Array(32).fill(0x7f);
+  const eseed = new Uint8Array(64).fill(0x3e);
+  const xwingEk = qa.XWing.keygenDerand(skSeed).ek;
+  scenarios.push(
+    ["XWing.keygenDerand", (q) => q.XWing.keygenDerand(skSeed), [S, P, S]],
+    ["XWing.encapsDerand", (q) => q.XWing.encapsDerand(xwingEk, eseed), [P, S, P, S]],
+  );
+  for (const name of [
+    "MlDsa44",
+    "MlDsa65",
+    "MlDsa87",
+    "MlDsa65Ed25519",
+    "SlhDsaShake128f",
+    "SlhDsaShake192f",
+    "SlhDsaShake256f",
+  ]) {
+    const { pk, sk } = qa[name].keygen();
+    const sig = qa[name].signDeterministic(sk, msg, ctx);
+    scenarios.push(
+      [`${name}.keygen`, (q) => q[name].keygen(), [P, S]],
+      [`${name}.sign`, (q) => q[name].sign(sk, msg, ctx), [S, P, P, P]],
+      [`${name}.signDeterministic`, (q) => q[name].signDeterministic(sk, msg, ctx), [S, P, P, P]],
+      [`${name}.verify`, (q) => q[name].verify(pk, msg, sig, ctx), [P, P, P, P]],
+    );
+    if (qa[name].SEED_LEN !== undefined) {
+      const seed = new Uint8Array(qa[name].SEED_LEN).fill(0x42);
+      scenarios.push([`${name}.fromSeed`, (q) => q[name].fromSeed(seed), [S, P, S]]);
+    }
+  }
+
+  for (const [label, run, kinds] of scenarios) {
+    await t.test(label, () => {
+      for (let failAt = 1; failAt <= kinds.length; failAt++) {
+        tracker.reset(failAt);
+        assert.throws(
+          () => run(glue),
+          (err) => err instanceof QuantAegisWasmError && err.code === -99,
+          `${label}: allocation #${failAt} failure must surface as QuantAegisWasmError(-99)`,
+        );
+        assert.equal(tracker.allocCalls, failAt, `${label}: allocated after a failed allocation`);
+        assertReleasedOnce(tracker, kinds.slice(0, failAt - 1), `${label} [allocation #${failAt} fails]`);
+      }
+      tracker.reset();
+      run(glue);
+      assert.equal(tracker.allocCalls, kinds.length, `${label}: unexpected number of allocations`);
+      assertReleasedOnce(tracker, kinds, `${label} [no failure]`);
+    });
+  }
+});
+
+test("WASM glue releases a region whose copy-in fails via the matching free path", async () => {
+  const OUT_OF_BOUNDS = 2 ** 31 + 16; // far beyond the 64 KiB fake memory below
+  const frees = [];
+  const { glue } = await initWithExports(() => ({
+    memory: { buffer: new ArrayBuffer(64 * 1024) },
+    quantaegis_wasm_abi_version: () => 1,
+    quantaegis_wasm_alloc: () => OUT_OF_BOUNDS | 0, // how a wasm i32 result reaches JS
+    quantaegis_wasm_free: (ptr, len) => void frees.push({ ptr, len, zeroized: false }),
+    quantaegis_wasm_zeroize_free: (ptr, len) => void frees.push({ ptr, len, zeroized: true }),
+  }));
+
+  const sk = new Uint8Array(glue.MlDsa65.SK_LEN).fill(7);
+  assert.throws(() => glue.MlDsa65.sign(sk, "msg"), RangeError);
+  assert.deepEqual(frees, [{ ptr: OUT_OF_BOUNDS, len: sk.length, zeroized: true }]);
+
+  frees.length = 0;
+  assert.throws(() => glue.sha3_256("abc"), RangeError);
+  assert.deepEqual(frees, [{ ptr: OUT_OF_BOUNDS, len: 3, zeroized: false }]);
+});
+
+test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", async (t) => {
+  const HIGH = 2 ** 31;
+  let buffer;
+  try {
+    // Lazily committed by the OS: only the few pages touched below are actually backed.
+    buffer = new ArrayBuffer(HIGH + 64 * 1024);
+  } catch {
+    t.skip("cannot allocate an ArrayBuffer larger than 2 GiB on this host");
+    return;
+  }
+  const mem = new Uint8Array(buffer);
+  const allocs = [];
+  const frees = [];
+  let next = HIGH + 16;
+  const { glue, imports } = await initWithExports(() => ({
+    memory: { buffer },
+    quantaegis_wasm_abi_version: () => 1,
+    // Bump allocator above 2 GiB; `| 0` reproduces the negative i32 that JS receives from wasm.
+    quantaegis_wasm_alloc(len) {
+      const ptr = next;
+      next += len;
+      allocs.push({ ptr, len });
+      return ptr | 0;
+    },
+    quantaegis_wasm_free: (ptr, len) => void frees.push({ ptr, len, zeroized: false }),
+    quantaegis_wasm_zeroize_free: (ptr, len) => void frees.push({ ptr, len, zeroized: true }),
+    // Fake operations read their i32 pointer arguments as u32, like the wasm side does.
+    quantaegis_wasm_shake256(inPtr, inLen, outPtr, outLen) {
+      mem.copyWithin(outPtr >>> 0, inPtr >>> 0, (inPtr >>> 0) + Math.min(inLen, outLen));
+      return 0;
+    },
+    quantaegis_wasm_ml_kem_512_keygen(ekPtr, ekLen, dkPtr, dkLen) {
+      mem.fill(0xaa, ekPtr >>> 0, (ekPtr >>> 0) + ekLen);
+      mem.fill(0x55, dkPtr >>> 0, (dkPtr >>> 0) + dkLen);
+      return 0;
+    },
+  }));
+
+  const data = Uint8Array.from({ length: 48 }, (_, i) => i + 1);
+  assert.deepEqual(glue.shake256(data, data.length), data);
+  const { ek, dk } = glue.MlKem512.keygen();
+  assert.deepEqual(ek, new Uint8Array(glue.MlKem512.EK_LEN).fill(0xaa));
+  assert.deepEqual(dk, new Uint8Array(glue.MlKem512.DK_LEN).fill(0x55));
+  // shake256 in/out, keygen ek/dk: each released at its unsigned address; only dk is secret.
+  assert.deepEqual(
+    frees,
+    allocs.map(({ ptr, len }, i) => ({ ptr, len, zeroized: i === 3 })),
+  );
+
+  // The host CSPRNG import receives its `usize` pointer and length as signed i32 as well.
+  const rngPtr = HIGH + 32 * 1024;
+  assert.equal(imports.env.quantaegis_host_random_bytes(rngPtr | 0, 64), 0);
+  assert.ok(mem.subarray(rngPtr, rngPtr + 64).some((b) => b !== 0));
 });
