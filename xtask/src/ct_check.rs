@@ -1,17 +1,42 @@
 //! `dudect`-style statistical constant-time timing leakage checker (Welch's t-test with
 //! randomized interleaving and percentile cropping to filter OS scheduling noise).
 //!
+//! - The number of measurements per class defaults to 100,000 and can be changed with
+//!   `QUANTAEGIS_CT_SAMPLES` (e.g. `QUANTAEGIS_CT_SAMPLES=2000` for a quick smoke run).
+//! - The class interleaving order is drawn from the OS RNG on every run.
+//! - An experiment fails if the uncropped (full-sample) Welch t-statistic or any of the
+//!   percentile-cropped t-statistics reaches the threshold, so a leak concentrated in the slowest
+//!   few percent of one class cannot be cropped away.
+//!
+//! Shared CI runners are noisy: run this as a scheduled job and keep its output as an artifact
+//! rather than gating pull requests on it.
+//!
 //! Reference: Reparaz, Balasch, Verbauwhede — "Dude, is my code constant time?" (DATE 2017).
 
+use std::env;
 use std::hint::black_box;
 use std::time::Instant;
 
 use quantaegis_core::ct::{ct_eq_slice, ct_select_array};
 use quantaegis_ml_kem::ml_kem_768;
-use quantaegis_sha3::Shake128;
 
 /// Standard `dudect` threshold (`|t| < 4.5` indicates no statistically significant timing leak).
 const DUDECT_THRESHOLD: f64 = 4.5;
+
+/// Environment variable overriding the number of timing samples collected per class.
+const SAMPLES_ENV: &str = "QUANTAEGIS_CT_SAMPLES";
+
+/// Default number of samples per class.
+const DEFAULT_SAMPLES_PER_CLASS: usize = 100_000;
+
+/// Smallest accepted sample count (cropped tests need at least `MIN_CROPPED_SAMPLES` per class).
+const MIN_SAMPLES_PER_CLASS: usize = 100;
+
+/// Percentiles of the combined distribution used as crop thresholds.
+const CROP_PERCENTILES: [usize; 4] = [50, 75, 90, 95];
+
+/// Minimum samples per class remaining after a crop for its t-statistic to be considered.
+const MIN_CROPPED_SAMPLES: usize = 50;
 
 #[derive(Default)]
 struct Welford {
@@ -57,16 +82,129 @@ fn welch_t(samples_a: &[u64], samples_b: &[u64]) -> (f64, f64, f64) {
     (a.mean, b.mean, t)
 }
 
-/// Evaluates Welch's t-statistic across raw and cropped percentiles (50%, 75%, 90%, 95%)
-/// to filter OS interrupts/context switches per the `dudect` paper.
+/// Parses the per-class sample count from the raw `QUANTAEGIS_CT_SAMPLES` value (`None` = unset).
+fn parse_samples(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SAMPLES_PER_CLASS);
+    };
+    let samples = raw
+        .trim()
+        .replace('_', "")
+        .parse::<usize>()
+        .map_err(|e| format!("invalid {SAMPLES_ENV} value `{raw}`: {e}"))?;
+    if samples < MIN_SAMPLES_PER_CLASS {
+        return Err(format!(
+            "{SAMPLES_ENV}={samples} is too small (minimum {MIN_SAMPLES_PER_CLASS} samples per class)"
+        ));
+    }
+    Ok(samples)
+}
+
+fn samples_per_class() -> Result<usize, String> {
+    match env::var(SAMPLES_ENV) {
+        Ok(raw) => parse_samples(Some(&raw)),
+        Err(env::VarError::NotPresent) => parse_samples(None),
+        Err(e) => Err(format!("{SAMPLES_ENV}: {e}")),
+    }
+}
+
+/// Builds a balanced random class order (`samples_per_class` zeros and ones) from `random_bits`
+/// (`total.div_ceil(8)` bytes).
+fn class_order(samples_per_class: usize, random_bits: &[u8]) -> Vec<u8> {
+    let total = samples_per_class * 2;
+    let mut order = Vec::with_capacity(total);
+    let mut c0 = 0usize;
+    let mut c1 = 0usize;
+    for i in 0..total {
+        let bit = random_bits
+            .get(i / 8)
+            .map_or(0, |byte| (byte >> (i % 8)) & 1);
+        if (bit == 0 && c0 < samples_per_class) || c1 >= samples_per_class {
+            order.push(0u8);
+            c0 += 1;
+        } else {
+            order.push(1u8);
+            c1 += 1;
+        }
+    }
+    order
+}
+
+/// Statistics of one experiment.
+#[derive(Debug)]
+struct Verdict {
+    mean0: f64,
+    mean1: f64,
+    /// Welch t-statistic over all samples (no cropping).
+    raw_t: f64,
+    /// Largest `|t|` over the percentile-cropped sample sets.
+    max_cropped_abs_t: f64,
+    /// Percentile at which `max_cropped_abs_t` occurred (`None` if no crop had enough samples).
+    worst_crop_pct: Option<usize>,
+}
+
+impl Verdict {
+    /// Largest `|t|` over the full sample and every cropped sample set.
+    fn max_abs_t(&self) -> f64 {
+        self.raw_t.abs().max(self.max_cropped_abs_t)
+    }
+
+    /// Whether any statistic (full-sample or cropped) reaches the `dudect` threshold; a NaN
+    /// statistic is treated as a failure.
+    fn leaks(&self) -> bool {
+        !(self.raw_t.abs() < DUDECT_THRESHOLD && self.max_cropped_abs_t < DUDECT_THRESHOLD)
+    }
+}
+
+/// Computes the full-sample and percentile-cropped Welch t-statistics for two timing classes.
+fn evaluate(t0_samples: &[u64], t1_samples: &[u64]) -> Verdict {
+    let (mean0, mean1, raw_t) = welch_t(t0_samples, t1_samples);
+
+    let mut combined = Vec::with_capacity(t0_samples.len() + t1_samples.len());
+    combined.extend_from_slice(t0_samples);
+    combined.extend_from_slice(t1_samples);
+    combined.sort_unstable();
+
+    let mut max_cropped_abs_t = 0.0f64;
+    let mut worst_crop_pct = None;
+    if !combined.is_empty() {
+        for pct in CROP_PERCENTILES {
+            let cutoff = combined[(combined.len() * pct) / 100];
+            let a: Vec<u64> = t0_samples
+                .iter()
+                .copied()
+                .filter(|&x| x <= cutoff)
+                .collect();
+            let b: Vec<u64> = t1_samples
+                .iter()
+                .copied()
+                .filter(|&x| x <= cutoff)
+                .collect();
+            if a.len() >= MIN_CROPPED_SAMPLES && b.len() >= MIN_CROPPED_SAMPLES {
+                let (_, _, t) = welch_t(&a, &b);
+                if worst_crop_pct.is_none() || t.abs() > max_cropped_abs_t {
+                    max_cropped_abs_t = t.abs();
+                    worst_crop_pct = Some(pct);
+                }
+            }
+        }
+    }
+
+    Verdict {
+        mean0,
+        mean1,
+        raw_t,
+        max_cropped_abs_t,
+        worst_crop_pct,
+    }
+}
+
+/// Runs one interleaved two-class timing experiment and fails if any Welch t-statistic (full-sample
+/// or cropped at the 50/75/90/95th percentile) reaches the `dudect` threshold.
 ///
 /// `prepare(class)` runs BEFORE starting the timer so Class 0 and Class 1 can operate on the
 /// exact same aligned memory address (eliminating stack-offset / cache-set bias).
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+#[allow(clippy::cast_possible_truncation)]
 fn run_dudect_experiment<S, Prep, Run>(
     name: &str,
     samples_per_class: usize,
@@ -86,24 +224,11 @@ where
         execute(state);
     }
 
+    // Fresh OS randomness for the class interleaving order on every run.
     let total = samples_per_class * 2;
-    let mut order = Vec::with_capacity(total);
-    let mut prng = Shake128::new().finalize_xof();
     let mut rand_bits = vec![0u8; total.div_ceil(8)];
-    prng.squeeze(&mut rand_bits);
-
-    let mut c0 = 0usize;
-    let mut c1 = 0usize;
-    for i in 0..total {
-        let bit = (rand_bits[i / 8] >> (i % 8)) & 1;
-        if (bit == 0 && c0 < samples_per_class) || c1 >= samples_per_class {
-            order.push(0u8);
-            c0 += 1;
-        } else {
-            order.push(1u8);
-            c1 += 1;
-        }
-    }
+    getrandom::fill(&mut rand_bits).map_err(|e| format!("OS RNG failure: {e}"))?;
+    let order = class_order(samples_per_class, &rand_bits);
 
     let mut t0_samples = Vec::with_capacity(samples_per_class);
     let mut t1_samples = Vec::with_capacity(samples_per_class);
@@ -120,48 +245,27 @@ where
         }
     }
 
-    // Compute combined percentile cutoffs
-    let mut combined = Vec::with_capacity(total);
-    combined.extend_from_slice(&t0_samples);
-    combined.extend_from_slice(&t1_samples);
-    combined.sort_unstable();
-
-    let (raw_m0, raw_m1, raw_t) = welch_t(&t0_samples, &t1_samples);
-
-    let mut max_cropped_abs_t = 0.0f64;
-    let mut worst_crop_pct = 0usize;
-    for pct in [50usize, 75, 90, 95] {
-        let cutoff = combined[(combined.len() * pct) / 100];
-        let a: Vec<u64> = t0_samples
-            .iter()
-            .copied()
-            .filter(|&x| x <= cutoff)
-            .collect();
-        let b: Vec<u64> = t1_samples
-            .iter()
-            .copied()
-            .filter(|&x| x <= cutoff)
-            .collect();
-        if a.len() >= 50 && b.len() >= 50 {
-            let (_, _, t) = welch_t(&a, &b);
-            if t.abs() > max_cropped_abs_t {
-                max_cropped_abs_t = t.abs();
-                worst_crop_pct = pct;
-            }
-        }
-    }
-
+    let verdict = evaluate(&t0_samples, &t1_samples);
+    let crop = verdict
+        .worst_crop_pct
+        .map_or_else(|| String::from("n/a"), |pct| format!("p{pct}"));
     println!(
-        "  [INFO] {name}: mean0={raw_m0:.1}ns, mean1={raw_m1:.1}ns, raw_t={raw_t:+.2}, max_cropped_|t|={max_cropped_abs_t:.2} (at p{worst_crop_pct})"
+        "  [INFO] {name}: n={samples_per_class}/class, mean0={:.1}ns, mean1={:.1}ns, raw_t={:+.2}, max_cropped_|t|={:.2} (at {crop})",
+        verdict.mean0, verdict.mean1, verdict.raw_t, verdict.max_cropped_abs_t
     );
 
-    if max_cropped_abs_t >= DUDECT_THRESHOLD {
+    if verdict.leaks() {
         return Err(format!(
-            "{name} exceeded dudect threshold |t| < {DUDECT_THRESHOLD}: got {max_cropped_abs_t:.2}"
+            "{name} exceeded dudect threshold |t| < {DUDECT_THRESHOLD}: full-sample |t| = {:.2}, max cropped |t| = {:.2} (at {crop})",
+            verdict.raw_t.abs(),
+            verdict.max_cropped_abs_t
         ));
     }
 
-    println!("  [PASS] {name}: |t| = {max_cropped_abs_t:.2} < {DUDECT_THRESHOLD}");
+    println!(
+        "  [PASS] {name}: max(|raw t|, cropped |t|) = {:.2} < {DUDECT_THRESHOLD}",
+        verdict.max_abs_t()
+    );
     Ok(())
 }
 
@@ -170,6 +274,8 @@ pub(crate) fn run() -> Result<(), String> {
     const CT_BATCH: usize = 512;
 
     println!("=== [Phase 2] Statistical Constant-Time Timing Check (dudect Welch t-test) ===");
+    let samples = samples_per_class()?;
+    println!("  [INFO] {samples} samples per class (override with {SAMPLES_ENV}=<n>)");
 
     // Experiment 1: ML-KEM-768 Decaps (Valid ciphertext vs 1-bit tampered implicit rejection)
     let d_fix = [0x42u8; 32];
@@ -184,7 +290,7 @@ pub(crate) fn run() -> Result<(), String> {
     let mut active_ct = valid_ct.clone();
     run_dudect_experiment(
         "ML-KEM-768 Decaps (valid vs implicit-rejection)",
-        1_000,
+        samples,
         &mut active_ct,
         |ct_slot, class| {
             *ct_slot = if class == 0 {
@@ -214,7 +320,7 @@ pub(crate) fn run() -> Result<(), String> {
     );
     run_dudect_experiment(
         "ML-KEM-768 Decaps (zero-seed key vs random key)",
-        1_000,
+        samples,
         &mut exp2_state,
         |(dk_slot, ct_slot), class| {
             let (src_dk, src_ct) = if class == 0 {
@@ -245,7 +351,7 @@ pub(crate) fn run() -> Result<(), String> {
 
     run_dudect_experiment(
         "quantaegis-core ct_eq_slice + ct_select_array (1088B)",
-        1_000,
+        samples,
         &mut b_buf,
         |buf, class| {
             buf[0] = if class == 0 { 0x5A } else { 0x5B };
@@ -260,4 +366,83 @@ pub(crate) fn run() -> Result<(), String> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic jitter in `[base, base + 4]`.
+    fn jittered(n: usize, base: u64) -> Vec<u64> {
+        (0..n).map(|i| base + (i % 5) as u64).collect()
+    }
+
+    #[test]
+    fn leak_visible_only_in_full_sample_fails() {
+        // Class 1 is slow in ~6% of its runs; the outliers sit above every crop percentile, so all
+        // cropped statistics compare two near-identical distributions while the full sample does not.
+        let t0 = jittered(1_000, 100);
+        let t1: Vec<u64> = jittered(1_000, 100)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| if i % 16 == 0 { 10_000 } else { x })
+            .collect();
+        let verdict = evaluate(&t0, &t1);
+        assert!(
+            verdict.max_cropped_abs_t < DUDECT_THRESHOLD,
+            "cropped statistics should miss the leak: {verdict:?}"
+        );
+        assert!(verdict.raw_t.abs() >= DUDECT_THRESHOLD, "{verdict:?}");
+        assert!(verdict.leaks(), "{verdict:?}");
+    }
+
+    #[test]
+    fn identical_distributions_pass() {
+        let verdict = evaluate(&jittered(1_000, 100), &jittered(1_000, 100));
+        assert!(!verdict.leaks(), "{verdict:?}");
+        assert!(verdict.worst_crop_pct.is_some(), "{verdict:?}");
+    }
+
+    #[test]
+    fn uniform_shift_fails_in_cropped_and_full_sample() {
+        let verdict = evaluate(&jittered(1_000, 100), &jittered(1_000, 103));
+        assert!(verdict.max_cropped_abs_t >= DUDECT_THRESHOLD, "{verdict:?}");
+        assert!(verdict.raw_t.abs() >= DUDECT_THRESHOLD, "{verdict:?}");
+        assert!(verdict.leaks());
+    }
+
+    #[test]
+    fn nan_statistics_are_treated_as_leaks() {
+        let verdict = Verdict {
+            mean0: 0.0,
+            mean1: 0.0,
+            raw_t: f64::NAN,
+            max_cropped_abs_t: 0.0,
+            worst_crop_pct: None,
+        };
+        assert!(verdict.leaks());
+    }
+
+    #[test]
+    fn class_order_is_balanced() {
+        let bits = [0xFFu8; 10];
+        let order = class_order(40, &bits);
+        assert_eq!(order.len(), 80);
+        let ones: usize = order.iter().map(|&c| usize::from(c)).sum();
+        assert_eq!(ones, 40);
+        assert!(order.iter().all(|&c| c <= 1));
+        // All-ones bits pick class 1 until its quota is exhausted.
+        assert!(order[..40].iter().all(|&c| c == 1));
+    }
+
+    const _: () = assert!(DEFAULT_SAMPLES_PER_CLASS >= 100_000);
+
+    #[test]
+    fn sample_count_is_configurable() {
+        assert_eq!(parse_samples(None), Ok(DEFAULT_SAMPLES_PER_CLASS));
+        assert_eq!(parse_samples(Some("5000")), Ok(5_000));
+        assert_eq!(parse_samples(Some(" 1_000_000 ")), Ok(1_000_000));
+        assert!(parse_samples(Some("99")).is_err());
+        assert!(parse_samples(Some("lots")).is_err());
+    }
 }

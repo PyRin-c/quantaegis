@@ -9,12 +9,51 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+quantaegis-hybrid = { path = "../crates/quantaegis-hybrid" }
+quantaegis-ml-dsa = { path = "../crates/quantaegis-ml-dsa" }
 quantaegis-ml-kem = { path = "../crates/quantaegis-ml-kem" }
+quantaegis-sdk = { path = "../crates/quantaegis-sdk" }
 quantaegis-sha3 = { path = "../crates/quantaegis-sha3" }
+quantaegis-slh-dsa = { path = "../crates/quantaegis-slh-dsa" }
 
 [[bin]]
 name = "ml_kem_parse_decaps"
 path = "fuzz_targets/ml_kem_parse_decaps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sdk_der_pem_decode"
+path = "fuzz_targets/sdk_der_pem_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_inspect_open"
+path = "fuzz_targets/envelope_inspect_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ml_dsa_verify"
+path = "fuzz_targets/ml_dsa_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slh_dsa_verify"
+path = "fuzz_targets/slh_dsa_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "composite_verify"
+path = "fuzz_targets/composite_verify.rs"
 test = false
 doc = false
 bench = false

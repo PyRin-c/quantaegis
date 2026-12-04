@@ -1,6 +1,12 @@
 //! Live bidirectional ML-KEM-768 and ML-KEM-1024 interoperability verification against
 //! Go's official FIPS 140 standard library `crypto/mlkem`.
+//!
+//! When the Go toolchain (or Go's `crypto/mldsa`, Go 1.26+) is unavailable the corresponding
+//! checks are reported as `[SKIP]`. By default a SKIP does not fail the run (convenient for local
+//! development); in strict mode (`--strict` or `QUANTAEGIS_INTEROP_STRICT=1`, intended for CI)
+//! every SKIP is a failure.
 
+use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -63,12 +69,68 @@ fn send_cmd<W: Write, R: BufRead>(
     Ok(line.trim().to_string())
 }
 
+/// Environment variable enabling strict mode (every SKIP is a failure).
+const STRICT_ENV: &str = "QUANTAEGIS_INTEROP_STRICT";
+
+/// Parses a boolean environment value (`1`/`true`/`yes`/`on`, `0`/`false`/`no`/`off`/empty).
+fn parse_flag(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid {STRICT_ENV} value `{other}` (expected 1/0, true/false, yes/no, on/off)"
+        )),
+    }
+}
+
+/// Strict mode is enabled by `--strict` or by `QUANTAEGIS_INTEROP_STRICT`.
+fn strict_mode(flag: bool) -> Result<bool, String> {
+    match env::var(STRICT_ENV) {
+        Ok(raw) => Ok(flag || parse_flag(&raw)?),
+        Err(env::VarError::NotPresent) => Ok(flag),
+        Err(e) => Err(format!("{STRICT_ENV}: {e}")),
+    }
+}
+
+/// Reports a skipped check: printed as `[SKIP]` normally, returned as an error in strict mode.
+fn skip(reason: &str, strict: bool) -> Result<(), String> {
+    if strict {
+        Err(format!(
+            "{reason} (SKIP is treated as a failure in strict mode: --strict / {STRICT_ENV}=1)"
+        ))
+    } else {
+        println!("  [SKIP] {reason}");
+        Ok(())
+    }
+}
+
+/// Whether the `go` command can be executed.
+fn go_available() -> bool {
+    Command::new("go")
+        .arg("version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Runs the interop suite; `strict_flag` mirrors the `--strict` command-line flag.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run() -> Result<(), String> {
+pub(crate) fn run(strict_flag: bool) -> Result<(), String> {
     const ROUNDS: usize = 50;
+    let strict = strict_mode(strict_flag)?;
     println!(
         "=== [Phase 2] Bidirectional Interop: Rust quantaegis-ml-kem <-> Go stdlib crypto/mlkem ==="
     );
+    if strict {
+        println!("  [INFO] strict mode: every SKIP is treated as a failure");
+    }
+    if !go_available() {
+        return skip(
+            "Go toolchain not found on PATH (`go version` failed); ML-KEM and ML-DSA interop not run",
+            strict,
+        );
+    }
 
     let mut child = Command::new("go")
         .args(["run", "tests/interop/go_mlkem_interop.go"])
@@ -232,7 +294,7 @@ pub(crate) fn run() -> Result<(), String> {
     let _ = writeln!(stdin, "QUIT");
     let _ = child.wait();
 
-    run_mldsa_interop(&mut rng)?;
+    run_mldsa_interop(&mut rng, strict)?;
     Ok(())
 }
 
@@ -334,9 +396,9 @@ where
     Ok(())
 }
 
-fn run_mldsa_interop(rng: &mut OsRng) -> Result<(), String> {
+fn run_mldsa_interop(rng: &mut OsRng, strict: bool) -> Result<(), String> {
     const ROUNDS: usize = 20;
-    // `crypto/mldsa` was added in Go 1.26; skip gracefully on older Go toolchains.
+    // `crypto/mldsa` was added in Go 1.26; skip on older Go toolchains (a failure in strict mode).
     let has_mldsa = Command::new("go")
         .args(["doc", "crypto/mldsa"])
         .stdout(Stdio::null())
@@ -344,8 +406,10 @@ fn run_mldsa_interop(rng: &mut OsRng) -> Result<(), String> {
         .status()
         .is_ok_and(|s| s.success());
     if !has_mldsa {
-        println!("  [SKIP] Go toolchain does not include crypto/mldsa (requires Go 1.26+)");
-        return Ok(());
+        return skip(
+            "Go toolchain does not include crypto/mldsa (requires Go 1.26+)",
+            strict,
+        );
     }
 
     println!(
@@ -405,4 +469,30 @@ fn run_mldsa_interop(rng: &mut OsRng) -> Result<(), String> {
     let _ = writeln!(stdin, "QUIT");
     let _ = child.wait();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_flag, skip};
+
+    #[test]
+    fn skip_fails_only_in_strict_mode() {
+        assert!(skip("Go missing", false).is_ok());
+        let err = skip("Go missing", true).err().unwrap_or_default();
+        assert!(
+            err.contains("Go missing") && err.contains("strict mode"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn strict_env_values_are_parsed() {
+        for on in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert_eq!(parse_flag(on), Ok(true), "{on}");
+        }
+        for off in ["", "0", "false", "no", "off"] {
+            assert_eq!(parse_flag(off), Ok(false), "{off}");
+        }
+        assert!(parse_flag("strict").is_err());
+    }
 }

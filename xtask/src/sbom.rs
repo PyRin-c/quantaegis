@@ -657,6 +657,35 @@ pub(crate) fn run() -> Result<(), String> {
     // Sort components deterministically for reproducible SBOM hashing.
     pkg_list.sort_by(|a, b| a.bom_ref.cmp(&b.bom_ref));
 
+    // Versions come from `cargo metadata`, not hard-coded strings: every workspace member inherits
+    // `version.workspace`, so they must agree on a single release version.
+    let workspace_versions: BTreeSet<&str> = pkg_list
+        .iter()
+        .filter(|p| p.is_workspace)
+        .map(|p| p.version.as_str())
+        .collect();
+    let workspace_version = match workspace_versions.len() {
+        1 => workspace_versions
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or_default(),
+        0 => return Err(String::from("no workspace members found in cargo metadata")),
+        _ => {
+            return Err(format!(
+                "workspace members disagree on their version ({}); cannot version the workspace SBOM component",
+                workspace_versions
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    };
+    let tool_version = pkg_list
+        .iter()
+        .find(|p| p.is_workspace && p.name == "xtask")
+        .map_or(env!("CARGO_PKG_VERSION"), |p| p.version.as_str());
+
     let mut sbom = String::with_capacity(32 * 1024);
     sbom.push_str("{\n");
     sbom.push_str("  \"bomFormat\": \"CycloneDX\",\n");
@@ -668,15 +697,25 @@ pub(crate) fn run() -> Result<(), String> {
     sbom.push_str("        {\n");
     sbom.push_str("          \"type\": \"application\",\n");
     sbom.push_str("          \"name\": \"quantaegis-xtask-sbom\",\n");
-    sbom.push_str("          \"version\": \"0.1.0-alpha.0\"\n");
+    let _ = writeln!(sbom, "          \"version\": {}", json_escape(tool_version));
     sbom.push_str("        }\n");
     sbom.push_str("      ]\n");
     sbom.push_str("    },\n");
     sbom.push_str("    \"component\": {\n");
     sbom.push_str("      \"type\": \"library\",\n");
-    sbom.push_str("      \"bom-ref\": \"pkg:cargo/quantaegis-workspace@0.1.0-alpha.0\",\n");
+    let _ = writeln!(
+        sbom,
+        "      \"bom-ref\": {},",
+        json_escape(&format!(
+            "pkg:cargo/quantaegis-workspace@{workspace_version}"
+        ))
+    );
     sbom.push_str("      \"name\": \"quantaegis-workspace\",\n");
-    sbom.push_str("      \"version\": \"0.1.0-alpha.0\",\n");
+    let _ = writeln!(
+        sbom,
+        "      \"version\": {},",
+        json_escape(workspace_version)
+    );
     sbom.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
     sbom.push_str("    }\n");
     sbom.push_str("  },\n");
