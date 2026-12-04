@@ -127,6 +127,20 @@ impl AgileVerifyingKey {
         out
     }
 
+    /// Reads the signature algorithm declared by a self-describing verifying key wire frame
+    /// **without** enforcing any policy or validating the key material.
+    ///
+    /// Intended for keyring routing: callers holding serialized keys can select the candidates
+    /// whose algorithm matches [`AgileSignature::algorithm`] and parse only those with
+    /// [`AgileVerifyingKey::from_wire_bytes`] under the active policy, so that unrelated legacy
+    /// keys in the ring never trigger a policy violation.
+    ///
+    /// Returns the same framing errors as [`AgileVerifyingKey::from_wire_bytes`]
+    /// ([`Error::InvalidVerifyingKey`] or [`Error::InvalidLength`]).
+    pub fn wire_algorithm(bytes: &[u8]) -> Result<SignatureAlgorithm> {
+        parse_wire_frame(VERIFYING_KEY_MAGIC, bytes, Error::InvalidVerifyingKey).map(|(alg, _)| alg)
+    }
+
     /// Deserializes from self-describing wire bytes while enforcing `policy`.
     pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
         let (alg, raw) = parse_wire_frame(VERIFYING_KEY_MAGIC, bytes, Error::InvalidVerifyingKey)?;
@@ -805,6 +819,41 @@ mod tests {
                 &sig_slh_rt
             ),
             Ok(SignatureAlgorithm::SlhDsaShake192f)
+        );
+    }
+
+    #[test]
+    fn verifying_key_wire_algorithm_reads_header_without_policy_check() {
+        let kp =
+            AgileSigningKeyPair::generate(SecurityPolicy::Permissive, SignatureAlgorithm::MlDsa65)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let wire = kp.verifying.to_wire_bytes();
+
+        // ML-DSA-65 violates HybridRequired, but routing only reads the declared algorithm.
+        assert_eq!(
+            AgileVerifyingKey::wire_algorithm(&wire),
+            Ok(SignatureAlgorithm::MlDsa65)
+        );
+        assert_eq!(
+            AgileVerifyingKey::from_wire_bytes(SecurityPolicy::HybridRequired, &wire).err(),
+            Some(Error::PolicyViolation)
+        );
+
+        // Malformed frames are still rejected.
+        assert_eq!(
+            AgileVerifyingKey::wire_algorithm(&wire[..WIRE_HEADER_LEN - 1]),
+            Err(Error::InvalidVerifyingKey)
+        );
+        assert!(matches!(
+            AgileVerifyingKey::wire_algorithm(&wire[..wire.len() - 1]),
+            Err(Error::InvalidLength { .. })
+        ));
+        let mut bad_alg = wire.clone();
+        bad_alg[5] = 0xFF;
+        assert_eq!(
+            AgileVerifyingKey::wire_algorithm(&bad_alg),
+            Err(Error::InvalidVerifyingKey)
         );
     }
 }

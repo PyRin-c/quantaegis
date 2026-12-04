@@ -1,0 +1,347 @@
+"""Regression tests for mixed-algorithm keyring routing, exception classes raised for
+wrong-length keys / signatures / ciphertexts, and the SHAKE output-length limit.
+"""
+
+import hashlib
+
+import pytest
+
+from quantaegis import (
+    AgileKem,
+    AgileSignature,
+    DecryptionError,
+    Envelope,
+    InvalidCiphertextError,
+    InvalidKeyError,
+    MlDsa44,
+    MlDsa65,
+    MlDsa65Ed25519,
+    MlDsa87,
+    MlKem512,
+    MlKem768,
+    MlKem1024,
+    PolicyViolationError,
+    QuantAegisError,
+    SecurityPolicy,
+    SlhDsaShake128f,
+    VerificationError,
+    XWing,
+    ml_dsa_public_to_spki_der,
+    ml_dsa_seed_to_pkcs8_der,
+    ml_dsa_seed_to_pkcs8_pem,
+    ml_kem_private_from_pkcs8_pem,
+    ml_kem_public_to_spki_pem,
+    ml_kem_seed_to_pkcs8_der,
+    ml_kem_seed_to_pkcs8_pem,
+    shake128,
+    shake256,
+    slh_dsa_private_from_pkcs8_pem,
+    slh_dsa_private_to_pkcs8_der,
+    slh_dsa_private_to_pkcs8_pem,
+)
+
+HYBRID = SecurityPolicy.HYBRID_REQUIRED
+CRYPTREC = SecurityPolicy.CRYPTREC_CATEGORY3_PLUS
+AAD = b"table=users"
+MAX_XOF_OUTPUT = 16 * 1024 * 1024
+
+
+def _reframe(wire: bytes, raw: bytes) -> bytes:
+    """Re-frames an agile signature / verifying key wire blob around a different raw payload."""
+    return wire[:7] + len(raw).to_bytes(4, "big") + raw
+
+
+# --- Mixed-algorithm keyrings ------------------------------------------------------------
+
+
+def test_envelope_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
+    legacy_pk, legacy_sk = Envelope.generate_keypair("ml-kem-768", policy=CRYPTREC)
+    new_pk, new_sk = Envelope.generate_keypair("x-wing", policy=HYBRID)
+    env_new = Envelope.seal(new_pk, b"hybrid-record", aad=AAD, policy=HYBRID)
+    env_legacy = Envelope.seal(legacy_pk, b"legacy-record", aad=AAD, policy=CRYPTREC)
+
+    for ring in ([legacy_sk, new_sk], [new_sk, legacy_sk]):
+        # A legacy ML-KEM-768 key no longer blocks X-Wing decryption under HybridRequired.
+        assert (
+            Envelope.open_with_keyring(ring, env_new, aad=AAD, policy=HYBRID)
+            == b"hybrid-record"
+        )
+        # Data sealed with the policy-forbidden algorithm is still rejected.
+        with pytest.raises(PolicyViolationError):
+            Envelope.open_with_keyring(ring, env_legacy, aad=AAD, policy=HYBRID)
+
+    # The same ring decrypts both envelopes under a policy that allows both algorithms.
+    ring = [legacy_sk, new_sk]
+    assert Envelope.open_with_keyring(ring, env_legacy, aad=AAD, policy=CRYPTREC) == b"legacy-record"
+    assert Envelope.open_with_keyring(ring, env_new, aad=AAD, policy=CRYPTREC) == b"hybrid-record"
+
+    # No key of the envelope's algorithm in the ring.
+    with pytest.raises(DecryptionError):
+        Envelope.open_with_keyring([legacy_sk], env_new, aad=AAD, policy=HYBRID)
+
+    # A key whose wire header cannot be read still raises, even next to a usable key.
+    with pytest.raises(InvalidKeyError):
+        Envelope.open_with_keyring([new_sk, b"QASK"], env_new, aad=AAD, policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        Envelope.open_with_keyring([b"not-a-key", new_sk], env_new, aad=AAD, policy=HYBRID)
+    # A key of the matching algorithm with a malformed body still raises.
+    with pytest.raises(InvalidKeyError):
+        Envelope.open_with_keyring([new_sk[:-1]], env_new, aad=AAD, policy=HYBRID)
+
+
+def test_signature_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
+    legacy_vk, legacy_sk = AgileSignature.generate_keypair("ml-dsa-65", CRYPTREC)
+    new_vk, new_sk = AgileSignature.generate_keypair("mldsa65-ed25519-sha512", HYBRID)
+    msg, ctx = b"release manifest", b"keyring-v2"
+    sig_new = AgileSignature.sign(new_sk, msg, ctx=ctx, policy=HYBRID)
+    sig_legacy = AgileSignature.sign(legacy_sk, msg, ctx=ctx, policy=CRYPTREC)
+
+    for ring in ([legacy_vk, new_vk], [new_vk, legacy_vk]):
+        # A legacy ML-DSA-65 key no longer blocks composite verification under HybridRequired.
+        assert (
+            AgileSignature.verify_with_keyring(ring, msg, sig_new, ctx=ctx, policy=HYBRID)
+            == "MLDSA65-Ed25519-SHA512"
+        )
+        # Signatures using the policy-forbidden algorithm are still rejected.
+        with pytest.raises(PolicyViolationError):
+            AgileSignature.verify_with_keyring(ring, msg, sig_legacy, ctx=ctx, policy=HYBRID)
+
+    ring = [legacy_vk, new_vk]
+    assert (
+        AgileSignature.verify_with_keyring(ring, msg, sig_legacy, ctx=ctx, policy=CRYPTREC)
+        == "ML-DSA-65"
+    )
+
+    # No key of the signature's algorithm in the ring.
+    with pytest.raises(VerificationError):
+        AgileSignature.verify_with_keyring([legacy_vk], msg, sig_new, ctx=ctx, policy=HYBRID)
+
+    # A key whose wire header cannot be read still raises, even next to a usable key.
+    with pytest.raises(InvalidKeyError):
+        AgileSignature.verify_with_keyring(
+            [new_vk, b"QAVK"], msg, sig_new, ctx=ctx, policy=HYBRID
+        )
+
+
+# --- Wrong-length inputs raise the documented exception subclass ------------------------
+
+
+@pytest.mark.parametrize("kem", [MlKem512, MlKem768, MlKem1024, XWing])
+def test_kem_wrong_length_ciphertext_vs_key(kem) -> None:
+    ek, dk = kem.keygen()
+    ct, ss = kem.encaps(ek)
+    assert kem.decaps(dk, ct) == ss
+
+    # Wrong-length ciphertext with a valid key.
+    for bad_ct in (ct[:-1], ct + b"\x00", b""):
+        with pytest.raises(InvalidCiphertextError):
+            kem.decaps(dk, bad_ct)
+
+    # Wrong-length key with a valid ciphertext must not be reported as a ciphertext error.
+    for bad_dk in (dk[:-1], dk + b"\x00"):
+        with pytest.raises(InvalidKeyError):
+            kem.decaps(bad_dk, ct)
+    with pytest.raises(InvalidKeyError):
+        kem.decaps(dk[:-1], ct[:-1])
+
+    for bad_ek in (ek[:-1], ek + b"\x00"):
+        with pytest.raises(InvalidKeyError):
+            kem.encaps(bad_ek)
+        with pytest.raises(InvalidKeyError):
+            kem.validate_ek(bad_ek)
+    if kem is not XWing:
+        with pytest.raises(InvalidKeyError):
+            kem.validate_dk(dk[:-1])
+
+
+def test_kem_derand_argument_lengths() -> None:
+    ek, _ = MlKem768.keygen()
+    # d / z form the ML-KEM key seed; the X-Wing `sk` is the decapsulation key itself.
+    with pytest.raises(InvalidKeyError):
+        MlKem768.keygen_derand(b"\x00" * 31, b"\x00" * 32)
+    with pytest.raises(InvalidKeyError):
+        MlKem768.keygen_derand(b"\x00" * 32, b"\x00" * 33)
+    with pytest.raises(InvalidKeyError):
+        XWing.keygen_derand(b"\x00" * 31)
+    with pytest.raises(InvalidKeyError):
+        MlKem768.encaps_derand(ek[:-1], b"\x00" * 32)
+
+    # Encapsulation randomness is neither a key nor a ciphertext.
+    with pytest.raises(QuantAegisError) as excinfo:
+        MlKem768.encaps_derand(ek, b"\x00" * 31)
+    assert excinfo.type is QuantAegisError
+    xwing_ek, _ = XWing.keygen()
+    with pytest.raises(QuantAegisError) as excinfo:
+        XWing.encaps_derand(xwing_ek, b"\x00" * 63)
+    assert excinfo.type is QuantAegisError
+
+
+@pytest.mark.parametrize("dsa", [MlDsa44, MlDsa65, MlDsa87, MlDsa65Ed25519, SlhDsaShake128f])
+def test_signature_wrong_length_signature_vs_key(dsa) -> None:
+    pk, sk = dsa.keygen()
+    msg = b"payload"
+    sig = dsa.sign(sk, msg)
+    dsa.verify(pk, msg, sig)
+
+    for bad_sig in (sig[:-1], sig + b"\x00", b""):
+        with pytest.raises(VerificationError):
+            dsa.verify(pk, msg, bad_sig)
+
+    with pytest.raises(InvalidKeyError):
+        dsa.verify(pk[:-1], msg, sig)
+    with pytest.raises(InvalidKeyError):
+        dsa.sign(sk[:-1], msg)
+    with pytest.raises(InvalidKeyError):
+        dsa.sign_deterministic(sk + b"\x00", msg)
+
+    # An over-long context is neither a key nor a signature problem.
+    with pytest.raises(ValueError) as excinfo:
+        dsa.verify(pk, msg, sig, ctx=b"\x00" * 256)
+    assert not issubclass(excinfo.type, (VerificationError, InvalidKeyError))
+
+
+@pytest.mark.parametrize("dsa", [MlDsa44, MlDsa65, MlDsa87])
+def test_ml_dsa_external_mu_and_seed_lengths(dsa) -> None:
+    pk, sk = dsa.keygen()
+    hasher = dsa.mu_hasher(pk)
+    hasher.update(b"payload")
+    mu = hasher.finalize()
+    sig = dsa.sign_mu(sk, mu)
+    dsa.verify_mu(pk, mu, sig)
+
+    with pytest.raises(VerificationError):
+        dsa.verify_mu(pk, mu, sig[:-1])
+    with pytest.raises(InvalidKeyError):
+        dsa.verify_mu(pk[:-1], mu, sig)
+    with pytest.raises(InvalidKeyError):
+        dsa.sign_mu(sk[:-1], mu)
+    with pytest.raises(InvalidKeyError):
+        dsa.sign_mu_deterministic(sk[:-1], mu)
+    with pytest.raises(InvalidKeyError):
+        dsa.mu_hasher(pk[:-1])
+    with pytest.raises(InvalidKeyError):
+        dsa.mu_hasher_from_sk(sk[:-1])
+    with pytest.raises(InvalidKeyError):
+        dsa.from_seed(b"\x00" * 31)
+
+    with pytest.raises(ValueError) as excinfo:
+        dsa.mu_hasher(pk, ctx=b"\x00" * 256)
+    assert not issubclass(excinfo.type, InvalidKeyError)
+
+    with pytest.raises(InvalidKeyError):
+        MlDsa65Ed25519.from_seed(b"\x00" * 63)
+
+
+def test_agile_wrong_length_inputs() -> None:
+    pk, sk = AgileKem.generate_keypair("x-wing", HYBRID)
+    ct, ss = AgileKem.encaps(pk, policy=HYBRID)
+    assert AgileKem.decaps(sk, ct, policy=HYBRID) == ss
+    with pytest.raises(InvalidCiphertextError):
+        AgileKem.decaps(sk, ct[:-1], policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        AgileKem.decaps(sk[:-1], ct, policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        AgileKem.encaps(pk[:-1], policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        AgileKem.inspect_public_key(pk[:-1])
+    with pytest.raises(InvalidKeyError):
+        AgileKem.public_from_raw("x-wing", b"\x00" * 10, policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        AgileKem.secret_from_raw("x-wing", b"\x00" * 31, policy=HYBRID)
+
+    vk, ssk = AgileSignature.generate_keypair("ml-dsa-65", CRYPTREC)
+    msg = b"artifact"
+    sig = AgileSignature.sign(ssk, msg)
+    # Truncated frame (declared length mismatch) and well-framed but wrong-length signature.
+    for bad_sig in (sig[:-1], _reframe(sig, sig[11:-1])):
+        with pytest.raises(VerificationError):
+            AgileSignature.verify(vk, msg, bad_sig)
+        with pytest.raises(VerificationError):
+            AgileSignature.inspect_signature(bad_sig)
+        with pytest.raises(VerificationError):
+            AgileSignature.verify_with_keyring([vk], msg, bad_sig)
+    for bad_vk in (vk[:-1], _reframe(vk, vk[11:-1])):
+        with pytest.raises(InvalidKeyError):
+            AgileSignature.verify(bad_vk, msg, sig)
+        with pytest.raises(InvalidKeyError):
+            AgileSignature.inspect_verifying_key(bad_vk)
+        with pytest.raises(InvalidKeyError):
+            AgileSignature.verify_with_keyring([bad_vk], msg, sig)
+    with pytest.raises(InvalidKeyError):
+        AgileSignature.sign(ssk[:-1], msg)
+
+
+def test_envelope_wrong_length_inputs() -> None:
+    pk, sk = Envelope.generate_keypair("x-wing", HYBRID)
+    env = Envelope.seal(pk, b"data", aad=AAD, policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        Envelope.seal(pk[:-1], b"data", policy=HYBRID)
+    with pytest.raises(InvalidKeyError):
+        Envelope.open(sk[:-1], env, aad=AAD, policy=HYBRID)
+
+    # Header declaring a KEM ciphertext length that does not match the algorithm.
+    bad = bytearray(env)
+    ct_len = int.from_bytes(bad[8:10], "big")
+    bad[8:10] = (ct_len - 1).to_bytes(2, "big")
+    with pytest.raises(DecryptionError):
+        Envelope.open(sk, bytes(bad), aad=AAD, policy=HYBRID)
+    with pytest.raises(DecryptionError):
+        Envelope.open_with_keyring([sk], bytes(bad), aad=AAD, policy=HYBRID)
+
+
+def test_codec_wrong_length_keys_and_seeds() -> None:
+    with pytest.raises(InvalidKeyError):
+        ml_kem_seed_to_pkcs8_pem("ml-kem-768", b"\x00" * 63)
+    with pytest.raises(InvalidKeyError):
+        ml_kem_seed_to_pkcs8_der("ml-kem-768", b"\x00" * 65)
+    with pytest.raises(InvalidKeyError):
+        ml_dsa_seed_to_pkcs8_pem("ml-dsa-65", b"\x00" * 31)
+    with pytest.raises(InvalidKeyError):
+        ml_dsa_seed_to_pkcs8_der("ml-dsa-65", b"\x00" * 33)
+    with pytest.raises(InvalidKeyError):
+        ml_kem_public_to_spki_pem("ml-kem-768", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
+        ml_dsa_public_to_spki_der("ml-dsa-65", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
+        slh_dsa_private_to_pkcs8_pem("slh-dsa-shake-128f", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
+        slh_dsa_private_to_pkcs8_der("slh-dsa-shake-128f", b"\x00" * 10)
+
+    # Private-key PEM encoders still return `str` and round-trip.
+    pem = ml_kem_seed_to_pkcs8_pem("ml-kem-768", b"\x42" * 64)
+    assert isinstance(pem, str)
+    assert ml_kem_private_from_pkcs8_pem(pem)[0] == "ML-KEM-768"
+    assert isinstance(ml_dsa_seed_to_pkcs8_pem("ml-dsa-65", b"\x33" * 32), str)
+    _, slh_sk = SlhDsaShake128f.keygen()
+    slh_pem = slh_dsa_private_to_pkcs8_pem("slh-dsa-shake-128f", slh_sk)
+    assert isinstance(slh_pem, str)
+    assert slh_dsa_private_from_pkcs8_pem(slh_pem, policy=SecurityPolicy.PERMISSIVE) == (
+        "SLH-DSA-SHAKE-128f",
+        slh_sk,
+    )
+
+
+# --- SHAKE output-length limit ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("xof", "reference"),
+    [(shake128, hashlib.shake_128), (shake256, hashlib.shake_256)],
+)
+def test_shake_output_length_is_bounded(xof, reference) -> None:
+    assert xof(b"x", 0) == b""
+    out = xof(b"x", MAX_XOF_OUTPUT)
+    assert len(out) == MAX_XOF_OUTPUT
+    assert out[:64] == reference(b"x").digest(64)
+
+    with pytest.raises(QuantAegisError):
+        xof(b"x", MAX_XOF_OUTPUT + 1)
+    # Huge requests raise a catchable exception instead of aborting the process
+    # (OverflowError only where `int` does not fit the platform `usize`).
+    with pytest.raises((ValueError, OverflowError)):
+        xof(b"x", 1 << 45)
+    with pytest.raises(OverflowError):
+        xof(b"x", -1)
+
+    # The interpreter is still alive and the function still works.
+    assert xof(b"abc", 32) == reference(b"abc").digest(32)

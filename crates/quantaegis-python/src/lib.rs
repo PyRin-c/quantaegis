@@ -7,15 +7,23 @@
 //!   **RFC 9935** / **RFC 9881** SPKI / PKCS#8 PEM codecs.
 //!
 //! All heavy cryptographic operations release the Python GIL via `Python::detach`.
+//!
+//! # Secret memory hygiene
+//! Every Rust-side copy of secret material (keys, seeds, derandomization inputs, shared secrets,
+//! decrypted plaintexts, PKCS#8 DER/PEM buffers) is held in a zeroize-on-drop container
+//! (`SecretBytes`, `SecretVec`, `SecretString`), so it is cleared on success, on `?` early
+//! returns, and on unwinding. Python `bytes` / `str` objects passed in or returned are immutable
+//! and owned by the Python allocator; this library cannot zeroize them.
 
+use std::ops::Deref;
 use std::sync::Mutex;
 
 use pyo3::create_exception;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 
-use quantaegis_core::{CryptoRng, Error, Kem, Result as QaResult, Signature, Zeroize};
+use quantaegis_core::{CryptoRng, Error, Kem, Result as QaResult, SecretBytes, Signature, Zeroize};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MuHasher, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
@@ -41,13 +49,13 @@ create_exception!(
     quantaegis._native,
     VerificationError,
     QuantAegisError,
-    "Raised when digital signature verification fails or a signature is malformed."
+    "Raised when digital signature verification fails or a signature is malformed or has an invalid length."
 );
 create_exception!(
     quantaegis._native,
     InvalidKeyError,
     QuantAegisError,
-    "Raised when an encapsulation, decapsulation, verifying, or signing key fails validation."
+    "Raised when an encapsulation, decapsulation, verifying, or signing key (or key seed) is malformed, has an invalid length, or fails validation."
 );
 create_exception!(
     quantaegis._native,
@@ -59,7 +67,7 @@ create_exception!(
     quantaegis._native,
     DecryptionError,
     QuantAegisError,
-    "Raised when authenticated envelope decryption or header authentication fails."
+    "Raised when an envelope is malformed or its authenticated decryption or header authentication fails."
 );
 create_exception!(
     quantaegis._native,
@@ -89,6 +97,12 @@ impl CryptoRng for OsRng {
     }
 }
 
+/// Generic mapping of a core [`Error`] to the Python exception hierarchy.
+///
+/// [`Error::InvalidLength`] is not tied to a specific argument here and therefore maps to the base
+/// `QuantAegisError` (e.g. an over-long `ctx`). Parsing of caller-supplied keys, signatures, and
+/// ciphertexts must go through [`map_key_err`], [`map_signature_err`], or [`map_ciphertext_err`]
+/// so that a wrong-length input raises the documented subclass.
 fn map_qa_err(err: Error) -> PyErr {
     match err {
         Error::InvalidSignature => VerificationError::new_err(err.to_string()),
@@ -102,9 +116,43 @@ fn map_qa_err(err: Error) -> PyErr {
     }
 }
 
+/// Maps errors from parsing a caller-supplied key: a wrong-length key raises `InvalidKeyError`.
+fn map_key_err(err: Error) -> PyErr {
+    match err {
+        Error::InvalidLength { .. } => InvalidKeyError::new_err(format!("invalid key: {err}")),
+        other => map_qa_err(other),
+    }
+}
+
+/// Maps errors from parsing a caller-supplied signature: a wrong-length signature raises
+/// `VerificationError`.
+fn map_signature_err(err: Error) -> PyErr {
+    match err {
+        Error::InvalidLength { .. } => {
+            VerificationError::new_err(format!("invalid signature: {err}"))
+        }
+        other => map_qa_err(other),
+    }
+}
+
+/// Maps errors from parsing a caller-supplied KEM ciphertext: a wrong-length ciphertext raises
+/// `InvalidCiphertextError`.
+fn map_ciphertext_err(err: Error) -> PyErr {
+    match err {
+        Error::InvalidLength { .. } => {
+            InvalidCiphertextError::new_err(format!("invalid ciphertext: {err}"))
+        }
+        other => map_qa_err(other),
+    }
+}
+
+/// Maps errors from envelope parsing / decryption: a malformed envelope (bad header, wrong
+/// embedded KEM ciphertext length) or failed authentication raises `DecryptionError`.
 fn map_decryption_err(err: Error) -> PyErr {
     match err {
-        Error::InvalidCiphertext => DecryptionError::new_err(err.to_string()),
+        Error::InvalidCiphertext | Error::InvalidLength { .. } => {
+            DecryptionError::new_err(err.to_string())
+        }
         other => map_qa_err(other),
     }
 }
@@ -117,13 +165,91 @@ fn map_serialization_err(err: Error) -> PyErr {
     }
 }
 
+fn length_mismatch(name: &str, expected: usize, actual: usize) -> String {
+    format!("invalid {name} length: expected {expected}, got {actual}")
+}
+
+/// Copies a fixed-length public argument (e.g. External-mu `mu`), raising `QuantAegisError` on a
+/// length mismatch.
 fn exact_bytes<const N: usize>(bytes: &[u8], name: &str) -> PyResult<[u8; N]> {
-    bytes.try_into().map_err(|_| {
-        QuantAegisError::new_err(format!(
-            "invalid {name} length: expected {N}, got {}",
-            bytes.len()
-        ))
-    })
+    bytes
+        .try_into()
+        .map_err(|_| QuantAegisError::new_err(length_mismatch(name, N, bytes.len())))
+}
+
+/// Copies a fixed-length secret argument into a zeroize-on-drop [`SecretBytes`] buffer.
+///
+/// `err` builds the exception raised on a length mismatch (`InvalidKeyError::new_err` for key
+/// seeds, `QuantAegisError::new_err` for derandomization inputs).
+fn exact_secret<const N: usize>(
+    bytes: &[u8],
+    name: &str,
+    err: fn(String) -> PyErr,
+) -> PyResult<SecretBytes<N>> {
+    if bytes.len() != N {
+        return Err(err(length_mismatch(name, N, bytes.len())));
+    }
+    let mut out = SecretBytes::new([0u8; N]);
+    out.expose_secret_mut().copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// Heap byte buffer holding secret material (wire-format secret keys, PKCS#8 DER, decrypted
+/// plaintext). Zeroized on drop, so every exit path (success, `?` early return, or unwinding)
+/// clears the binding's private copy.
+struct SecretVec(Vec<u8>);
+
+impl Deref for SecretVec {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretVec {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// UTF-8 text holding secret material (PKCS#8 private-key PEM). Zeroized on drop.
+struct SecretString(String);
+
+impl Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // `into_bytes` reuses the same heap allocation, so this clears the original buffer.
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.zeroize();
+    }
+}
+
+/// Maximum `output_len` accepted by [`shake128`] and [`shake256`]: 16 MiB.
+const MAX_XOF_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// Allocates a zero-filled XOF output buffer of `output_len` bytes without aborting the process.
+///
+/// Raises `QuantAegisError` (a `ValueError`) above [`MAX_XOF_OUTPUT`] and `MemoryError` if the
+/// allocation fails.
+fn xof_output_buffer(output_len: usize) -> PyResult<Vec<u8>> {
+    if output_len > MAX_XOF_OUTPUT {
+        return Err(QuantAegisError::new_err(format!(
+            "output_len {output_len} exceeds the maximum XOF output length of {MAX_XOF_OUTPUT} bytes (16 MiB)"
+        )));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(output_len)
+        .map_err(|_| PyMemoryError::new_err("cannot allocate XOF output buffer"))?;
+    buf.resize(output_len, 0);
+    Ok(buf)
 }
 
 fn parse_policy(name: &str) -> PyResult<SecurityPolicy> {
@@ -175,25 +301,25 @@ fn sha3_512<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
 }
 
 /// Computes `SHAKE128(data, output_len * 8)`.
+///
+/// `output_len` is limited to 16 MiB; larger values raise `QuantAegisError` (a `ValueError`),
+/// and an allocation failure raises `MemoryError`.
 #[pyfunction]
-fn shake128<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> Bound<'py, PyBytes> {
-    let out = py.detach(|| {
-        let mut buf = vec![0u8; output_len];
-        Shake128::xof(data, &mut buf);
-        buf
-    });
-    PyBytes::new(py, &out)
+fn shake128<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bound<'py, PyBytes>> {
+    let mut buf = xof_output_buffer(output_len)?;
+    py.detach(|| Shake128::xof(data, &mut buf));
+    Ok(PyBytes::new(py, &buf))
 }
 
 /// Computes `SHAKE256(data, output_len * 8)`.
+///
+/// `output_len` is limited to 16 MiB; larger values raise `QuantAegisError` (a `ValueError`),
+/// and an allocation failure raises `MemoryError`.
 #[pyfunction]
-fn shake256<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> Bound<'py, PyBytes> {
-    let out = py.detach(|| {
-        let mut buf = vec![0u8; output_len];
-        Shake256::xof(data, &mut buf);
-        buf
-    });
-    PyBytes::new(py, &out)
+fn shake256<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bound<'py, PyBytes>> {
+    let mut buf = xof_output_buffer(output_len)?;
+    py.detach(|| Shake256::xof(data, &mut buf));
+    Ok(PyBytes::new(py, &buf))
 }
 
 macro_rules! define_py_ml_kem {
@@ -248,13 +374,12 @@ macro_rules! define_py_ml_kem {
             /// using the OS CSPRNG (`FIPS 203, Algorithm 20`).
             #[staticmethod]
             fn encaps(py: Python<'_>, ek: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-                let (ct, ss) = py
-                    .detach(|| {
-                        let parsed_ek = $rust_mod::EncapsulationKey::from_bytes(ek)?;
-                        let mut rng = OsRng;
-                        $rust_kem::encaps(&parsed_ek, &mut rng)
-                    })
-                    .map_err(map_qa_err)?;
+                let (ct, ss) = py.detach(|| -> PyResult<_> {
+                    let parsed_ek =
+                        $rust_mod::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
+                    let mut rng = OsRng;
+                    $rust_kem::encaps(&parsed_ek, &mut rng).map_err(map_qa_err)
+                })?;
                 Ok((
                     PyBytes::new(py, ct.as_bytes()).unbind(),
                     PyBytes::new(py, ss.expose_secret()).unbind(),
@@ -265,27 +390,27 @@ macro_rules! define_py_ml_kem {
             /// implicit rejection (`FIPS 203, Algorithm 21`).
             #[staticmethod]
             fn decaps(py: Python<'_>, dk: &[u8], ct: &[u8]) -> PyResult<Py<PyBytes>> {
-                let ss = py
-                    .detach(|| {
-                        let parsed_dk = $rust_mod::DecapsulationKey::from_bytes(dk)?;
-                        let parsed_ct = $rust_mod::Ciphertext::from_bytes(ct)?;
-                        $rust_kem::decaps(&parsed_dk, &parsed_ct)
-                    })
-                    .map_err(map_qa_err)?;
+                let ss = py.detach(|| -> PyResult<_> {
+                    let parsed_dk =
+                        $rust_mod::DecapsulationKey::from_bytes(dk).map_err(map_key_err)?;
+                    let parsed_ct =
+                        $rust_mod::Ciphertext::from_bytes(ct).map_err(map_ciphertext_err)?;
+                    $rust_kem::decaps(&parsed_dk, &parsed_ct).map_err(map_qa_err)
+                })?;
                 Ok(PyBytes::new(py, ss.expose_secret()).unbind())
             }
 
             /// Validates an encapsulation key per FIPS 203 Section 7.2.
             #[staticmethod]
             fn validate_ek(ek: &[u8]) -> PyResult<()> {
-                let _ = $rust_mod::EncapsulationKey::from_bytes(ek).map_err(map_qa_err)?;
+                let _ = $rust_mod::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
                 Ok(())
             }
 
             /// Validates a decapsulation key per FIPS 203 Section 7.3.
             #[staticmethod]
             fn validate_dk(dk: &[u8]) -> PyResult<()> {
-                let _ = $rust_mod::DecapsulationKey::from_bytes(dk).map_err(map_qa_err)?;
+                let _ = $rust_mod::DecapsulationKey::from_bytes(dk).map_err(map_key_err)?;
                 Ok(())
             }
 
@@ -296,9 +421,11 @@ macro_rules! define_py_ml_kem {
                 d: &[u8],
                 z: &[u8],
             ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-                let d_arr = exact_bytes::<32>(d, "d")?;
-                let z_arr = exact_bytes::<32>(z, "z")?;
-                let (ek, dk) = py.detach(|| $rust_mod::hazmat::keygen_internal(&d_arr, &z_arr));
+                let d_arr = exact_secret::<32>(d, "d", InvalidKeyError::new_err)?;
+                let z_arr = exact_secret::<32>(z, "z", InvalidKeyError::new_err)?;
+                let (ek, dk) = py.detach(|| {
+                    $rust_mod::hazmat::keygen_internal(d_arr.expose_secret(), z_arr.expose_secret())
+                });
                 Ok((
                     PyBytes::new(py, ek.as_bytes()).unbind(),
                     PyBytes::new(py, dk.expose_bytes()).unbind(),
@@ -312,13 +439,15 @@ macro_rules! define_py_ml_kem {
                 ek: &[u8],
                 m: &[u8],
             ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-                let m_arr = exact_bytes::<32>(m, "m")?;
-                let (ct, ss) = py
-                    .detach(|| -> QaResult<_> {
-                        let parsed_ek = $rust_mod::EncapsulationKey::from_bytes(ek)?;
-                        Ok($rust_mod::hazmat::encaps_internal(&parsed_ek, &m_arr))
-                    })
-                    .map_err(map_qa_err)?;
+                let m_arr = exact_secret::<32>(m, "m", QuantAegisError::new_err)?;
+                let (ct, ss) = py.detach(|| -> PyResult<_> {
+                    let parsed_ek =
+                        $rust_mod::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
+                    Ok($rust_mod::hazmat::encaps_internal(
+                        &parsed_ek,
+                        m_arr.expose_secret(),
+                    ))
+                })?;
                 Ok((
                     PyBytes::new(py, ct.as_bytes()).unbind(),
                     PyBytes::new(py, ss.expose_secret()).unbind(),
@@ -393,13 +522,11 @@ impl PyXWing {
     /// Validates `ek` and encapsulates `(ct, shared_secret)` using the OS CSPRNG.
     #[staticmethod]
     fn encaps(py: Python<'_>, ek: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let (ct, ss) = py
-            .detach(|| {
-                let parsed_ek = xwing::EncapsulationKey::from_bytes(ek)?;
-                let mut rng = OsRng;
-                XWing::encaps(&parsed_ek, &mut rng)
-            })
-            .map_err(map_qa_err)?;
+        let (ct, ss) = py.detach(|| -> PyResult<_> {
+            let parsed_ek = xwing::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
+            let mut rng = OsRng;
+            XWing::encaps(&parsed_ek, &mut rng).map_err(map_qa_err)
+        })?;
         Ok((
             PyBytes::new(py, ct.as_bytes()).unbind(),
             PyBytes::new(py, ss.expose_secret()).unbind(),
@@ -409,28 +536,26 @@ impl PyXWing {
     /// Decapsulates an X-Wing ciphertext `ct` using the 32-byte root seed `dk`.
     #[staticmethod]
     fn decaps(py: Python<'_>, dk: &[u8], ct: &[u8]) -> PyResult<Py<PyBytes>> {
-        let ss = py
-            .detach(|| {
-                let parsed_dk = xwing::DecapsulationKey::from_bytes(dk)?;
-                let parsed_ct = xwing::Ciphertext::from_bytes(ct)?;
-                XWing::decaps(&parsed_dk, &parsed_ct)
-            })
-            .map_err(map_qa_err)?;
+        let ss = py.detach(|| -> PyResult<_> {
+            let parsed_dk = xwing::DecapsulationKey::from_bytes(dk).map_err(map_key_err)?;
+            let parsed_ct = xwing::Ciphertext::from_bytes(ct).map_err(map_ciphertext_err)?;
+            XWing::decaps(&parsed_dk, &parsed_ct).map_err(map_qa_err)
+        })?;
         Ok(PyBytes::new(py, ss.expose_secret()).unbind())
     }
 
     /// Validates an X-Wing encapsulation key (1216 bytes + FIPS 203 Section 7.2 check).
     #[staticmethod]
     fn validate_ek(ek: &[u8]) -> PyResult<()> {
-        let _ = xwing::EncapsulationKey::from_bytes(ek).map_err(map_qa_err)?;
+        let _ = xwing::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
         Ok(())
     }
 
     /// Deterministic `GenerateKeyPairDerand(sk)` for KAT testing.
     #[staticmethod]
     fn keygen_derand(py: Python<'_>, sk: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let sk_arr = exact_bytes::<32>(sk, "sk")?;
-        let (ek, dk) = py.detach(|| xwing::hazmat::keygen_derand(&sk_arr));
+        let sk_arr = exact_secret::<32>(sk, "sk", InvalidKeyError::new_err)?;
+        let (ek, dk) = py.detach(|| xwing::hazmat::keygen_derand(sk_arr.expose_secret()));
         Ok((
             PyBytes::new(py, ek.as_bytes()).unbind(),
             PyBytes::new(py, dk.expose_bytes()).unbind(),
@@ -444,13 +569,11 @@ impl PyXWing {
         ek: &[u8],
         eseed: &[u8],
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let eseed_arr = exact_bytes::<64>(eseed, "eseed")?;
-        let (ct, ss) = py
-            .detach(|| -> QaResult<_> {
-                let parsed_ek = xwing::EncapsulationKey::from_bytes(ek)?;
-                xwing::hazmat::encaps_derand(&parsed_ek, &eseed_arr)
-            })
-            .map_err(map_qa_err)?;
+        let eseed_arr = exact_secret::<64>(eseed, "eseed", QuantAegisError::new_err)?;
+        let (ct, ss) = py.detach(|| -> PyResult<_> {
+            let parsed_ek = xwing::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
+            xwing::hazmat::encaps_derand(&parsed_ek, eseed_arr.expose_secret()).map_err(map_qa_err)
+        })?;
         Ok((
             PyBytes::new(py, ct.as_bytes()).unbind(),
             PyBytes::new(py, ss.expose_secret()).unbind(),
@@ -474,18 +597,19 @@ impl PyEnvelope {
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
         let alg = parse_kem_alg(algorithm)?;
         let pol = parse_policy(policy)?;
-        let (pk_bytes, mut sk_bytes) = py
+        let (pk_bytes, sk_bytes) = py
             .detach(|| -> QaResult<_> {
                 let kp = AgileKeyPair::generate(pol, alg)?;
-                Ok((kp.public.to_wire_bytes(), kp.secret.expose_wire_bytes()))
+                Ok((
+                    kp.public.to_wire_bytes(),
+                    SecretVec(kp.secret.expose_wire_bytes()),
+                ))
             })
             .map_err(map_qa_err)?;
-        let res = (
+        Ok((
             PyBytes::new(py, &pk_bytes).unbind(),
             PyBytes::new(py, &sk_bytes).unbind(),
-        );
-        sk_bytes.zeroize();
-        Ok(res)
+        ))
     }
 
     /// Encrypts `plaintext` to `public_key` (agile wire bytes) under `policy`.
@@ -503,12 +627,10 @@ impl PyEnvelope {
         let pol = parse_policy(policy)?;
         let aead_alg = parse_aead_alg(aead)?;
         let aad = aad.unwrap_or(&[]);
-        let ct = py
-            .detach(|| -> QaResult<_> {
-                let pk = AgilePublicKey::from_wire_bytes(pol, public_key)?;
-                Envelope::seal(pol, &pk, aead_alg, plaintext, aad)
-            })
-            .map_err(map_qa_err)?;
+        let ct = py.detach(|| -> PyResult<_> {
+            let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
+            Envelope::seal(pol, &pk, aead_alg, plaintext, aad).map_err(map_qa_err)
+        })?;
         Ok(PyBytes::new(py, &ct).unbind())
     }
 
@@ -524,41 +646,49 @@ impl PyEnvelope {
     ) -> PyResult<Py<PyBytes>> {
         let pol = parse_policy(policy)?;
         let aad = aad.unwrap_or(&[]);
-        let pt = py
-            .detach(|| -> QaResult<_> {
-                let sk = AgileSecretKey::from_wire_bytes(pol, secret_key)?;
-                Envelope::open(pol, &sk, envelope, aad)
-            })
-            .map_err(map_decryption_err)?;
+        let pt = py.detach(|| -> PyResult<_> {
+            let sk = AgileSecretKey::from_wire_bytes(pol, secret_key).map_err(map_key_err)?;
+            Envelope::open(pol, &sk, envelope, aad)
+                .map(SecretVec)
+                .map_err(map_decryption_err)
+        })?;
         Ok(PyBytes::new(py, &pt).unbind())
     }
 
     /// Decrypts `envelope` using a keyring of agile secret keys for zero-downtime key rotation.
+    ///
+    /// The envelope's KEM algorithm is checked against `policy` first; only keys declaring that
+    /// algorithm are then parsed and tried, so legacy keys of other (possibly policy-forbidden)
+    /// algorithms may stay in the ring during a migration.
     #[staticmethod]
     #[pyo3(signature = (secret_keys, envelope, *, aad = None, policy = "cryptrec_category3_plus"))]
     fn open_with_keyring(
         py: Python<'_>,
-        mut secret_keys: Vec<Vec<u8>>,
+        secret_keys: Vec<Vec<u8>>,
         envelope: &[u8],
         aad: Option<&[u8]>,
         policy: &str,
     ) -> PyResult<Py<PyBytes>> {
+        // Take ownership of the extracted copies first so they are zeroized on every exit path.
+        let secret_keys: Vec<SecretVec> = secret_keys.into_iter().map(SecretVec).collect();
         let pol = parse_policy(policy)?;
         let aad = aad.unwrap_or(&[]);
-        let res = py.detach(|| -> QaResult<_> {
-            let mut parsed = Vec::with_capacity(secret_keys.len());
-            for raw in &mut secret_keys {
-                let parse_res = AgileSecretKey::from_wire_bytes(pol, raw);
-                raw.zeroize();
-                parsed.push(parse_res?);
+        let pt = py.detach(|| -> PyResult<_> {
+            let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
+            pol.validate_kem(hdr.kem).map_err(map_qa_err)?;
+            let mut candidates = Vec::new();
+            for raw in &secret_keys {
+                // Keys of other algorithms are skipped without being parsed or policy-checked.
+                if AgileSecretKey::wire_algorithm(raw).map_err(map_key_err)? == hdr.kem {
+                    candidates
+                        .push(AgileSecretKey::from_wire_bytes(pol, raw).map_err(map_key_err)?);
+                }
             }
-            let refs: Vec<&AgileSecretKey> = parsed.iter().collect();
+            let refs: Vec<&AgileSecretKey> = candidates.iter().collect();
             Envelope::open_with_keyring(pol, &refs, envelope, aad)
-        });
-        for raw in &mut secret_keys {
-            raw.zeroize();
-        }
-        let pt = res.map_err(map_decryption_err)?;
+                .map(SecretVec)
+                .map_err(map_decryption_err)
+        })?;
         Ok(PyBytes::new(py, &pt).unbind())
     }
 
@@ -590,18 +720,19 @@ impl PyAgileKem {
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
         let alg = parse_kem_alg(algorithm)?;
         let pol = parse_policy(policy)?;
-        let (pk_bytes, mut sk_bytes) = py
+        let (pk_bytes, sk_bytes) = py
             .detach(|| -> QaResult<_> {
                 let kp = AgileKeyPair::generate(pol, alg)?;
-                Ok((kp.public.to_wire_bytes(), kp.secret.expose_wire_bytes()))
+                Ok((
+                    kp.public.to_wire_bytes(),
+                    SecretVec(kp.secret.expose_wire_bytes()),
+                ))
             })
             .map_err(map_qa_err)?;
-        let res = (
+        Ok((
             PyBytes::new(py, &pk_bytes).unbind(),
             PyBytes::new(py, &sk_bytes).unbind(),
-        );
-        sk_bytes.zeroize();
-        Ok(res)
+        ))
     }
 
     /// Encapsulates `(ciphertext, shared_secret)` to a self-describing agile public key.
@@ -613,12 +744,10 @@ impl PyAgileKem {
         policy: &str,
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
         let pol = parse_policy(policy)?;
-        let (ct, ss) = py
-            .detach(|| -> QaResult<_> {
-                let pk = AgilePublicKey::from_wire_bytes(pol, public_key)?;
-                pk.encaps(pol)
-            })
-            .map_err(map_qa_err)?;
+        let (ct, ss) = py.detach(|| -> PyResult<_> {
+            let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
+            pk.encaps(pol).map_err(map_qa_err)
+        })?;
         Ok((
             PyBytes::new(py, &ct).unbind(),
             PyBytes::new(py, ss.expose_secret()).unbind(),
@@ -635,12 +764,11 @@ impl PyAgileKem {
         policy: &str,
     ) -> PyResult<Py<PyBytes>> {
         let pol = parse_policy(policy)?;
-        let ss = py
-            .detach(|| -> QaResult<_> {
-                let sk = AgileSecretKey::from_wire_bytes(pol, secret_key)?;
-                sk.decaps(pol, ciphertext)
-            })
-            .map_err(map_qa_err)?;
+        let ss = py.detach(|| -> PyResult<_> {
+            let sk = AgileSecretKey::from_wire_bytes(pol, secret_key).map_err(map_key_err)?;
+            // The key is already parsed, so a length error here refers to `ciphertext`.
+            sk.decaps(pol, ciphertext).map_err(map_ciphertext_err)
+        })?;
         Ok(PyBytes::new(py, ss.expose_secret()).unbind())
     }
 
@@ -649,7 +777,7 @@ impl PyAgileKem {
     #[pyo3(signature = (public_key, *, policy = "permissive"))]
     fn inspect_public_key(public_key: &[u8], policy: &str) -> PyResult<String> {
         let pol = parse_policy(policy)?;
-        let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_qa_err)?;
+        let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
         Ok(pk.algorithm().name().to_string())
     }
 
@@ -664,7 +792,7 @@ impl PyAgileKem {
     ) -> PyResult<Py<PyBytes>> {
         let alg = parse_kem_alg(algorithm)?;
         let pol = parse_policy(policy)?;
-        let pk = AgilePublicKey::from_raw(pol, alg, raw_ek).map_err(map_qa_err)?;
+        let pk = AgilePublicKey::from_raw(pol, alg, raw_ek).map_err(map_key_err)?;
         Ok(PyBytes::new(py, &pk.to_wire_bytes()).unbind())
     }
 
@@ -679,11 +807,9 @@ impl PyAgileKem {
     ) -> PyResult<Py<PyBytes>> {
         let alg = parse_kem_alg(algorithm)?;
         let pol = parse_policy(policy)?;
-        let sk = AgileSecretKey::from_raw(pol, alg, raw_dk).map_err(map_qa_err)?;
-        let mut wire = sk.expose_wire_bytes();
-        let out = PyBytes::new(py, &wire).unbind();
-        wire.zeroize();
-        Ok(out)
+        let sk = AgileSecretKey::from_raw(pol, alg, raw_dk).map_err(map_key_err)?;
+        let wire = SecretVec(sk.expose_wire_bytes());
+        Ok(PyBytes::new(py, &wire).unbind())
     }
 }
 
@@ -704,18 +830,19 @@ impl PyAgileSignature {
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
         let alg = parse_sig_alg(algorithm)?;
         let pol = parse_policy(policy)?;
-        let (vk_bytes, mut sk_bytes) = py
+        let (vk_bytes, sk_bytes) = py
             .detach(|| -> QaResult<_> {
                 let kp = AgileSigningKeyPair::generate(pol, alg)?;
-                Ok((kp.verifying.to_wire_bytes(), kp.signing.expose_wire_bytes()))
+                Ok((
+                    kp.verifying.to_wire_bytes(),
+                    SecretVec(kp.signing.expose_wire_bytes()),
+                ))
             })
             .map_err(map_qa_err)?;
-        let res = (
+        Ok((
             PyBytes::new(py, &vk_bytes).unbind(),
             PyBytes::new(py, &sk_bytes).unbind(),
-        );
-        sk_bytes.zeroize();
-        Ok(res)
+        ))
     }
 
     /// Signs `msg` with optional `ctx` using a self-describing agile signing key (hedged mode).
@@ -730,13 +857,11 @@ impl PyAgileSignature {
     ) -> PyResult<Py<PyBytes>> {
         let pol = parse_policy(policy)?;
         let ctx = ctx.unwrap_or(&[]);
-        let sig_wire = py
-            .detach(|| -> QaResult<_> {
-                let sk = AgileSigningKey::from_wire_bytes(pol, signing_key)?;
-                let sig = sk.sign(pol, msg, ctx)?;
-                Ok(sig.to_wire_bytes())
-            })
-            .map_err(map_qa_err)?;
+        let sig_wire = py.detach(|| -> PyResult<_> {
+            let sk = AgileSigningKey::from_wire_bytes(pol, signing_key).map_err(map_key_err)?;
+            let sig = sk.sign(pol, msg, ctx).map_err(map_qa_err)?;
+            Ok(sig.to_wire_bytes())
+        })?;
         Ok(PyBytes::new(py, &sig_wire).unbind())
     }
 
@@ -752,13 +877,11 @@ impl PyAgileSignature {
     ) -> PyResult<Py<PyBytes>> {
         let pol = parse_policy(policy)?;
         let ctx = ctx.unwrap_or(&[]);
-        let sig_wire = py
-            .detach(|| -> QaResult<_> {
-                let sk = AgileSigningKey::from_wire_bytes(pol, signing_key)?;
-                let sig = sk.sign_deterministic(pol, msg, ctx)?;
-                Ok(sig.to_wire_bytes())
-            })
-            .map_err(map_qa_err)?;
+        let sig_wire = py.detach(|| -> PyResult<_> {
+            let sk = AgileSigningKey::from_wire_bytes(pol, signing_key).map_err(map_key_err)?;
+            let sig = sk.sign_deterministic(pol, msg, ctx).map_err(map_qa_err)?;
+            Ok(sig.to_wire_bytes())
+        })?;
         Ok(PyBytes::new(py, &sig_wire).unbind())
     }
 
@@ -775,16 +898,19 @@ impl PyAgileSignature {
     ) -> PyResult<()> {
         let pol = parse_policy(policy)?;
         let ctx = ctx.unwrap_or(&[]);
-        py.detach(|| -> QaResult<()> {
-            let vk = AgileVerifyingKey::from_wire_bytes(pol, verifying_key)?;
-            let sig = AgileSignature::from_wire_bytes(signature)?;
-            vk.verify(pol, msg, ctx, &sig)
+        py.detach(|| -> PyResult<()> {
+            let vk = AgileVerifyingKey::from_wire_bytes(pol, verifying_key).map_err(map_key_err)?;
+            let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
+            vk.verify(pol, msg, ctx, &sig).map_err(map_qa_err)
         })
-        .map_err(map_qa_err)
     }
 
     /// Verifies an agile signature across a keyring of trusted verifying keys (supports
     /// zero-downtime migration across ML-DSA, SLH-DSA, and composite MLDSA65-Ed25519).
+    ///
+    /// The signature's algorithm is checked against `policy` first; only keys declaring that
+    /// algorithm are then parsed and tried, so legacy keys of other (possibly policy-forbidden)
+    /// algorithms may stay in the ring during a migration.
     ///
     /// Returns the matched signature algorithm name on success; raises `VerificationError`
     /// or `PolicyViolationError` otherwise.
@@ -800,17 +926,21 @@ impl PyAgileSignature {
     ) -> PyResult<String> {
         let pol = parse_policy(policy)?;
         let ctx = ctx.unwrap_or(&[]);
-        let matched = py
-            .detach(|| -> QaResult<_> {
-                let sig = AgileSignature::from_wire_bytes(signature)?;
-                let mut parsed = Vec::with_capacity(verifying_keys.len());
-                for raw in &verifying_keys {
-                    parsed.push(AgileVerifyingKey::from_wire_bytes(pol, raw)?);
+        let matched = py.detach(|| -> PyResult<_> {
+            let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
+            let sig_alg = sig.algorithm();
+            pol.validate_signature(sig_alg).map_err(map_qa_err)?;
+            let mut candidates = Vec::new();
+            for raw in &verifying_keys {
+                // Keys of other algorithms are skipped without being parsed or policy-checked.
+                if AgileVerifyingKey::wire_algorithm(raw).map_err(map_key_err)? == sig_alg {
+                    candidates
+                        .push(AgileVerifyingKey::from_wire_bytes(pol, raw).map_err(map_key_err)?);
                 }
-                let refs: Vec<&AgileVerifyingKey> = parsed.iter().collect();
-                AgileVerifyingKey::verify_with_keyring(pol, &refs, msg, ctx, &sig)
-            })
-            .map_err(map_qa_err)?;
+            }
+            let refs: Vec<&AgileVerifyingKey> = candidates.iter().collect();
+            AgileVerifyingKey::verify_with_keyring(pol, &refs, msg, ctx, &sig).map_err(map_qa_err)
+        })?;
         Ok(matched.name().to_string())
     }
 
@@ -819,14 +949,14 @@ impl PyAgileSignature {
     #[pyo3(signature = (verifying_key, *, policy = "permissive"))]
     fn inspect_verifying_key(verifying_key: &[u8], policy: &str) -> PyResult<String> {
         let pol = parse_policy(policy)?;
-        let vk = AgileVerifyingKey::from_wire_bytes(pol, verifying_key).map_err(map_qa_err)?;
+        let vk = AgileVerifyingKey::from_wire_bytes(pol, verifying_key).map_err(map_key_err)?;
         Ok(vk.algorithm().name().to_string())
     }
 
     /// Inspects and returns the algorithm name declared by an agile signature wire frame.
     #[staticmethod]
     fn inspect_signature(signature: &[u8]) -> PyResult<String> {
-        let sig = AgileSignature::from_wire_bytes(signature).map_err(map_qa_err)?;
+        let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
         Ok(sig.algorithm().name().to_string())
     }
 }
@@ -836,7 +966,7 @@ impl PyAgileSignature {
 fn ml_kem_public_to_spki_pem(algorithm: &str, raw_ek: &[u8]) -> PyResult<String> {
     let alg = parse_kem_alg(algorithm)?;
     let pk =
-        AgilePublicKey::from_raw(SecurityPolicy::Permissive, alg, raw_ek).map_err(map_qa_err)?;
+        AgilePublicKey::from_raw(SecurityPolicy::Permissive, alg, raw_ek).map_err(map_key_err)?;
     rfc9935::encode_spki_pem(&pk).map_err(map_serialization_err)
 }
 
@@ -865,7 +995,7 @@ fn ml_kem_public_to_spki_der(
 ) -> PyResult<Py<PyBytes>> {
     let alg = parse_kem_alg(algorithm)?;
     let pk =
-        AgilePublicKey::from_raw(SecurityPolicy::Permissive, alg, raw_ek).map_err(map_qa_err)?;
+        AgilePublicKey::from_raw(SecurityPolicy::Permissive, alg, raw_ek).map_err(map_key_err)?;
     let der = rfc9935::encode_spki_der(&pk).map_err(map_serialization_err)?;
     Ok(PyBytes::new(py, &der).unbind())
 }
@@ -888,12 +1018,18 @@ fn ml_kem_public_from_spki_der(
 
 /// Encodes an ML-KEM 64-byte `(d || z)` seed into RFC 9935 PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
 #[pyfunction]
-fn ml_kem_seed_to_pkcs8_pem(algorithm: &str, seed: &[u8]) -> PyResult<String> {
+fn ml_kem_seed_to_pkcs8_pem(
+    py: Python<'_>,
+    algorithm: &str,
+    seed: &[u8],
+) -> PyResult<Py<PyString>> {
     let alg = parse_kem_alg(algorithm)?;
-    let mut seed_arr = exact_bytes::<64>(seed, "seed")?;
-    let pem = rfc9935::encode_pkcs8_seed_pem(alg, &seed_arr).map_err(map_serialization_err)?;
-    seed_arr.zeroize();
-    Ok(pem)
+    let seed_arr = exact_secret::<64>(seed, "seed", InvalidKeyError::new_err)?;
+    let pem = SecretString(
+        rfc9935::encode_pkcs8_seed_pem(alg, seed_arr.expose_secret())
+            .map_err(map_serialization_err)?,
+    );
+    Ok(PyString::new(py, &pem).unbind())
 }
 
 /// Decodes an RFC 9935 PKCS#8 PEM ML-KEM private key, returning `(algorithm_name, expanded_dk_bytes)`.
@@ -916,12 +1052,12 @@ fn ml_kem_private_from_pkcs8_pem(
 #[pyfunction]
 fn ml_kem_seed_to_pkcs8_der(py: Python<'_>, algorithm: &str, seed: &[u8]) -> PyResult<Py<PyBytes>> {
     let alg = parse_kem_alg(algorithm)?;
-    let mut seed_arr = exact_bytes::<64>(seed, "seed")?;
-    let mut der = rfc9935::encode_pkcs8_seed_der(alg, &seed_arr).map_err(map_serialization_err)?;
-    seed_arr.zeroize();
-    let out = PyBytes::new(py, &der).unbind();
-    der.zeroize();
-    Ok(out)
+    let seed_arr = exact_secret::<64>(seed, "seed", InvalidKeyError::new_err)?;
+    let der = SecretVec(
+        rfc9935::encode_pkcs8_seed_der(alg, seed_arr.expose_secret())
+            .map_err(map_serialization_err)?,
+    );
+    Ok(PyBytes::new(py, &der).unbind())
 }
 
 /// Decodes an RFC 9935 PKCS#8 DER ML-KEM private key, returning `(algorithm_name, expanded_dk_bytes)`.
@@ -981,13 +1117,16 @@ impl PyMlDsaMuHasher {
         let ctx = ctx.unwrap_or(&[]);
         let hasher = match alg {
             SignatureAlgorithm::MlDsa44 => ml_dsa_44::VerifyingKey::from_bytes(pk)
-                .and_then(|vk| vk.mu_hasher(ctx))
+                .map_err(map_key_err)?
+                .mu_hasher(ctx)
                 .map_err(map_qa_err)?,
             SignatureAlgorithm::MlDsa65 => ml_dsa_65::VerifyingKey::from_bytes(pk)
-                .and_then(|vk| vk.mu_hasher(ctx))
+                .map_err(map_key_err)?
+                .mu_hasher(ctx)
                 .map_err(map_qa_err)?,
             SignatureAlgorithm::MlDsa87 => ml_dsa_87::VerifyingKey::from_bytes(pk)
-                .and_then(|vk| vk.mu_hasher(ctx))
+                .map_err(map_key_err)?
+                .mu_hasher(ctx)
                 .map_err(map_qa_err)?,
             _ => {
                 return Err(UnsupportedAlgorithmError::new_err(format!(
@@ -1008,13 +1147,16 @@ impl PyMlDsaMuHasher {
         let ctx = ctx.unwrap_or(&[]);
         let hasher = match alg {
             SignatureAlgorithm::MlDsa44 => ml_dsa_44::SigningKey::from_bytes(sk)
-                .and_then(|k| k.mu_hasher(ctx))
+                .map_err(map_key_err)?
+                .mu_hasher(ctx)
                 .map_err(map_qa_err)?,
             SignatureAlgorithm::MlDsa65 => ml_dsa_65::SigningKey::from_bytes(sk)
-                .and_then(|k| k.mu_hasher(ctx))
+                .map_err(map_key_err)?
+                .mu_hasher(ctx)
                 .map_err(map_qa_err)?,
             SignatureAlgorithm::MlDsa87 => ml_dsa_87::SigningKey::from_bytes(sk)
-                .and_then(|k| k.mu_hasher(ctx))
+                .map_err(map_key_err)?
+                .mu_hasher(ctx)
                 .map_err(map_qa_err)?,
             _ => {
                 return Err(UnsupportedAlgorithmError::new_err(format!(
@@ -1103,9 +1245,8 @@ macro_rules! define_py_ml_dsa {
             /// Derives a `(pk, sk)` keypair deterministically from a 32-byte FIPS 204 seed `xi`.
             #[staticmethod]
             fn from_seed(py: Python<'_>, seed: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-                let mut seed_arr = exact_bytes::<32>(seed, "seed")?;
-                let (vk, sk) = py.detach(|| $scheme::from_seed(&seed_arr));
-                seed_arr.zeroize();
+                let seed_arr = exact_secret::<32>(seed, "seed", InvalidKeyError::new_err)?;
+                let (vk, sk) = py.detach(|| $scheme::from_seed(seed_arr.expose_secret()));
                 Ok((
                     PyBytes::new(py, vk.as_bytes()).unbind(),
                     PyBytes::new(py, sk.expose_bytes()).unbind(),
@@ -1122,13 +1263,11 @@ macro_rules! define_py_ml_dsa {
                 ctx: Option<&[u8]>,
             ) -> PyResult<Py<PyBytes>> {
                 let ctx = ctx.unwrap_or(&[]);
-                let sig = py
-                    .detach(|| -> QaResult<_> {
-                        let parsed_sk = $mod_name::SigningKey::from_bytes(sk)?;
-                        let mut rng = OsRng;
-                        $scheme::sign(&parsed_sk, msg, ctx, &mut rng)
-                    })
-                    .map_err(map_qa_err)?;
+                let sig = py.detach(|| -> PyResult<_> {
+                    let parsed_sk = $mod_name::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+                    let mut rng = OsRng;
+                    $scheme::sign(&parsed_sk, msg, ctx, &mut rng).map_err(map_qa_err)
+                })?;
                 Ok(PyBytes::new(py, sig.as_bytes()).unbind())
             }
 
@@ -1142,16 +1281,15 @@ macro_rules! define_py_ml_dsa {
                 ctx: Option<&[u8]>,
             ) -> PyResult<Py<PyBytes>> {
                 let ctx = ctx.unwrap_or(&[]);
-                let sig = py
-                    .detach(|| -> QaResult<_> {
-                        let parsed_sk = $mod_name::SigningKey::from_bytes(sk)?;
-                        $scheme::sign_deterministic(&parsed_sk, msg, ctx)
-                    })
-                    .map_err(map_qa_err)?;
+                let sig = py.detach(|| -> PyResult<_> {
+                    let parsed_sk = $mod_name::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+                    $scheme::sign_deterministic(&parsed_sk, msg, ctx).map_err(map_qa_err)
+                })?;
                 Ok(PyBytes::new(py, sig.as_bytes()).unbind())
             }
 
-            /// Verifies `sig` over `msg` and optional context `ctx`; raises `QuantAegisError` if invalid.
+            /// Verifies `sig` over `msg` and optional context `ctx`; raises `VerificationError` if
+            /// the signature is invalid or has the wrong length.
             #[staticmethod]
             #[pyo3(signature = (pk, msg, sig, *, ctx = None))]
             fn verify(
@@ -1162,12 +1300,12 @@ macro_rules! define_py_ml_dsa {
                 ctx: Option<&[u8]>,
             ) -> PyResult<()> {
                 let ctx = ctx.unwrap_or(&[]);
-                py.detach(|| -> QaResult<()> {
-                    let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk)?;
-                    let parsed_sig = $mod_name::Signature::from_bytes(sig)?;
-                    $scheme::verify(&parsed_vk, msg, ctx, &parsed_sig)
+                py.detach(|| -> PyResult<()> {
+                    let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk).map_err(map_key_err)?;
+                    let parsed_sig =
+                        $mod_name::Signature::from_bytes(sig).map_err(map_signature_err)?;
+                    $scheme::verify(&parsed_vk, msg, ctx, &parsed_sig).map_err(map_qa_err)
                 })
-                .map_err(map_qa_err)
             }
 
             /// Creates a streaming [`MlDsaMuHasher`] bound to `pk` and optional `ctx`.
@@ -1176,7 +1314,8 @@ macro_rules! define_py_ml_dsa {
             fn mu_hasher(pk: &[u8], ctx: Option<&[u8]>) -> PyResult<PyMlDsaMuHasher> {
                 let ctx = ctx.unwrap_or(&[]);
                 let hasher = $mod_name::VerifyingKey::from_bytes(pk)
-                    .and_then(|vk| vk.mu_hasher(ctx))
+                    .map_err(map_key_err)?
+                    .mu_hasher(ctx)
                     .map_err(map_qa_err)?;
                 Ok(PyMlDsaMuHasher {
                     state: Mutex::new(Some(hasher)),
@@ -1189,7 +1328,8 @@ macro_rules! define_py_ml_dsa {
             fn mu_hasher_from_sk(sk: &[u8], ctx: Option<&[u8]>) -> PyResult<PyMlDsaMuHasher> {
                 let ctx = ctx.unwrap_or(&[]);
                 let hasher = $mod_name::SigningKey::from_bytes(sk)
-                    .and_then(|k| k.mu_hasher(ctx))
+                    .map_err(map_key_err)?
+                    .mu_hasher(ctx)
                     .map_err(map_qa_err)?;
                 Ok(PyMlDsaMuHasher {
                     state: Mutex::new(Some(hasher)),
@@ -1200,13 +1340,11 @@ macro_rules! define_py_ml_dsa {
             #[staticmethod]
             fn sign_mu(py: Python<'_>, sk: &[u8], mu: &[u8]) -> PyResult<Py<PyBytes>> {
                 let mu_arr = exact_bytes::<64>(mu, "mu")?;
-                let sig = py
-                    .detach(|| -> QaResult<_> {
-                        let parsed_sk = $mod_name::SigningKey::from_bytes(sk)?;
-                        let mut rng = OsRng;
-                        $scheme::sign_mu(&parsed_sk, &mu_arr, &mut rng)
-                    })
-                    .map_err(map_qa_err)?;
+                let sig = py.detach(|| -> PyResult<_> {
+                    let parsed_sk = $mod_name::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+                    let mut rng = OsRng;
+                    $scheme::sign_mu(&parsed_sk, &mu_arr, &mut rng).map_err(map_qa_err)
+                })?;
                 Ok(PyBytes::new(py, sig.as_bytes()).unbind())
             }
 
@@ -1218,25 +1356,24 @@ macro_rules! define_py_ml_dsa {
                 mu: &[u8],
             ) -> PyResult<Py<PyBytes>> {
                 let mu_arr = exact_bytes::<64>(mu, "mu")?;
-                let sig = py
-                    .detach(|| -> QaResult<_> {
-                        let parsed_sk = $mod_name::SigningKey::from_bytes(sk)?;
-                        $scheme::sign_mu_deterministic(&parsed_sk, &mu_arr)
-                    })
-                    .map_err(map_qa_err)?;
+                let sig = py.detach(|| -> PyResult<_> {
+                    let parsed_sk = $mod_name::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+                    $scheme::sign_mu_deterministic(&parsed_sk, &mu_arr).map_err(map_qa_err)
+                })?;
                 Ok(PyBytes::new(py, sig.as_bytes()).unbind())
             }
 
-            /// Verifies `sig` against a precomputed 64-byte External-mu `mu`.
+            /// Verifies `sig` against a precomputed 64-byte External-mu `mu`; raises
+            /// `VerificationError` if the signature is invalid or has the wrong length.
             #[staticmethod]
             fn verify_mu(py: Python<'_>, pk: &[u8], mu: &[u8], sig: &[u8]) -> PyResult<()> {
                 let mu_arr = exact_bytes::<64>(mu, "mu")?;
-                py.detach(|| -> QaResult<()> {
-                    let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk)?;
-                    let parsed_sig = $mod_name::Signature::from_bytes(sig)?;
-                    $scheme::verify_mu(&parsed_vk, &mu_arr, &parsed_sig)
+                py.detach(|| -> PyResult<()> {
+                    let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk).map_err(map_key_err)?;
+                    let parsed_sig =
+                        $mod_name::Signature::from_bytes(sig).map_err(map_signature_err)?;
+                    $scheme::verify_mu(&parsed_vk, &mu_arr, &parsed_sig).map_err(map_qa_err)
                 })
-                .map_err(map_qa_err)
             }
         }
     };
@@ -1250,8 +1387,8 @@ define_py_ml_dsa!(PyMlDsa87, "MlDsa87", MlDsa87, ml_dsa_87);
 #[pyfunction]
 fn ml_dsa_public_to_spki_pem(algorithm: &str, raw_pk: &[u8]) -> PyResult<String> {
     let alg = parse_sig_alg(algorithm)?;
-    let vk =
-        AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk).map_err(map_qa_err)?;
+    let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
+        .map_err(map_key_err)?;
     rfc9881::encode_spki_pem(&vk).map_err(map_serialization_err)
 }
 
@@ -1279,8 +1416,8 @@ fn ml_dsa_public_to_spki_der(
     raw_pk: &[u8],
 ) -> PyResult<Py<PyBytes>> {
     let alg = parse_sig_alg(algorithm)?;
-    let vk =
-        AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk).map_err(map_qa_err)?;
+    let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
+        .map_err(map_key_err)?;
     let der = rfc9881::encode_spki_der(&vk).map_err(map_serialization_err)?;
     Ok(PyBytes::new(py, &der).unbind())
 }
@@ -1303,12 +1440,18 @@ fn ml_dsa_public_from_spki_der(
 
 /// Encodes an ML-DSA 32-byte seed `xi` into RFC 9881 PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
 #[pyfunction]
-fn ml_dsa_seed_to_pkcs8_pem(algorithm: &str, seed: &[u8]) -> PyResult<String> {
+fn ml_dsa_seed_to_pkcs8_pem(
+    py: Python<'_>,
+    algorithm: &str,
+    seed: &[u8],
+) -> PyResult<Py<PyString>> {
     let alg = parse_sig_alg(algorithm)?;
-    let mut seed_arr = exact_bytes::<32>(seed, "seed")?;
-    let pem = rfc9881::encode_pkcs8_seed_pem(alg, &seed_arr).map_err(map_serialization_err)?;
-    seed_arr.zeroize();
-    Ok(pem)
+    let seed_arr = exact_secret::<32>(seed, "seed", InvalidKeyError::new_err)?;
+    let pem = SecretString(
+        rfc9881::encode_pkcs8_seed_pem(alg, seed_arr.expose_secret())
+            .map_err(map_serialization_err)?,
+    );
+    Ok(PyString::new(py, &pem).unbind())
 }
 
 /// Decodes an RFC 9881 PKCS#8 PEM ML-DSA private key, returning `(algorithm_name, expanded_sk_bytes)`.
@@ -1331,12 +1474,12 @@ fn ml_dsa_private_from_pkcs8_pem(
 #[pyfunction]
 fn ml_dsa_seed_to_pkcs8_der(py: Python<'_>, algorithm: &str, seed: &[u8]) -> PyResult<Py<PyBytes>> {
     let alg = parse_sig_alg(algorithm)?;
-    let mut seed_arr = exact_bytes::<32>(seed, "seed")?;
-    let mut der = rfc9881::encode_pkcs8_seed_der(alg, &seed_arr).map_err(map_serialization_err)?;
-    seed_arr.zeroize();
-    let out = PyBytes::new(py, &der).unbind();
-    der.zeroize();
-    Ok(out)
+    let seed_arr = exact_secret::<32>(seed, "seed", InvalidKeyError::new_err)?;
+    let der = SecretVec(
+        rfc9881::encode_pkcs8_seed_der(alg, seed_arr.expose_secret())
+            .map_err(map_serialization_err)?,
+    );
+    Ok(PyBytes::new(py, &der).unbind())
 }
 
 /// Decodes an RFC 9881 PKCS#8 DER ML-DSA private key, returning `(algorithm_name, expanded_sk_bytes)`.
@@ -1392,9 +1535,8 @@ impl PyMlDsa65Ed25519 {
     /// Derives a `(pk, sk)` composite keypair deterministically from a 64-byte composite seed.
     #[staticmethod]
     fn from_seed(py: Python<'_>, seed: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let mut seed_arr = exact_bytes::<64>(seed, "seed")?;
-        let (vk, sk) = py.detach(|| MlDsa65Ed25519::from_seed(&seed_arr));
-        seed_arr.zeroize();
+        let seed_arr = exact_secret::<64>(seed, "seed", InvalidKeyError::new_err)?;
+        let (vk, sk) = py.detach(|| MlDsa65Ed25519::from_seed(seed_arr.expose_secret()));
         Ok((
             PyBytes::new(py, vk.as_bytes()).unbind(),
             PyBytes::new(py, sk.expose_bytes()).unbind(),
@@ -1406,13 +1548,11 @@ impl PyMlDsa65Ed25519 {
     #[pyo3(signature = (sk, msg, *, ctx = None))]
     fn sign(py: Python<'_>, sk: &[u8], msg: &[u8], ctx: Option<&[u8]>) -> PyResult<Py<PyBytes>> {
         let ctx = ctx.unwrap_or(&[]);
-        let sig = py
-            .detach(|| -> QaResult<_> {
-                let parsed_sk = mldsa65_ed25519::SigningKey::from_bytes(sk)?;
-                let mut rng = OsRng;
-                MlDsa65Ed25519::sign(&parsed_sk, msg, ctx, &mut rng)
-            })
-            .map_err(map_qa_err)?;
+        let sig = py.detach(|| -> PyResult<_> {
+            let parsed_sk = mldsa65_ed25519::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+            let mut rng = OsRng;
+            MlDsa65Ed25519::sign(&parsed_sk, msg, ctx, &mut rng).map_err(map_qa_err)
+        })?;
         Ok(PyBytes::new(py, sig.as_bytes()).unbind())
     }
 
@@ -1426,16 +1566,15 @@ impl PyMlDsa65Ed25519 {
         ctx: Option<&[u8]>,
     ) -> PyResult<Py<PyBytes>> {
         let ctx = ctx.unwrap_or(&[]);
-        let sig = py
-            .detach(|| -> QaResult<_> {
-                let parsed_sk = mldsa65_ed25519::SigningKey::from_bytes(sk)?;
-                MlDsa65Ed25519::sign_deterministic(&parsed_sk, msg, ctx)
-            })
-            .map_err(map_qa_err)?;
+        let sig = py.detach(|| -> PyResult<_> {
+            let parsed_sk = mldsa65_ed25519::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+            MlDsa65Ed25519::sign_deterministic(&parsed_sk, msg, ctx).map_err(map_qa_err)
+        })?;
         Ok(PyBytes::new(py, sig.as_bytes()).unbind())
     }
 
-    /// Verifies `sig` over `msg` and `ctx` (requires both ML-DSA-65 and Ed25519 to pass).
+    /// Verifies `sig` over `msg` and `ctx` (requires both ML-DSA-65 and Ed25519 to pass); raises
+    /// `VerificationError` if the signature is invalid or has the wrong length.
     #[staticmethod]
     #[pyo3(signature = (pk, msg, sig, *, ctx = None))]
     fn verify(
@@ -1446,12 +1585,12 @@ impl PyMlDsa65Ed25519 {
         ctx: Option<&[u8]>,
     ) -> PyResult<()> {
         let ctx = ctx.unwrap_or(&[]);
-        py.detach(|| -> QaResult<()> {
-            let parsed_vk = mldsa65_ed25519::VerifyingKey::from_bytes(pk)?;
-            let parsed_sig = mldsa65_ed25519::Signature::from_bytes(sig)?;
-            MlDsa65Ed25519::verify(&parsed_vk, msg, ctx, &parsed_sig)
+        py.detach(|| -> PyResult<()> {
+            let parsed_vk = mldsa65_ed25519::VerifyingKey::from_bytes(pk).map_err(map_key_err)?;
+            let parsed_sig =
+                mldsa65_ed25519::Signature::from_bytes(sig).map_err(map_signature_err)?;
+            MlDsa65Ed25519::verify(&parsed_vk, msg, ctx, &parsed_sig).map_err(map_qa_err)
         })
-        .map_err(map_qa_err)
     }
 }
 
@@ -1501,22 +1640,22 @@ macro_rules! define_py_slh_dsa {
                 ctx: Option<&[u8]>,
             ) -> PyResult<Py<PyBytes>> {
                 let ctx = ctx.unwrap_or(&[]);
-                let sig_vec = py
-                    .detach(|| -> QaResult<Vec<u8>> {
-                        let parsed_sk = $mod_name::SigningKey::from_bytes(sk)?;
-                        let mut boxed = vec![0u8; $mod_name::SIG_LEN].into_boxed_slice();
-                        let arr: &mut [u8; $mod_name::SIG_LEN] = boxed
-                            .as_mut()
-                            .try_into()
-                            .map_err(|_| Error::InvalidLength {
+                let sig_vec = py.detach(|| -> PyResult<Vec<u8>> {
+                    let parsed_sk = $mod_name::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+                    let mut boxed = vec![0u8; $mod_name::SIG_LEN].into_boxed_slice();
+                    let arr: &mut [u8; $mod_name::SIG_LEN] =
+                        boxed.as_mut().try_into().map_err(|_| {
+                            map_qa_err(Error::InvalidLength {
                                 expected: $mod_name::SIG_LEN,
                                 actual: 0,
-                            })?;
-                        let mut rng = OsRng;
-                        parsed_sk.sign_into(msg, ctx, &mut rng, arr)?;
-                        Ok(boxed.into_vec())
-                    })
-                    .map_err(map_qa_err)?;
+                            })
+                        })?;
+                    let mut rng = OsRng;
+                    parsed_sk
+                        .sign_into(msg, ctx, &mut rng, arr)
+                        .map_err(map_qa_err)?;
+                    Ok(boxed.into_vec())
+                })?;
                 Ok(PyBytes::new(py, &sig_vec).unbind())
             }
 
@@ -1530,25 +1669,26 @@ macro_rules! define_py_slh_dsa {
                 ctx: Option<&[u8]>,
             ) -> PyResult<Py<PyBytes>> {
                 let ctx = ctx.unwrap_or(&[]);
-                let sig_vec = py
-                    .detach(|| -> QaResult<Vec<u8>> {
-                        let parsed_sk = $mod_name::SigningKey::from_bytes(sk)?;
-                        let mut boxed = vec![0u8; $mod_name::SIG_LEN].into_boxed_slice();
-                        let arr: &mut [u8; $mod_name::SIG_LEN] = boxed
-                            .as_mut()
-                            .try_into()
-                            .map_err(|_| Error::InvalidLength {
+                let sig_vec = py.detach(|| -> PyResult<Vec<u8>> {
+                    let parsed_sk = $mod_name::SigningKey::from_bytes(sk).map_err(map_key_err)?;
+                    let mut boxed = vec![0u8; $mod_name::SIG_LEN].into_boxed_slice();
+                    let arr: &mut [u8; $mod_name::SIG_LEN] =
+                        boxed.as_mut().try_into().map_err(|_| {
+                            map_qa_err(Error::InvalidLength {
                                 expected: $mod_name::SIG_LEN,
                                 actual: 0,
-                            })?;
-                        parsed_sk.sign_deterministic_into(msg, ctx, arr)?;
-                        Ok(boxed.into_vec())
-                    })
-                    .map_err(map_qa_err)?;
+                            })
+                        })?;
+                    parsed_sk
+                        .sign_deterministic_into(msg, ctx, arr)
+                        .map_err(map_qa_err)?;
+                    Ok(boxed.into_vec())
+                })?;
                 Ok(PyBytes::new(py, &sig_vec).unbind())
             }
 
-            /// Verifies `sig` over `msg` and optional `ctx`; raises `QuantAegisError` if invalid.
+            /// Verifies `sig` over `msg` and optional `ctx`; raises `VerificationError` if the
+            /// signature is invalid or has the wrong length.
             #[staticmethod]
             #[pyo3(signature = (pk, msg, sig, *, ctx = None))]
             fn verify(
@@ -1559,11 +1699,18 @@ macro_rules! define_py_slh_dsa {
                 ctx: Option<&[u8]>,
             ) -> PyResult<()> {
                 let ctx = ctx.unwrap_or(&[]);
-                py.detach(|| -> QaResult<()> {
-                    let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk)?;
-                    parsed_vk.verify_bytes(msg, ctx, sig)
+                py.detach(|| -> PyResult<()> {
+                    let parsed_vk = $mod_name::VerifyingKey::from_bytes(pk).map_err(map_key_err)?;
+                    // `verify_bytes` also reports an over-long `ctx` as `InvalidLength`, so the
+                    // signature length is classified here, before the call.
+                    if sig.len() != $mod_name::SIG_LEN {
+                        return Err(map_signature_err(Error::InvalidLength {
+                            expected: $mod_name::SIG_LEN,
+                            actual: sig.len(),
+                        }));
+                    }
+                    parsed_vk.verify_bytes(msg, ctx, sig).map_err(map_qa_err)
                 })
-                .map_err(map_qa_err)
             }
         }
     };
@@ -1610,8 +1757,8 @@ define_py_slh_dsa!(
 #[pyfunction]
 fn slh_dsa_public_to_spki_pem(algorithm: &str, raw_pk: &[u8]) -> PyResult<String> {
     let alg = parse_sig_alg(algorithm)?;
-    let vk =
-        AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk).map_err(map_qa_err)?;
+    let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
+        .map_err(map_key_err)?;
     rfc9909::encode_spki_pem(&vk).map_err(map_serialization_err)
 }
 
@@ -1639,8 +1786,8 @@ fn slh_dsa_public_to_spki_der(
     raw_pk: &[u8],
 ) -> PyResult<Py<PyBytes>> {
     let alg = parse_sig_alg(algorithm)?;
-    let vk =
-        AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk).map_err(map_qa_err)?;
+    let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
+        .map_err(map_key_err)?;
     let der = rfc9909::encode_spki_der(&vk).map_err(map_serialization_err)?;
     Ok(PyBytes::new(py, &der).unbind())
 }
@@ -1663,11 +1810,16 @@ fn slh_dsa_public_from_spki_der(
 
 /// Encodes a raw SLH-DSA `4n`-byte private key into RFC 9909 PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
 #[pyfunction]
-fn slh_dsa_private_to_pkcs8_pem(algorithm: &str, raw_sk: &[u8]) -> PyResult<String> {
+fn slh_dsa_private_to_pkcs8_pem(
+    py: Python<'_>,
+    algorithm: &str,
+    raw_sk: &[u8],
+) -> PyResult<Py<PyString>> {
     let alg = parse_sig_alg(algorithm)?;
     let sk =
-        AgileSigningKey::from_raw(SecurityPolicy::Permissive, alg, raw_sk).map_err(map_qa_err)?;
-    rfc9909::encode_pkcs8_pem(&sk).map_err(map_serialization_err)
+        AgileSigningKey::from_raw(SecurityPolicy::Permissive, alg, raw_sk).map_err(map_key_err)?;
+    let pem = SecretString(rfc9909::encode_pkcs8_pem(&sk).map_err(map_serialization_err)?);
+    Ok(PyString::new(py, &pem).unbind())
 }
 
 /// Decodes an RFC 9909 PKCS#8 PEM private key, returning `(algorithm_name, raw_sk_bytes)`.
@@ -1695,11 +1847,9 @@ fn slh_dsa_private_to_pkcs8_der(
 ) -> PyResult<Py<PyBytes>> {
     let alg = parse_sig_alg(algorithm)?;
     let sk =
-        AgileSigningKey::from_raw(SecurityPolicy::Permissive, alg, raw_sk).map_err(map_qa_err)?;
-    let mut der = rfc9909::encode_pkcs8_der(&sk).map_err(map_serialization_err)?;
-    let out = PyBytes::new(py, &der).unbind();
-    der.zeroize();
-    Ok(out)
+        AgileSigningKey::from_raw(SecurityPolicy::Permissive, alg, raw_sk).map_err(map_key_err)?;
+    let der = SecretVec(rfc9909::encode_pkcs8_der(&sk).map_err(map_serialization_err)?);
+    Ok(PyBytes::new(py, &der).unbind())
 }
 
 /// Decodes an RFC 9909 PKCS#8 DER private key, returning `(algorithm_name, raw_sk_bytes)`.
@@ -1719,6 +1869,10 @@ fn slh_dsa_private_from_pkcs8_der(
 }
 
 /// Native Rust extension module `quantaegis._native` (free-threaded / no-GIL safe).
+///
+/// The native layer zeroizes its own copies of secret material on every exit path, but Python
+/// `bytes` / `str` objects holding secrets (keys, seeds, shared secrets, PEM text) are immutable
+/// and owned by the Python allocator, so this library cannot zeroize them.
 #[pymodule(name = "_native", gil_used = false)]
 fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

@@ -186,13 +186,27 @@ impl AgileSecretKey {
         out
     }
 
-    /// Deserializes a self-describing secret key and enforces `policy` + spec key checks.
-    pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+    /// Reads the KEM algorithm declared by a self-describing secret key wire frame **without**
+    /// enforcing any policy or validating the key material.
+    ///
+    /// Intended for keyring routing: callers holding serialized keys can select the candidates
+    /// whose algorithm matches an envelope (see [`crate::Envelope::inspect`]) and parse only those
+    /// with [`AgileSecretKey::from_wire_bytes`] under the active policy, so that unrelated legacy
+    /// keys in the ring never trigger a policy violation.
+    ///
+    /// Returns [`Error::InvalidDecapsulationKey`] if the wire header is malformed or declares an
+    /// unknown algorithm (the same checks performed by [`AgileSecretKey::from_wire_bytes`]).
+    pub fn wire_algorithm(bytes: &[u8]) -> Result<KemAlgorithm> {
         if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC || bytes[4] != WIRE_VERSION {
             return Err(Error::InvalidDecapsulationKey);
         }
         let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
-        let alg = KemAlgorithm::from_wire_id(alg_id).map_err(|_| Error::InvalidDecapsulationKey)?;
+        KemAlgorithm::from_wire_id(alg_id).map_err(|_| Error::InvalidDecapsulationKey)
+    }
+
+    /// Deserializes a self-describing secret key and enforces `policy` + spec key checks.
+    pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+        let alg = Self::wire_algorithm(bytes)?;
         Self::from_raw(policy, alg, &bytes[7..])
     }
 
@@ -293,5 +307,50 @@ impl AgileKeyPair {
                 inner: sec_inner,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_wire_algorithm_reads_header_without_policy_check() {
+        let kp = AgileKeyPair::generate(SecurityPolicy::Permissive, KemAlgorithm::MlKem768)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mut wire = kp.secret.expose_wire_bytes();
+
+        // ML-KEM-768 violates HybridRequired, but routing only reads the declared algorithm.
+        assert_eq!(
+            AgileSecretKey::wire_algorithm(&wire),
+            Ok(KemAlgorithm::MlKem768)
+        );
+        assert_eq!(
+            AgileSecretKey::from_wire_bytes(SecurityPolicy::HybridRequired, &wire).err(),
+            Some(Error::PolicyViolation)
+        );
+
+        // Malformed headers are still rejected.
+        assert_eq!(
+            AgileSecretKey::wire_algorithm(&wire[..6]),
+            Err(Error::InvalidDecapsulationKey)
+        );
+        let mut bad_magic = wire.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            AgileSecretKey::wire_algorithm(&bad_magic),
+            Err(Error::InvalidDecapsulationKey)
+        );
+        let mut bad_alg = wire.clone();
+        bad_alg[5] = 0xFF;
+        assert_eq!(
+            AgileSecretKey::wire_algorithm(&bad_alg),
+            Err(Error::InvalidDecapsulationKey)
+        );
+
+        bad_magic.zeroize();
+        bad_alg.zeroize();
+        wire.zeroize();
     }
 }

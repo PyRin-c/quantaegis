@@ -1,4 +1,13 @@
-"""PEP 484 type stubs for the native Rust extension module ``quantaegis._native``."""
+"""PEP 484 type stubs for the native Rust extension module ``quantaegis._native``.
+
+Secret memory hygiene: the native layer zeroizes its own Rust-side copies of secret material
+(keys, seeds, derandomization inputs, shared secrets, decrypted plaintexts, PKCS#8 DER/PEM
+buffers) on every exit path, including errors. Python ``bytes`` and ``str`` objects that hold
+secrets -- arguments you pass in and values returned to you (secret keys, seeds, shared secrets,
+plaintexts, private-key PEM text) -- are immutable and owned by the Python allocator, so this
+library cannot zeroize them; they may remain in process memory until the interpreter reuses it.
+Keep their lifetime short and avoid making extra copies.
+"""
 
 from collections.abc import Sequence
 from typing import Final, final
@@ -67,16 +76,16 @@ class QuantAegisError(ValueError):
     """Base exception raised when a QuantAegis cryptographic, policy, or serialization operation fails."""
 
 class VerificationError(QuantAegisError):
-    """Raised when digital signature verification fails or a signature is malformed."""
+    """Raised when digital signature verification fails or a signature is malformed or has an invalid length."""
 
 class InvalidKeyError(QuantAegisError):
-    """Raised when an encapsulation, decapsulation, verifying, or signing key fails validation."""
+    """Raised when an encapsulation, decapsulation, verifying, or signing key (or key seed) is malformed, has an invalid length, or fails validation."""
 
 class InvalidCiphertextError(QuantAegisError):
     """Raised when a KEM ciphertext is malformed or has an invalid length."""
 
 class DecryptionError(QuantAegisError):
-    """Raised when authenticated envelope decryption or header authentication fails."""
+    """Raised when an envelope is malformed or its authenticated decryption or header authentication fails."""
 
 class PolicyViolationError(QuantAegisError):
     """Raised when a requested algorithm or key violates the active SecurityPolicy."""
@@ -89,8 +98,21 @@ class UnsupportedAlgorithmError(QuantAegisError):
 
 def sha3_256(data: bytes) -> bytes: ...
 def sha3_512(data: bytes) -> bytes: ...
-def shake128(data: bytes, output_len: int) -> bytes: ...
-def shake256(data: bytes, output_len: int) -> bytes: ...
+def shake128(data: bytes, output_len: int) -> bytes:
+    """Computes ``SHAKE128(data)`` with an ``output_len``-byte output.
+
+    ``output_len`` must be at most 16 MiB (``16 * 1024 * 1024`` bytes); larger values raise
+    ``QuantAegisError`` (a ``ValueError``). Raises ``MemoryError`` if the output buffer cannot
+    be allocated.
+    """
+
+def shake256(data: bytes, output_len: int) -> bytes:
+    """Computes ``SHAKE256(data)`` with an ``output_len``-byte output.
+
+    ``output_len`` must be at most 16 MiB (``16 * 1024 * 1024`` bytes); larger values raise
+    ``QuantAegisError`` (a ``ValueError``). Raises ``MemoryError`` if the output buffer cannot
+    be allocated.
+    """
 
 def ml_kem_public_to_spki_pem(algorithm: str, raw_ek: bytes) -> str: ...
 def ml_kem_public_from_spki_pem(
@@ -483,7 +505,14 @@ class Envelope:
         *,
         aad: bytes | None = None,
         policy: str = "cryptrec_category3_plus",
-    ) -> bytes: ...
+    ) -> bytes:
+        """Decrypts ``envelope`` with the first matching key of a rotation keyring.
+
+        The envelope's KEM algorithm is checked against ``policy`` first
+        (``PolicyViolationError`` if forbidden). Only keys declaring that algorithm are parsed
+        and tried, so legacy keys of other algorithms may remain in the ring during a migration.
+        A key whose wire header cannot be read raises ``InvalidKeyError``.
+        """
     @staticmethod
     def inspect(envelope: bytes) -> tuple[str, str, int]: ...
 
@@ -568,7 +597,14 @@ class AgileSignature:
         *,
         ctx: bytes | None = None,
         policy: str = "cryptrec_category3_plus",
-    ) -> str: ...
+    ) -> str:
+        """Verifies ``signature`` against a keyring and returns the matched algorithm name.
+
+        The signature's algorithm is checked against ``policy`` first
+        (``PolicyViolationError`` if forbidden). Only keys declaring that algorithm are parsed
+        and tried, so legacy keys of other algorithms may remain in the ring during a migration.
+        A key whose wire header cannot be read raises ``InvalidKeyError``.
+        """
     @staticmethod
     def inspect_verifying_key(
         verifying_key: bytes,
