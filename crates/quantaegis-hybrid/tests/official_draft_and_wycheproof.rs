@@ -31,7 +31,7 @@ fn b64_decode(input: &str) -> Vec<u8> {
             _ => panic!("invalid base64 char: {c}"),
         }
     };
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0]);
         let b = val(chunk[1]);
         out.push((a << 2) | (b >> 4));

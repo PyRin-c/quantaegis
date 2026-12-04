@@ -34,7 +34,7 @@ fn b64_decode(input: &str) -> Vec<u8> {
             _ => panic!("invalid base64 char: {c}"),
         }
     };
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0]);
         let b = val(chunk[1]);
         out.push((a << 2) | (b >> 4));
@@ -91,7 +91,11 @@ fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
 #[test]
 fn wycheproof_v1_rfc9881_spki_and_pkcs8_der_interop() {
     let blocks = load_blocks("tests/vectors/wycheproof_mldsa_der.txt");
-    assert!(!blocks.is_empty());
+    assert_eq!(
+        blocks.len(),
+        133,
+        "expected all 133 Wycheproof RFC 9881 DER vectors"
+    );
 
     let mut spki_valid = 0usize;
     let mut spki_invalid = 0usize;
