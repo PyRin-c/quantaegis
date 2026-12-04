@@ -21,7 +21,7 @@ mod sponge;
 
 use quantaegis_core::Zeroize;
 
-use crate::sponge::{Sponge, XofReader, absorb_single_block_to_reader};
+use crate::sponge::{Sponge, XofReader};
 
 /// Domain separation byte for SHA-3 fixed-output hashes (`01` suffix + `pad10*1` -> `0x06`).
 const SHA3_DOMAIN: u8 = 0x06;
@@ -63,11 +63,11 @@ impl Sha3_256 {
 
     /// Finalizes the hash and returns the 32-byte digest.
     ///
-    /// Internal sponge state is zeroized when `self` is dropped.
-    pub fn finalize(self) -> [u8; Self::DIGEST_LEN] {
-        let mut reader = self.sponge.into_reader();
+    /// Finalizes `self.sponge` in place via `&mut` so `Drop` zeroizes the caller's original
+    /// sponge storage (state and input buffer) without creating an unzeroized stack copy.
+    pub fn finalize(mut self) -> [u8; Self::DIGEST_LEN] {
         let mut out = [0u8; Self::DIGEST_LEN];
-        reader.squeeze(&mut out);
+        self.sponge.finalize_and_squeeze(&mut out);
         out
     }
 
@@ -78,12 +78,13 @@ impl Sha3_256 {
 
     /// Computes `SHA3-256(chunks[0] || chunks[1] || ...)` in one shot.
     ///
-    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into the Keccak state
-    /// without allocating an intermediate byte buffer.
+    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into an in-place
+    /// Keccak state without allocating an intermediate byte buffer or copying the state on return.
     pub fn digest_chunks(chunks: &[&[u8]]) -> [u8; Self::DIGEST_LEN] {
+        let mut out = [0u8; Self::DIGEST_LEN];
         if fits_single_block::<136>(chunks) {
-            let mut reader = absorb_single_block_to_reader::<136, SHA3_DOMAIN>(chunks);
-            let mut out = [0u8; Self::DIGEST_LEN];
+            let mut reader = XofReader::<136>::new_zero();
+            reader.absorb_single_block_in_place::<SHA3_DOMAIN>(chunks);
             reader.squeeze(&mut out);
             return out;
         }
@@ -91,7 +92,8 @@ impl Sha3_256 {
         for &chunk in chunks {
             hasher.update(chunk);
         }
-        hasher.finalize()
+        hasher.sponge.finalize_and_squeeze(&mut out);
+        out
     }
 }
 
@@ -132,11 +134,11 @@ impl Sha3_512 {
 
     /// Finalizes the hash and returns the 64-byte digest.
     ///
-    /// Internal sponge state is zeroized when `self` is dropped.
-    pub fn finalize(self) -> [u8; Self::DIGEST_LEN] {
-        let mut reader = self.sponge.into_reader();
+    /// Finalizes `self.sponge` in place via `&mut` so `Drop` zeroizes the caller's original
+    /// sponge storage (state and input buffer) without creating an unzeroized stack copy.
+    pub fn finalize(mut self) -> [u8; Self::DIGEST_LEN] {
         let mut out = [0u8; Self::DIGEST_LEN];
-        reader.squeeze(&mut out);
+        self.sponge.finalize_and_squeeze(&mut out);
         out
     }
 
@@ -147,12 +149,13 @@ impl Sha3_512 {
 
     /// Computes `SHA3-512(chunks[0] || chunks[1] || ...)` in one shot.
     ///
-    /// Inputs shorter than one rate block (`< 72` bytes) absorb directly into the Keccak state
-    /// without allocating an intermediate byte buffer.
+    /// Inputs shorter than one rate block (`< 72` bytes) absorb directly into an in-place
+    /// Keccak state without allocating an intermediate byte buffer or copying the state on return.
     pub fn digest_chunks(chunks: &[&[u8]]) -> [u8; Self::DIGEST_LEN] {
+        let mut out = [0u8; Self::DIGEST_LEN];
         if fits_single_block::<72>(chunks) {
-            let mut reader = absorb_single_block_to_reader::<72, SHA3_DOMAIN>(chunks);
-            let mut out = [0u8; Self::DIGEST_LEN];
+            let mut reader = XofReader::<72>::new_zero();
+            reader.absorb_single_block_in_place::<SHA3_DOMAIN>(chunks);
             reader.squeeze(&mut out);
             return out;
         }
@@ -160,7 +163,8 @@ impl Sha3_512 {
         for &chunk in chunks {
             hasher.update(chunk);
         }
-        hasher.finalize()
+        hasher.sponge.finalize_and_squeeze(&mut out);
+        out
     }
 }
 
@@ -197,27 +201,36 @@ impl Shake128 {
     }
 
     /// Finalizes absorption and transitions to a streaming [`Shake128Reader`].
-    pub fn finalize_xof(self) -> Shake128Reader {
+    ///
+    /// Finalizes `self.sponge` in place via `&mut`, constructs the returned reader directly in
+    /// the caller's return slot, and zeroizes the original `self.sponge` (state + buffer) on drop.
+    pub fn finalize_xof(mut self) -> Shake128Reader {
+        self.sponge.finalize_absorb();
         Shake128Reader {
-            reader: self.sponge.into_reader(),
+            reader: XofReader::from_state_array(self.sponge.state_array()),
         }
     }
 
     /// Absorbs `chunks` and returns a finalized [`Shake128Reader`].
     ///
-    /// Inputs shorter than one rate block (`< 168` bytes) absorb directly into the Keccak state
-    /// without allocating an intermediate byte buffer.
+    /// Inputs shorter than one rate block (`< 168` bytes) absorb directly into an in-place
+    /// Keccak state (zeroized on drop) without allocating an intermediate byte buffer.
     pub fn xof_reader_from_chunks(chunks: &[&[u8]]) -> Shake128Reader {
         if fits_single_block::<168>(chunks) {
+            let mut tmp = XofReader::<168>::new_zero();
+            tmp.absorb_single_block_in_place::<SHAKE_DOMAIN>(chunks);
             return Shake128Reader {
-                reader: absorb_single_block_to_reader::<168, SHAKE_DOMAIN>(chunks),
+                reader: XofReader::from_state_array(tmp.state_array()),
             };
         }
         let mut hasher = Self::new();
         for &chunk in chunks {
             hasher.update(chunk);
         }
-        hasher.finalize_xof()
+        hasher.sponge.finalize_absorb();
+        Shake128Reader {
+            reader: XofReader::from_state_array(hasher.sponge.state_array()),
+        }
     }
 
     /// Computes `SHAKE128(data, out.len() * 8)` in one shot, writing into `out`.
@@ -227,8 +240,17 @@ impl Shake128 {
 
     /// Computes `SHAKE128(chunks[0] || chunks[1] || ..., out.len() * 8)` in one shot.
     pub fn xof_chunks(chunks: &[&[u8]], out: &mut [u8]) {
-        let mut reader = Self::xof_reader_from_chunks(chunks);
-        reader.squeeze(out);
+        if fits_single_block::<168>(chunks) {
+            let mut reader = XofReader::<168>::new_zero();
+            reader.absorb_single_block_in_place::<SHAKE_DOMAIN>(chunks);
+            reader.squeeze(out);
+            return;
+        }
+        let mut hasher = Self::new();
+        for &chunk in chunks {
+            hasher.update(chunk);
+        }
+        hasher.sponge.finalize_and_squeeze(out);
     }
 }
 
@@ -286,27 +308,36 @@ impl Shake256 {
     }
 
     /// Finalizes absorption and transitions to a streaming [`Shake256Reader`].
-    pub fn finalize_xof(self) -> Shake256Reader {
+    ///
+    /// Finalizes `self.sponge` in place via `&mut`, constructs the returned reader directly in
+    /// the caller's return slot, and zeroizes the original `self.sponge` (state + buffer) on drop.
+    pub fn finalize_xof(mut self) -> Shake256Reader {
+        self.sponge.finalize_absorb();
         Shake256Reader {
-            reader: self.sponge.into_reader(),
+            reader: XofReader::from_state_array(self.sponge.state_array()),
         }
     }
 
     /// Absorbs `chunks` and returns a finalized [`Shake256Reader`].
     ///
-    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into the Keccak state
-    /// without allocating an intermediate byte buffer.
+    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into an in-place
+    /// Keccak state (zeroized on drop) without allocating an intermediate byte buffer.
     pub fn xof_reader_from_chunks(chunks: &[&[u8]]) -> Shake256Reader {
         if fits_single_block::<136>(chunks) {
+            let mut tmp = XofReader::<136>::new_zero();
+            tmp.absorb_single_block_in_place::<SHAKE_DOMAIN>(chunks);
             return Shake256Reader {
-                reader: absorb_single_block_to_reader::<136, SHAKE_DOMAIN>(chunks),
+                reader: XofReader::from_state_array(tmp.state_array()),
             };
         }
         let mut hasher = Self::new();
         for &chunk in chunks {
             hasher.update(chunk);
         }
-        hasher.finalize_xof()
+        hasher.sponge.finalize_absorb();
+        Shake256Reader {
+            reader: XofReader::from_state_array(hasher.sponge.state_array()),
+        }
     }
 
     /// Computes `SHAKE256(data, out.len() * 8)` in one shot, writing into `out`.
@@ -316,11 +347,20 @@ impl Shake256 {
 
     /// Computes `SHAKE256(chunks[0] || chunks[1] || ..., out.len() * 8)` in one shot.
     ///
-    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into the Keccak state
-    /// without allocating an intermediate byte buffer.
+    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into an in-place
+    /// Keccak state without allocating an intermediate byte buffer or copying the state on return.
     pub fn xof_chunks(chunks: &[&[u8]], out: &mut [u8]) {
-        let mut reader = Self::xof_reader_from_chunks(chunks);
-        reader.squeeze(out);
+        if fits_single_block::<136>(chunks) {
+            let mut reader = XofReader::<136>::new_zero();
+            reader.absorb_single_block_in_place::<SHAKE_DOMAIN>(chunks);
+            reader.squeeze(out);
+            return;
+        }
+        let mut hasher = Self::new();
+        for &chunk in chunks {
+            hasher.update(chunk);
+        }
+        hasher.sponge.finalize_and_squeeze(out);
     }
 }
 
