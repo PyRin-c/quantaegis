@@ -17,6 +17,9 @@ as defined in [RELEASING.md](RELEASING.md).
 - Repository contribution governance in [CONTRIBUTING.md](CONTRIBUTING.md) (Trunk-Based branching, `<type>/<kebab-case>` naming, Conventional Commits 1.0.0, Squash-and-merge policy), `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/` (with private security advisory redirection), and `.github/CODEOWNERS`.
 - Brand assets: Goddess Athena & Aegis icon (`assets/icon.png`) and 1280×640 GitHub Social Preview (`assets/social-preview.png`).
 
+### Changed
+- Consolidated CI macOS jobs (Rust tests, C11 smoke, Python 3.12 & 3.14t) from 4 concurrent `macos-latest` (`macos-26`) VMs onto 1 pinned `macos-15` Apple Silicon VM, pinned `release.yml` macOS arm64 builds to `macos-15`, and added docs/assets `paths-ignore` to eliminate macOS runner queue timeouts.
+
 ---
 
 ## [0.1.0a0] — Unreleased (`0.1.0-alpha.0`)
