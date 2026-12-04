@@ -328,11 +328,9 @@ impl SignatureTrait for MlDsa65Ed25519 {
     fn keygen<R: CryptoRng + ?Sized>(
         rng: &mut R,
     ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
-        let mut seed = [0u8; SK_LEN];
-        rng.try_fill_bytes(&mut seed)?;
-        let pair = Self::from_seed(&seed);
-        seed.zeroize();
-        Ok(pair)
+        let mut seed = SecretBytes::new([0u8; SK_LEN]);
+        rng.try_fill_bytes(seed.expose_secret_mut())?;
+        Ok(Self::from_seed(seed.expose_secret()))
     }
 
     fn sign<R: CryptoRng + ?Sized>(

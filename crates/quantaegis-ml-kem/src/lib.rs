@@ -167,14 +167,15 @@ macro_rules! define_ml_kem_variant {
                 fn keygen<R: CryptoRng + ?Sized>(
                     rng: &mut R,
                 ) -> Result<(Self::EncapsulationKey, Self::DecapsulationKey)> {
-                    let mut d = [0u8; SEED_LEN];
-                    let mut z = [0u8; SEED_LEN];
-                    rng.try_fill_bytes(&mut d)?;
-                    rng.try_fill_bytes(&mut z)?;
+                    let mut d = SecretBytes::new([0u8; SEED_LEN]);
+                    let mut z = SecretBytes::new([0u8; SEED_LEN]);
+                    rng.try_fill_bytes(d.expose_secret_mut())?;
+                    rng.try_fill_bytes(z.expose_secret_mut())?;
 
-                    let (ek, dk) = mlkem_keygen_internal::<$k, $eta1, EK_LEN, DK_LEN>(&d, &z);
-                    d.zeroize();
-                    z.zeroize();
+                    let (ek, dk) = mlkem_keygen_internal::<$k, $eta1, EK_LEN, DK_LEN>(
+                        d.expose_secret(),
+                        z.expose_secret(),
+                    );
                     Ok((EncapsulationKey(ek), DecapsulationKey(SecretBytes::new(dk))))
                 }
 
@@ -183,15 +184,14 @@ macro_rules! define_ml_kem_variant {
                     ek: &Self::EncapsulationKey,
                     rng: &mut R,
                 ) -> Result<(Self::Ciphertext, Self::SharedSecret)> {
-                    let mut m = [0u8; SEED_LEN];
-                    rng.try_fill_bytes(&mut m)?;
+                    let mut m = SecretBytes::new([0u8; SEED_LEN]);
+                    rng.try_fill_bytes(m.expose_secret_mut())?;
 
                     let (ct, ss) =
                         mlkem_encaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
                             ek.as_bytes(),
-                            &m,
+                            m.expose_secret(),
                         );
-                    m.zeroize();
                     Ok((Ciphertext(ct), ss))
                 }
 
@@ -303,3 +303,54 @@ define_ml_kem_variant! {
 pub use ml_kem_512::MlKem512;
 pub use ml_kem_768::MlKem768;
 pub use ml_kem_1024::MlKem1024;
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod rng_failure_tests {
+    use super::*;
+    use quantaegis_core::{CryptoRng, Error, Kem, Result};
+
+    struct FailAfterNCalls {
+        succeed_calls: usize,
+        calls: usize,
+    }
+
+    impl CryptoRng for FailAfterNCalls {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+            self.calls += 1;
+            dest.fill(0xA5);
+            if self.calls > self.succeed_calls {
+                return Err(Error::RngFailure);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keygen_propagates_rng_failure_on_second_seed_call() {
+        let mut rng = FailAfterNCalls {
+            succeed_calls: 1,
+            calls: 0,
+        };
+        assert!(matches!(MlKem768::keygen(&mut rng), Err(Error::RngFailure)));
+        assert_eq!(rng.calls, 2);
+    }
+
+    #[test]
+    fn encaps_propagates_rng_failure_after_partial_write() {
+        let mut ok_rng = FailAfterNCalls {
+            succeed_calls: 2,
+            calls: 0,
+        };
+        let (ek, _dk) = MlKem768::keygen(&mut ok_rng).expect("keygen with 2 RNG calls succeeds");
+        let mut fail_rng = FailAfterNCalls {
+            succeed_calls: 0,
+            calls: 0,
+        };
+        assert!(matches!(
+            MlKem768::encaps(&ek, &mut fail_rng),
+            Err(Error::RngFailure)
+        ));
+        assert_eq!(fail_rng.calls, 1);
+    }
+}

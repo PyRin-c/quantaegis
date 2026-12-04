@@ -254,11 +254,9 @@ macro_rules! define_ml_dsa_variant {
                     mu: &[u8; MU_LEN],
                     rng: &mut R,
                 ) -> Result<Signature> {
-                    let mut rnd = [0u8; RND_LEN];
-                    rng.try_fill_bytes(&mut rnd)?;
-                    let res = sign_mu_raw(self, mu, &rnd);
-                    rnd.zeroize();
-                    res
+                    let mut rnd = SecretBytes::new([0u8; RND_LEN]);
+                    rng.try_fill_bytes(rnd.expose_secret_mut())?;
+                    sign_mu_raw(self, mu, rnd.expose_secret())
                 }
 
                 /// Signs a precomputed 64-byte External-mu `mu` in deterministic mode (`rnd = [0; 32]`).
@@ -275,11 +273,11 @@ macro_rules! define_ml_dsa_variant {
                     ctx: &[u8],
                     rng: &mut R,
                 ) -> Result<Signature> {
-                    let mut rnd = [0u8; RND_LEN];
-                    rng.try_fill_bytes(&mut rnd)?;
                     let tr = self.tr();
                     let mu = crate::mldsa::compute_pure_mu(&tr, msg, ctx)?;
-                    let sig_res = crate::mldsa::sign_mu_internal::<
+                    let mut rnd = SecretBytes::new([0u8; RND_LEN]);
+                    rng.try_fill_bytes(rnd.expose_secret_mut())?;
+                    let bytes = crate::mldsa::sign_mu_internal::<
                         { P::K },
                         { P::L },
                         { P::ETA },
@@ -292,9 +290,8 @@ macro_rules! define_ml_dsa_variant {
                         { P::W1_LEN },
                         SK_LEN,
                         SIG_LEN,
-                    >(self.bytes.expose_secret(), &mu, &rnd);
-                    rnd.zeroize();
-                    Ok(Signature { bytes: sig_res? })
+                    >(self.bytes.expose_secret(), &mu, rnd.expose_secret())?;
+                    Ok(Signature { bytes })
                 }
 
                 /// Signs `msg` with context `ctx` in deterministic mode (`rnd = [0; 32]`, FIPS 204).
@@ -533,11 +530,9 @@ macro_rules! define_ml_dsa_variant {
             fn keygen<R: CryptoRng + ?Sized>(
                 rng: &mut R,
             ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
-                let mut xi = [0u8; SEED_LEN];
-                rng.try_fill_bytes(&mut xi)?;
-                let pair = $mod_name::keygen_raw(&xi);
-                xi.zeroize();
-                Ok(pair)
+                let mut xi = SecretBytes::new([0u8; SEED_LEN]);
+                rng.try_fill_bytes(xi.expose_secret_mut())?;
+                Ok($mod_name::keygen_raw(xi.expose_secret()))
             }
 
             fn sign<R: CryptoRng + ?Sized>(
@@ -624,5 +619,33 @@ mod streaming_mu_tests {
             Err(Error::InvalidSignature)
         );
         assert!(vk.mu_hasher(&[0u8; 256]).is_err());
+    }
+
+    #[test]
+    fn sign_rejects_overlong_context_before_consuming_rng() {
+        struct CountingFailRng {
+            calls: usize,
+        }
+
+        impl CryptoRng for CountingFailRng {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+                self.calls += 1;
+                dest.fill(0xA5);
+                Err(Error::RngFailure)
+            }
+        }
+
+        let seed = [0x42u8; SEED_LEN];
+        let (_vk, sk) = MlDsa65::from_seed(&seed);
+        let mut rng = CountingFailRng { calls: 0 };
+        let res = sk.sign(b"msg", &[0u8; 256], &mut rng);
+        assert_eq!(
+            res,
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+        assert_eq!(rng.calls, 0);
     }
 }

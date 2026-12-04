@@ -179,8 +179,8 @@ macro_rules! define_slh_dsa_variant {
                     sig_out: &mut [u8; SIG_LEN],
                 ) -> Result<()> {
                     crate::slhdsa::check_ctx(ctx)?;
-                    let mut opt_rand = [0u8; N];
-                    rng.try_fill_bytes(&mut opt_rand)?;
+                    let mut opt_rand = SecretBytes::new([0u8; N]);
+                    rng.try_fill_bytes(opt_rand.expose_secret_mut())?;
                     crate::slhdsa::sign_into::<
                         { P::N },
                         { P::H },
@@ -196,10 +196,9 @@ macro_rules! define_slh_dsa_variant {
                         self.bytes.expose_secret(),
                         Some(ctx),
                         msg,
-                        Some(&opt_rand),
+                        Some(opt_rand.expose_secret()),
                         sig_out,
                     );
-                    opt_rand.zeroize();
                     Ok(())
                 }
 
@@ -401,16 +400,17 @@ macro_rules! define_slh_dsa_variant {
             fn keygen<R: CryptoRng + ?Sized>(
                 rng: &mut R,
             ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
-                let mut sk_seed = [0u8; $mod_name::N];
-                let mut sk_prf = [0u8; $mod_name::N];
+                let mut sk_seed = SecretBytes::new([0u8; $mod_name::N]);
+                let mut sk_prf = SecretBytes::new([0u8; $mod_name::N]);
                 let mut pk_seed = [0u8; $mod_name::N];
-                rng.try_fill_bytes(&mut sk_seed)?;
-                rng.try_fill_bytes(&mut sk_prf)?;
+                rng.try_fill_bytes(sk_seed.expose_secret_mut())?;
+                rng.try_fill_bytes(sk_prf.expose_secret_mut())?;
                 rng.try_fill_bytes(&mut pk_seed)?;
-                let pair = $mod_name::keygen_raw(&sk_seed, &sk_prf, &pk_seed);
-                sk_seed.zeroize();
-                sk_prf.zeroize();
-                Ok(pair)
+                Ok($mod_name::keygen_raw(
+                    sk_seed.expose_secret(),
+                    sk_prf.expose_secret(),
+                    &pk_seed,
+                ))
             }
 
             fn sign<R: CryptoRng + ?Sized>(
@@ -480,4 +480,41 @@ define_slh_dsa_variant! {
     params_mod: shake_256f,
     doc_name: "SLH-DSA-SHAKE-256f",
     sec_cat: "5"
+}
+
+#[cfg(test)]
+mod rng_failure_tests {
+    use super::*;
+    use quantaegis_core::{CryptoRng, Error, Result, Signature as SignatureTrait};
+
+    struct FailAfterNCalls {
+        succeed_calls: usize,
+        calls: usize,
+    }
+
+    impl CryptoRng for FailAfterNCalls {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+            self.calls += 1;
+            dest.fill(0x5A);
+            if self.calls > self.succeed_calls {
+                return Err(Error::RngFailure);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keygen_propagates_rng_failure_on_intermediate_seed_calls() {
+        for succeed_calls in [0usize, 1, 2] {
+            let mut rng = FailAfterNCalls {
+                succeed_calls,
+                calls: 0,
+            };
+            assert!(matches!(
+                SlhDsaShake128f::keygen(&mut rng),
+                Err(Error::RngFailure)
+            ));
+            assert_eq!(rng.calls, succeed_calls + 1);
+        }
+    }
 }
