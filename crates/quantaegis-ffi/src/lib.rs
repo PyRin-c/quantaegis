@@ -5,15 +5,37 @@
 //! # Safety & ABI Design
 //! - **Caller-owned buffers**: All output buffers are allocated and owned by the caller, avoiding
 //!   cross-allocator `malloc`/`free` mismatches across DLL boundaries.
-//! - **Null & length validation**: Every pointer and buffer length is strictly checked before any
-//!   slice is constructed.
+//! - **Null & length validation**: Each pointer/length pair is validated before a slice is built
+//!   from it: null pointers are rejected unless `NULL` with length 0 is allowed, fixed-size
+//!   arguments must have exactly their required length, and variable-length arguments longer
+//!   than `isize::MAX` bytes (the `slice::from_raw_parts` limit) are rejected. The exact lengths
+//!   of variable-length key, ciphertext, and signature arguments are checked afterwards by the
+//!   algorithm's parser.
+//! - **No aliased outputs**: Before any slice is built, every entry point compares the raw address
+//!   ranges of its buffers and returns [`PqcStatus::BufferOverlap`] if an output overlaps an input
+//!   or another output, since a `&mut [u8]` aliasing another live reference is undefined behavior.
+//!   The SHA-3 and SHAKE functions accept overlapping (including in-place) input and output
+//!   instead: they finish reading the input before the output reference is created.
 //! - **Panic firewall**: Every `extern "C"` entry point catches panics so Rust never unwinds across
 //!   the FFI boundary.
 //! - **OS CSPRNG**: Randomized `keygen` and `encaps` functions source entropy directly from the
 //!   operating system CSPRNG via `getrandom`.
 //! - **Header**: See `include/quantaegis.h` for the matching C99/C11 header declarations.
+//!
+//! # Buffer contract
+//! Every `unsafe extern "C"` function requires, for each of its `(ptr, len)` pairs, that a
+//! non-null `ptr` is valid for reads (inputs) or writes (outputs) of `len` bytes for the duration
+//! of the call, and that no other thread writes an input or accesses an output during the call.
+//! The library itself checks everything else and reports violations as status codes:
+//! - `ptr` may be null only where `NULL` with `len == 0` is allowed (message, context, SHA-3/SHAKE
+//!   input, SHAKE output); any other null pointer returns [`PqcStatus::NullPointer`].
+//! - A wrong fixed length, or any length above `isize::MAX`, returns [`PqcStatus::InvalidLength`].
+//! - An output overlapping an input or another output returns [`PqcStatus::BufferOverlap`],
+//!   except in the SHA-3 and SHAKE functions. Inputs may overlap each other, and zero-length
+//!   buffers never overlap anything.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::missing_safety_doc)]
 
 use core::ffi::{c_char, c_int};
 use core::panic::AssertUnwindSafe;
@@ -60,6 +82,8 @@ pub enum PqcStatus {
     InvalidSigningKey = -8,
     /// Digital signature was malformed or failed verification.
     InvalidSignature = -9,
+    /// An output buffer overlapped an input buffer or another output buffer.
+    BufferOverlap = -10,
     /// Unexpected internal error (e.g., caught panic across FFI boundary).
     Internal = -99,
 }
@@ -102,55 +126,144 @@ where
     }
 }
 
-/// Converts a raw C `const uint8_t*` + length into a Rust slice, rejecting null pointers when
-/// `len > 0` (and when `allow_empty_null` is false).
+/// Largest length in bytes that a Rust slice may span (`isize::MAX`, the `slice::from_raw_parts`
+/// limit).
+const MAX_SLICE_LEN: usize = isize::MAX as usize;
+
+/// Returns `true` if the address ranges `[a, a + a_len)` and `[b, b + b_len)` share at least one
+/// byte. Zero-length ranges never overlap.
+///
+/// Only raw addresses are compared, so this can (and must) run before any reference to either
+/// buffer exists. Range ends saturate instead of wrapping around the address space.
+fn overlaps(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    let (a0, b0) = (a.addr(), b.addr());
+    a_len != 0 && b_len != 0 && a0 < b0.saturating_add(b_len) && b0 < a0.saturating_add(a_len)
+}
+
+/// Returns [`PqcStatus::BufferOverlap`] if any output overlaps an input or another output.
+/// Inputs may overlap each other because they are only ever read.
+///
+/// Must be called before any slice is built from these pointers. Null pointers and lengths above
+/// [`MAX_SLICE_LEN`] do not describe a buffer and are skipped here; the per-argument checks
+/// reject them with `NullPointer` / `InvalidLength`, so no slice is ever built for them.
+fn ensure_disjoint(
+    inputs: &[(*const u8, usize)],
+    outputs: &[(*mut u8, usize)],
+) -> core::result::Result<(), PqcStatus> {
+    let is_buffer = |ptr: *const u8, len: usize| !ptr.is_null() && len <= MAX_SLICE_LEN;
+    for (i, &(out, out_len)) in outputs.iter().enumerate() {
+        let out = out.cast_const();
+        if !is_buffer(out, out_len) {
+            continue;
+        }
+        let later_outputs = outputs[i + 1..].iter().map(|&(p, l)| (p.cast_const(), l));
+        let mut others = inputs.iter().copied().chain(later_outputs);
+        if others.any(|(p, l)| is_buffer(p, l) && overlaps(out, out_len, p, l)) {
+            return Err(PqcStatus::BufferOverlap);
+        }
+    }
+    Ok(())
+}
+
+/// Validates a variable-length caller buffer without creating a reference to it.
+///
+/// Returns `NullPointer` for a null `ptr` (unless `allow_empty_null` is set and `len == 0`) and
+/// `InvalidLength` for `len > isize::MAX`.
+fn check_buffer(
+    ptr: *const u8,
+    len: usize,
+    allow_empty_null: bool,
+) -> core::result::Result<(), PqcStatus> {
+    if ptr.is_null() && !(allow_empty_null && len == 0) {
+        return Err(PqcStatus::NullPointer);
+    }
+    if len > MAX_SLICE_LEN {
+        return Err(PqcStatus::InvalidLength);
+    }
+    Ok(())
+}
+
+/// Validates a fixed-size caller buffer without creating a reference to it.
+///
+/// Returns `NullPointer` for a null `ptr` and `InvalidLength` unless `len == N`.
+fn check_exact<const N: usize>(ptr: *const u8, len: usize) -> core::result::Result<(), PqcStatus> {
+    if ptr.is_null() {
+        return Err(PqcStatus::NullPointer);
+    }
+    if len != N {
+        return Err(PqcStatus::InvalidLength);
+    }
+    Ok(())
+}
+
+/// Converts a raw C `const uint8_t*` + length into a Rust slice after [`check_buffer`] succeeds
+/// (`NULL` with `len == 0` yields an empty slice when `allow_empty_null` is set).
+///
+/// # Safety
+/// A non-null `ptr` must be valid for reads of `len` bytes for `'a`, and no mutable reference to
+/// those bytes may exist during `'a` (see [`ensure_disjoint`]).
 unsafe fn input_slice<'a>(
     ptr: *const u8,
     len: usize,
     allow_empty_null: bool,
 ) -> core::result::Result<&'a [u8], PqcStatus> {
+    check_buffer(ptr, len, allow_empty_null)?;
     if ptr.is_null() {
-        if allow_empty_null && len == 0 {
-            return Ok(&[]);
-        }
-        return Err(PqcStatus::NullPointer);
+        return Ok(&[]);
     }
-    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes for the duration of the call.
+    // SAFETY: `ptr` is non-null and `len <= isize::MAX`; the caller guarantees `ptr` is valid for
+    // reads of `len` bytes for `'a` and not overlapped by any output buffer.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-/// Converts a raw C `uint8_t*` + length into a mutable Rust slice, rejecting null pointers.
+/// Converts a raw C `uint8_t*` + length into a mutable Rust slice after [`check_buffer`]
+/// succeeds (`NULL` with `len == 0` yields an empty slice when `allow_empty_null` is set).
+///
+/// # Safety
+/// A non-null `ptr` must be valid for writes of `len` bytes for `'a`, and no other reference to
+/// those bytes may exist during `'a` (see [`ensure_disjoint`]).
 unsafe fn output_slice<'a>(
     ptr: *mut u8,
     len: usize,
     allow_empty_null: bool,
 ) -> core::result::Result<&'a mut [u8], PqcStatus> {
+    check_buffer(ptr.cast_const(), len, allow_empty_null)?;
     if ptr.is_null() {
-        if allow_empty_null && len == 0 {
-            return Ok(&mut []);
-        }
-        return Err(PqcStatus::NullPointer);
+        return Ok(&mut []);
     }
-    // SAFETY: Caller guarantees `ptr` is valid and non-aliasing for writes of `len` bytes.
+    // SAFETY: `ptr` is non-null and `len <= isize::MAX`; the caller guarantees `ptr` is valid for
+    // writes of `len` bytes for `'a` and not aliased by any other buffer.
     Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
 
-/// Checks an exact fixed buffer length for a raw C slice.
+/// Converts a raw C pointer into a fixed-size `N`-byte input array after [`check_exact`]
+/// succeeds.
+///
+/// # Safety
+/// Same as [`input_slice`] with `len == N`.
 unsafe fn exact_input<'a, const N: usize>(
     ptr: *const u8,
     len: usize,
 ) -> core::result::Result<&'a [u8; N], PqcStatus> {
-    let s = unsafe { input_slice(ptr, len, false)? };
-    s.try_into().map_err(|_| PqcStatus::InvalidLength)
+    check_exact::<N>(ptr, len)?;
+    // SAFETY: `ptr` is non-null and `len == N`; the caller guarantees `ptr` is valid for reads of
+    // `N` bytes for `'a`. `[u8; N]` has alignment 1.
+    Ok(unsafe { &*ptr.cast::<[u8; N]>() })
 }
 
-/// Checks an exact fixed output buffer length for a raw C slice.
+/// Converts a raw C pointer into a fixed-size `N`-byte output array after [`check_exact`]
+/// succeeds.
+///
+/// # Safety
+/// Same as [`output_slice`] with `len == N`.
 unsafe fn exact_output<'a, const N: usize>(
     ptr: *mut u8,
     len: usize,
 ) -> core::result::Result<&'a mut [u8; N], PqcStatus> {
-    let s = unsafe { output_slice(ptr, len, false)? };
-    s.try_into().map_err(|_| PqcStatus::InvalidLength)
+    check_exact::<N>(ptr.cast_const(), len)?;
+    // SAFETY: `ptr` is non-null and `len == N`; the caller guarantees `ptr` is valid for writes of
+    // `N` bytes for `'a` and not aliased by any other buffer. `[u8; N]` has alignment 1.
+    Ok(unsafe { &mut *ptr.cast::<[u8; N]>() })
 }
 
 /// Returns the numeric C ABI version (`QUANTAEGIS_ABI_VERSION`).
@@ -179,16 +292,22 @@ pub extern "C" fn quantaegis_status_message(status: c_int) -> *const c_char {
         -7 => b"invalid verifying key\0",
         -8 => b"invalid signing key\0",
         -9 => b"invalid signature\0",
+        -10 => b"overlapping input/output buffers\0",
         -99 => b"internal error\0",
         _ => b"unknown status code\0",
     };
     msg.as_ptr().cast::<c_char>()
 }
 
-/// Securely zeroes `len` bytes starting at `ptr` (no-op if `ptr` is null or `len == 0`).
+/// Securely zeroes `len` bytes starting at `ptr` (no-op if `ptr` is null, `len == 0`, or
+/// `len > isize::MAX`, which no valid buffer can have).
+///
+/// # Safety
+/// A non-null `ptr` must be valid for writes of `len` bytes, per the
+/// [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_zeroize(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > MAX_SLICE_LEN {
         return;
     }
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -199,6 +318,14 @@ pub unsafe extern "C" fn quantaegis_zeroize(ptr: *mut u8, len: usize) {
 }
 
 /// Computes `SHA3-256(input)` into `out` (`out_len` must be 32).
+///
+/// `input` and `out` may overlap, including fully in-place hashing: the digest is computed into a
+/// local array while only the input reference is live, and the output reference is created after
+/// that reference's last use.
+///
+/// # Safety
+/// `input` (`NULL` allowed when `input_len == 0`) and `out` must satisfy the
+/// [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_sha3_256(
     input: *const u8,
@@ -207,14 +334,27 @@ pub unsafe extern "C" fn quantaegis_sha3_256(
     out_len: usize,
 ) -> c_int {
     ffi_guard(|| {
-        let data = unsafe { input_slice(input, input_len, true)? };
+        check_exact::<32>(out.cast_const(), out_len)?;
+        let mut digest = {
+            let data = unsafe { input_slice(input, input_len, true)? };
+            Sha3_256::digest(data)
+        };
+        // The input reference is dead here, so the output reference may cover the same bytes.
         let dst = unsafe { exact_output::<32>(out, out_len)? };
-        *dst = Sha3_256::digest(data);
+        *dst = digest;
+        digest.zeroize();
         Ok(())
     })
 }
 
 /// Computes `SHA3-512(input)` into `out` (`out_len` must be 64).
+///
+/// `input` and `out` may overlap, including fully in-place hashing (see
+/// [`quantaegis_sha3_256`]).
+///
+/// # Safety
+/// `input` (`NULL` allowed when `input_len == 0`) and `out` must satisfy the
+/// [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_sha3_512(
     input: *const u8,
@@ -223,14 +363,28 @@ pub unsafe extern "C" fn quantaegis_sha3_512(
     out_len: usize,
 ) -> c_int {
     ffi_guard(|| {
-        let data = unsafe { input_slice(input, input_len, true)? };
+        check_exact::<64>(out.cast_const(), out_len)?;
+        let mut digest = {
+            let data = unsafe { input_slice(input, input_len, true)? };
+            Sha3_512::digest(data)
+        };
+        // The input reference is dead here, so the output reference may cover the same bytes.
         let dst = unsafe { exact_output::<64>(out, out_len)? };
-        *dst = Sha3_512::digest(data);
+        *dst = digest;
+        digest.zeroize();
         Ok(())
     })
 }
 
 /// Computes `SHAKE128(input, out_len * 8)` into `out`.
+///
+/// `input` and `out` may overlap, including in-place use: the whole input is absorbed into the
+/// sponge before the output reference is created, and the output is then squeezed from the
+/// sponge state alone (no temporary output buffer is needed).
+///
+/// # Safety
+/// `input` (`NULL` allowed when `input_len == 0`) and `out` (`NULL` allowed when `out_len == 0`)
+/// must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_shake128(
     input: *const u8,
@@ -239,14 +393,27 @@ pub unsafe extern "C" fn quantaegis_shake128(
     out_len: usize,
 ) -> c_int {
     ffi_guard(|| {
-        let data = unsafe { input_slice(input, input_len, true)? };
+        check_buffer(out.cast_const(), out_len, true)?;
+        let mut reader = {
+            let data = unsafe { input_slice(input, input_len, true)? };
+            let mut hasher = Shake128::new();
+            hasher.update(data);
+            hasher.finalize_xof()
+        };
+        // The input reference is dead here, so the output reference may cover the same bytes.
         let dst = unsafe { output_slice(out, out_len, true)? };
-        Shake128::xof(data, dst);
+        reader.squeeze(dst);
         Ok(())
     })
 }
 
 /// Computes `SHAKE256(input, out_len * 8)` into `out`.
+///
+/// `input` and `out` may overlap, including in-place use (see [`quantaegis_shake128`]).
+///
+/// # Safety
+/// `input` (`NULL` allowed when `input_len == 0`) and `out` (`NULL` allowed when `out_len == 0`)
+/// must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_shake256(
     input: *const u8,
@@ -255,9 +422,16 @@ pub unsafe extern "C" fn quantaegis_shake256(
     out_len: usize,
 ) -> c_int {
     ffi_guard(|| {
-        let data = unsafe { input_slice(input, input_len, true)? };
+        check_buffer(out.cast_const(), out_len, true)?;
+        let mut reader = {
+            let data = unsafe { input_slice(input, input_len, true)? };
+            let mut hasher = Shake256::new();
+            hasher.update(data);
+            hasher.finalize_xof()
+        };
+        // The input reference is dead here, so the output reference may cover the same bytes.
         let dst = unsafe { output_slice(out, out_len, true)? };
-        Shake256::xof(data, dst);
+        reader.squeeze(dst);
         Ok(())
     })
 }
@@ -276,6 +450,9 @@ macro_rules! export_ml_kem_ffi {
         validate_dk: $fn_validate_dk:ident,
     ) => {
         /// Generates a fresh ML-KEM key pair using the OS CSPRNG (`FIPS 203, Algorithm 19`).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_keygen(
             ek_out: *mut u8,
@@ -284,6 +461,7 @@ macro_rules! export_ml_kem_ffi {
             dk_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(&[], &[(ek_out, ek_len), (dk_out, dk_len)])?;
                 let ek_dst = unsafe { exact_output::<{ $mod_path::EK_LEN }>(ek_out, ek_len)? };
                 let dk_dst = unsafe { exact_output::<{ $mod_path::DK_LEN }>(dk_out, dk_len)? };
                 let mut rng = OsRng;
@@ -295,6 +473,9 @@ macro_rules! export_ml_kem_ffi {
         }
 
         /// Deterministic ML-KEM key generation (`FIPS 203, Algorithm 16`) for KAT/ACVP testing.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_keygen_derand(
             d: *const u8,
@@ -307,6 +488,10 @@ macro_rules! export_ml_kem_ffi {
             dk_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(
+                    &[(d, d_len), (z, z_len)],
+                    &[(ek_out, ek_len), (dk_out, dk_len)],
+                )?;
                 let d_arr = unsafe { exact_input::<32>(d, d_len)? };
                 let z_arr = unsafe { exact_input::<32>(z, z_len)? };
                 let ek_dst = unsafe { exact_output::<{ $mod_path::EK_LEN }>(ek_out, ek_len)? };
@@ -320,6 +505,9 @@ macro_rules! export_ml_kem_ffi {
 
         /// Validates `ek` per FIPS 203 Section 7.2 and encapsulates a fresh shared secret using
         /// the OS CSPRNG (`FIPS 203, Algorithm 20`).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_encaps(
             ek: *const u8,
@@ -330,6 +518,7 @@ macro_rules! export_ml_kem_ffi {
             ss_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(&[(ek, ek_len)], &[(ct_out, ct_len), (ss_out, ss_len)])?;
                 let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
                 let ct_dst = unsafe { exact_output::<{ $mod_path::CT_LEN }>(ct_out, ct_len)? };
                 let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
@@ -344,6 +533,9 @@ macro_rules! export_ml_kem_ffi {
         }
 
         /// Deterministic ML-KEM encapsulation (`FIPS 203, Algorithm 17`) for KAT/ACVP testing.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_encaps_derand(
             ek: *const u8,
@@ -356,6 +548,10 @@ macro_rules! export_ml_kem_ffi {
             ss_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(
+                    &[(ek, ek_len), (m, m_len)],
+                    &[(ct_out, ct_len), (ss_out, ss_len)],
+                )?;
                 let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
                 let m_arr = unsafe { exact_input::<32>(m, m_len)? };
                 let ct_dst = unsafe { exact_output::<{ $mod_path::CT_LEN }>(ct_out, ct_len)? };
@@ -371,6 +567,9 @@ macro_rules! export_ml_kem_ffi {
 
         /// Validates `dk` per FIPS 203 Section 7.3 and decapsulates `ct` with constant-time
         /// implicit rejection (`FIPS 203, Algorithm 21`).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_decaps(
             dk: *const u8,
@@ -381,6 +580,7 @@ macro_rules! export_ml_kem_ffi {
             ss_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(&[(dk, dk_len), (ct, ct_len)], &[(ss_out, ss_len)])?;
                 let dk_bytes = unsafe { input_slice(dk, dk_len, false)? };
                 let ct_bytes = unsafe { input_slice(ct, ct_len, false)? };
                 let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
@@ -395,6 +595,9 @@ macro_rules! export_ml_kem_ffi {
         }
 
         /// Validates an encapsulation key per FIPS 203 Section 7.2 without encapsulating.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_validate_ek(ek: *const u8, ek_len: usize) -> c_int {
             ffi_guard(|| {
@@ -406,6 +609,9 @@ macro_rules! export_ml_kem_ffi {
         }
 
         /// Validates a decapsulation key per FIPS 203 Section 7.3 without decapsulating.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $fn_validate_dk(dk: *const u8, dk_len: usize) -> c_int {
             ffi_guard(|| {
@@ -455,6 +661,9 @@ export_ml_kem_ffi! {
 }
 
 /// Generates a fresh X-Wing (`ML-KEM-768` + `X25519`) hybrid key pair using the OS CSPRNG.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_xwing_keygen(
     ek_out: *mut u8,
@@ -463,6 +672,7 @@ pub unsafe extern "C" fn quantaegis_xwing_keygen(
     dk_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(&[], &[(ek_out, ek_len), (dk_out, dk_len)])?;
         let ek_dst = unsafe { exact_output::<{ xwing::EK_LEN }>(ek_out, ek_len)? };
         let dk_dst = unsafe { exact_output::<{ xwing::DK_LEN }>(dk_out, dk_len)? };
         let mut rng = OsRng;
@@ -474,6 +684,9 @@ pub unsafe extern "C" fn quantaegis_xwing_keygen(
 }
 
 /// Deterministic X-Wing key generation (`GenerateKeyPairDerand(sk)`) for KAT validation.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_xwing_keygen_derand(
     sk: *const u8,
@@ -484,6 +697,7 @@ pub unsafe extern "C" fn quantaegis_xwing_keygen_derand(
     dk_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(&[(sk, sk_len)], &[(ek_out, ek_len), (dk_out, dk_len)])?;
         let sk_arr = unsafe { exact_input::<{ xwing::DK_LEN }>(sk, sk_len)? };
         let ek_dst = unsafe { exact_output::<{ xwing::EK_LEN }>(ek_out, ek_len)? };
         let dk_dst = unsafe { exact_output::<{ xwing::DK_LEN }>(dk_out, dk_len)? };
@@ -495,6 +709,9 @@ pub unsafe extern "C" fn quantaegis_xwing_keygen_derand(
 }
 
 /// Validates an X-Wing encapsulation key and encapsulates a hybrid shared secret via OS CSPRNG.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_xwing_encaps(
     ek: *const u8,
@@ -505,6 +722,7 @@ pub unsafe extern "C" fn quantaegis_xwing_encaps(
     ss_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(&[(ek, ek_len)], &[(ct_out, ct_len), (ss_out, ss_len)])?;
         let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
         let ct_dst = unsafe { exact_output::<{ xwing::CT_LEN }>(ct_out, ct_len)? };
         let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
@@ -518,6 +736,9 @@ pub unsafe extern "C" fn quantaegis_xwing_encaps(
 }
 
 /// Deterministic X-Wing encapsulation (`EncapsulateDerand(pk, eseed)`) for KAT validation.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_xwing_encaps_derand(
     ek: *const u8,
@@ -530,6 +751,10 @@ pub unsafe extern "C" fn quantaegis_xwing_encaps_derand(
     ss_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(
+            &[(ek, ek_len), (eseed, eseed_len)],
+            &[(ct_out, ct_len), (ss_out, ss_len)],
+        )?;
         let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
         let eseed_arr = unsafe { exact_input::<{ xwing::ENCAPS_SEED_LEN }>(eseed, eseed_len)? };
         let ct_dst = unsafe { exact_output::<{ xwing::CT_LEN }>(ct_out, ct_len)? };
@@ -544,6 +769,9 @@ pub unsafe extern "C" fn quantaegis_xwing_encaps_derand(
 }
 
 /// Decapsulates an X-Wing ciphertext using the 32-byte X-Wing root seed `dk`.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_xwing_decaps(
     dk: *const u8,
@@ -554,6 +782,7 @@ pub unsafe extern "C" fn quantaegis_xwing_decaps(
     ss_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(&[(dk, dk_len), (ct, ct_len)], &[(ss_out, ss_len)])?;
         let dk_bytes = unsafe { input_slice(dk, dk_len, false)? };
         let ct_bytes = unsafe { input_slice(ct, ct_len, false)? };
         let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
@@ -566,6 +795,9 @@ pub unsafe extern "C" fn quantaegis_xwing_decaps(
 }
 
 /// Validates an X-Wing public key (length 1216 + embedded ML-KEM-768 FIPS 203 Section 7.2 check).
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_xwing_validate_ek(ek: *const u8, ek_len: usize) -> c_int {
     ffi_guard(|| {
@@ -586,6 +818,9 @@ macro_rules! define_ml_dsa_ffi {
         verify: $verify:ident
     ) => {
         /// Generates an ML-DSA keypair using the OS CSPRNG.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $keygen(
             pk_out: *mut u8,
@@ -594,6 +829,7 @@ macro_rules! define_ml_dsa_ffi {
             sk_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(&[], &[(pk_out, pk_len), (sk_out, sk_len)])?;
                 let pk_dst = unsafe { exact_output::<{ $mod_name::PK_LEN }>(pk_out, pk_len)? };
                 let sk_dst = unsafe { exact_output::<{ $mod_name::SK_LEN }>(sk_out, sk_len)? };
                 let mut rng = OsRng;
@@ -605,6 +841,9 @@ macro_rules! define_ml_dsa_ffi {
         }
 
         /// Derives an ML-DSA keypair deterministically from a 32-byte FIPS 204 seed `xi`.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $keygen_from_seed(
             seed: *const u8,
@@ -615,6 +854,7 @@ macro_rules! define_ml_dsa_ffi {
             sk_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(&[(seed, seed_len)], &[(pk_out, pk_len), (sk_out, sk_len)])?;
                 let seed_arr = unsafe { exact_input::<{ $mod_name::SEED_LEN }>(seed, seed_len)? };
                 let pk_dst = unsafe { exact_output::<{ $mod_name::PK_LEN }>(pk_out, pk_len)? };
                 let sk_dst = unsafe { exact_output::<{ $mod_name::SK_LEN }>(sk_out, sk_len)? };
@@ -626,6 +866,9 @@ macro_rules! define_ml_dsa_ffi {
         }
 
         /// Signs `msg` with optional context `ctx` (`|ctx| <= 255`) using OS CSPRNG (hedged mode).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $sign(
@@ -639,6 +882,10 @@ macro_rules! define_ml_dsa_ffi {
             sig_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(
+                    &[(sk, sk_len), (msg, msg_len), (ctx, ctx_len)],
+                    &[(sig_out, sig_len)],
+                )?;
                 let sk_bytes = unsafe { input_slice(sk, sk_len, false)? };
                 let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
                 let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
@@ -654,6 +901,9 @@ macro_rules! define_ml_dsa_ffi {
         }
 
         /// Signs `msg` with optional context `ctx` (`|ctx| <= 255`) in deterministic mode (`rnd = 0`).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $sign_det(
@@ -667,6 +917,10 @@ macro_rules! define_ml_dsa_ffi {
             sig_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(
+                    &[(sk, sk_len), (msg, msg_len), (ctx, ctx_len)],
+                    &[(sig_out, sig_len)],
+                )?;
                 let sk_bytes = unsafe { input_slice(sk, sk_len, false)? };
                 let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
                 let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
@@ -681,6 +935,9 @@ macro_rules! define_ml_dsa_ffi {
         }
 
         /// Verifies an ML-DSA signature over `msg` and `ctx`, returning `QUANTAEGIS_OK` (0) if valid.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $verify(
@@ -741,6 +998,9 @@ define_ml_dsa_ffi! {
 }
 
 /// Generates a composite `MLDSA65-Ed25519-SHA512` keypair using OS CSPRNG.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_keygen(
     pk_out: *mut u8,
@@ -749,6 +1009,7 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_keygen(
     sk_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(&[], &[(pk_out, pk_len), (sk_out, sk_len)])?;
         let pk_dst = unsafe { exact_output::<{ mldsa65_ed25519::PK_LEN }>(pk_out, pk_len)? };
         let sk_dst = unsafe { exact_output::<{ mldsa65_ed25519::SK_LEN }>(sk_out, sk_len)? };
         let mut rng = OsRng;
@@ -760,6 +1021,9 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_keygen(
 }
 
 /// Derives a composite `MLDSA65-Ed25519-SHA512` keypair from a 64-byte composite seed.
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_keygen_from_seed(
     seed: *const u8,
@@ -770,6 +1034,7 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_keygen_from_seed(
     sk_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(&[(seed, seed_len)], &[(pk_out, pk_len), (sk_out, sk_len)])?;
         let seed_arr = unsafe { exact_input::<{ mldsa65_ed25519::SK_LEN }>(seed, seed_len)? };
         let pk_dst = unsafe { exact_output::<{ mldsa65_ed25519::PK_LEN }>(pk_out, pk_len)? };
         let sk_dst = unsafe { exact_output::<{ mldsa65_ed25519::SK_LEN }>(sk_out, sk_len)? };
@@ -781,6 +1046,9 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_keygen_from_seed(
 }
 
 /// Signs `msg` with context `ctx` using composite `MLDSA65-Ed25519-SHA512` (hedged mode).
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_sign(
@@ -794,6 +1062,10 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_sign(
     sig_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(
+            &[(sk, sk_len), (msg, msg_len), (ctx, ctx_len)],
+            &[(sig_out, sig_len)],
+        )?;
         let sk_bytes = unsafe { input_slice(sk, sk_len, false)? };
         let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
         let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
@@ -809,6 +1081,9 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_sign(
 }
 
 /// Signs `msg` with context `ctx` using composite `MLDSA65-Ed25519-SHA512` (deterministic mode).
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_sign_deterministic(
@@ -822,6 +1097,10 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_sign_deterministic(
     sig_len: usize,
 ) -> c_int {
     ffi_guard(|| {
+        ensure_disjoint(
+            &[(sk, sk_len), (msg, msg_len), (ctx, ctx_len)],
+            &[(sig_out, sig_len)],
+        )?;
         let sk_bytes = unsafe { input_slice(sk, sk_len, false)? };
         let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
         let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
@@ -836,6 +1115,9 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_sign_deterministic(
 }
 
 /// Verifies a composite `MLDSA65-Ed25519-SHA512` signature (requires both components to pass).
+///
+/// # Safety
+/// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_verify(
@@ -873,6 +1155,9 @@ macro_rules! define_slh_dsa_ffi {
         verify: $verify:ident
     ) => {
         /// Generates a FIPS 205 SLH-DSA keypair using OS CSPRNG.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $keygen(
             pk_out: *mut u8,
@@ -881,6 +1166,7 @@ macro_rules! define_slh_dsa_ffi {
             sk_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(&[], &[(pk_out, pk_len), (sk_out, sk_len)])?;
                 let pk_dst = unsafe { exact_output::<{ $mod_name::PK_LEN }>(pk_out, pk_len)? };
                 let sk_dst = unsafe { exact_output::<{ $mod_name::SK_LEN }>(sk_out, sk_len)? };
                 let mut rng = OsRng;
@@ -892,6 +1178,9 @@ macro_rules! define_slh_dsa_ffi {
         }
 
         /// Signs `msg` with context `ctx` directly into caller-owned `sig_out` (hedged mode).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $sign(
@@ -905,6 +1194,10 @@ macro_rules! define_slh_dsa_ffi {
             sig_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(
+                    &[(sk, sk_len), (msg, msg_len), (ctx, ctx_len)],
+                    &[(sig_out, sig_len)],
+                )?;
                 let sk_bytes = unsafe { input_slice(sk, sk_len, false)? };
                 let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
                 let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
@@ -920,6 +1213,9 @@ macro_rules! define_slh_dsa_ffi {
         }
 
         /// Signs `msg` with context `ctx` directly into caller-owned `sig_out` (deterministic mode).
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $sign_det(
@@ -933,6 +1229,10 @@ macro_rules! define_slh_dsa_ffi {
             sig_len: usize,
         ) -> c_int {
             ffi_guard(|| {
+                ensure_disjoint(
+                    &[(sk, sk_len), (msg, msg_len), (ctx, ctx_len)],
+                    &[(sig_out, sig_len)],
+                )?;
                 let sk_bytes = unsafe { input_slice(sk, sk_len, false)? };
                 let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
                 let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
@@ -947,6 +1247,9 @@ macro_rules! define_slh_dsa_ffi {
         }
 
         /// Verifies a FIPS 205 SLH-DSA signature directly from caller-owned `sig`.
+        ///
+        /// # Safety
+        /// Every pointer/length pair must satisfy the [buffer contract](crate#buffer-contract).
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $verify(
@@ -1099,5 +1402,386 @@ mod tests {
             quantaegis_zeroize(ss1.as_mut_ptr(), ss1.len());
             assert_eq!(ss1, [0u8; 32]);
         }
+    }
+
+    const OK: c_int = PqcStatus::Ok as c_int;
+    const OVERLAP: c_int = PqcStatus::BufferOverlap as c_int;
+    const INVALID_LENGTH: c_int = PqcStatus::InvalidLength as c_int;
+
+    /// Signature shared by every `*_sign` / `*_sign_deterministic` entry point.
+    type SignFn = unsafe extern "C" fn(
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *mut u8,
+        usize,
+    ) -> c_int;
+
+    /// Signature shared by every KEM `*_encaps` entry point.
+    type EncapsFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut u8, usize) -> c_int;
+
+    /// Signature shared by every `*_keygen` entry point.
+    type KeygenFn = unsafe extern "C" fn(*mut u8, usize, *mut u8, usize) -> c_int;
+
+    /// A pointer to an arbitrary address, used only for address-range comparisons.
+    fn at(addr: usize) -> *const u8 {
+        ptr::without_provenance(addr)
+    }
+
+    #[test]
+    fn overlaps_edge_cases() {
+        // Identical, contained, and partially overlapping ranges (both argument orders).
+        assert!(overlaps(at(100), 32, at(100), 32));
+        assert!(overlaps(at(100), 64, at(110), 8));
+        assert!(overlaps(at(110), 8, at(100), 64));
+        assert!(overlaps(at(100), 32, at(131), 32));
+        assert!(overlaps(at(131), 32, at(100), 32));
+        // Adjacent ranges do not overlap.
+        assert!(!overlaps(at(100), 32, at(132), 32));
+        assert!(!overlaps(at(132), 32, at(100), 32));
+        // Zero-length ranges never overlap, even at the same or an interior address.
+        assert!(!overlaps(at(100), 0, at(100), 32));
+        assert!(!overlaps(at(100), 32, at(116), 0));
+        assert!(!overlaps(at(100), 0, at(100), 0));
+        // Range ends saturate at the top of the address space instead of wrapping around.
+        assert!(overlaps(at(usize::MAX - 4), 10, at(usize::MAX - 2), 10));
+        assert!(!overlaps(at(usize::MAX - 4), usize::MAX, at(0), 16));
+    }
+
+    #[test]
+    fn ensure_disjoint_checks_outputs_only() {
+        let out = |addr: usize| at(addr).cast_mut();
+        // Inputs may overlap each other.
+        assert_eq!(
+            ensure_disjoint(&[(at(100), 32), (at(100), 32)], &[(out(200), 32)]),
+            Ok(())
+        );
+        // Output vs input and output vs output are rejected; adjacent outputs are fine.
+        assert_eq!(
+            ensure_disjoint(&[(at(100), 32)], &[(out(120), 32)]),
+            Err(PqcStatus::BufferOverlap)
+        );
+        assert_eq!(
+            ensure_disjoint(&[], &[(out(100), 32), (out(131), 1)]),
+            Err(PqcStatus::BufferOverlap)
+        );
+        assert_eq!(
+            ensure_disjoint(&[], &[(out(100), 32), (out(132), 32)]),
+            Ok(())
+        );
+        // Null pointers and oversized lengths are left to the per-argument checks.
+        assert_eq!(
+            ensure_disjoint(&[(ptr::null(), 32)], &[(out(8), 64)]),
+            Ok(())
+        );
+        assert_eq!(
+            ensure_disjoint(&[(at(100), usize::MAX)], &[(out(200), 32)]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ffi_kem_rejects_overlapping_buffers() {
+        const EK: usize = ml_kem_768::EK_LEN;
+        const DK: usize = ml_kem_768::DK_LEN;
+        const CT: usize = ml_kem_768::CT_LEN;
+
+        let encaps: [(EncapsFn, usize, usize); 4] = [
+            (
+                quantaegis_ml_kem_512_encaps,
+                ml_kem_512::EK_LEN,
+                ml_kem_512::CT_LEN,
+            ),
+            (
+                quantaegis_ml_kem_768_encaps,
+                ml_kem_768::EK_LEN,
+                ml_kem_768::CT_LEN,
+            ),
+            (
+                quantaegis_ml_kem_1024_encaps,
+                ml_kem_1024::EK_LEN,
+                ml_kem_1024::CT_LEN,
+            ),
+            (quantaegis_xwing_encaps, xwing::EK_LEN, xwing::CT_LEN),
+        ];
+        for (f, ek_len, ct_len) in encaps {
+            let mut buf = vec![0u8; ek_len + ct_len + 32];
+            let base = buf.as_mut_ptr();
+            let mut ss = [0u8; 32];
+            unsafe {
+                // Identical start, partial overlap, and output overlapping another output.
+                assert_eq!(f(base, ek_len, base, ct_len, ss.as_mut_ptr(), 32), OVERLAP);
+                let tail = base.add(ek_len - 1);
+                assert_eq!(f(base, ek_len, tail, ct_len, ss.as_mut_ptr(), 32), OVERLAP);
+                let ct = base.add(ek_len);
+                assert_eq!(f(base, ek_len, ct, ct_len, ct.add(10), 32), OVERLAP);
+            }
+        }
+
+        let keygens: [(KeygenFn, usize); 4] = [
+            (quantaegis_ml_kem_768_keygen, ml_kem_768::EK_LEN),
+            (quantaegis_xwing_keygen, xwing::EK_LEN),
+            (quantaegis_ml_dsa_44_keygen, ml_dsa_44::PK_LEN),
+            (
+                quantaegis_slh_dsa_shake_128f_keygen,
+                slh_dsa_shake_128f::PK_LEN,
+            ),
+        ];
+        for (f, first_len) in keygens {
+            let mut buf = vec![0u8; first_len + 8];
+            let base = buf.as_mut_ptr();
+            // The second output starts inside the first one; its length is irrelevant here.
+            unsafe {
+                assert_eq!(f(base, first_len, base.add(first_len - 1), 8), OVERLAP);
+            }
+        }
+
+        // Adjacent, non-overlapping buffers (`ek | ct | ss_enc | ss_dec`) are accepted, while the
+        // decaps shared-secret output must not overlap the ciphertext input.
+        let mut buf = vec![0u8; EK + CT + 32 + 32];
+        let base = buf.as_mut_ptr();
+        let mut dk = [0u8; DK];
+        unsafe {
+            let (ek, ct) = (base, base.add(EK));
+            let (ss_enc, ss_dec) = (base.add(EK + CT), base.add(EK + CT + 32));
+            assert_eq!(
+                quantaegis_ml_kem_768_keygen(ek, EK, dk.as_mut_ptr(), DK),
+                OK
+            );
+            assert_eq!(quantaegis_ml_kem_768_encaps(ek, EK, ct, CT, ss_enc, 32), OK);
+            assert_eq!(
+                quantaegis_ml_kem_768_decaps(dk.as_ptr(), DK, ct, CT, ct, 32),
+                OVERLAP
+            );
+            assert_eq!(
+                quantaegis_ml_kem_768_decaps(dk.as_ptr(), DK, ct, CT, ss_dec, 32),
+                OK
+            );
+        }
+        assert_eq!(buf[EK + CT..EK + CT + 32], buf[EK + CT + 32..]);
+    }
+
+    #[test]
+    fn ffi_sign_rejects_overlapping_buffers() {
+        const PK: usize = ml_dsa_44::PK_LEN;
+        const SK: usize = ml_dsa_44::SK_LEN;
+        const SIG: usize = ml_dsa_44::SIG_LEN;
+
+        let signers: [(SignFn, usize, usize); 6] = [
+            (
+                quantaegis_ml_dsa_44_sign,
+                ml_dsa_44::SK_LEN,
+                ml_dsa_44::SIG_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_87_sign_deterministic,
+                ml_dsa_87::SK_LEN,
+                ml_dsa_87::SIG_LEN,
+            ),
+            (
+                quantaegis_mldsa65_ed25519_sign,
+                mldsa65_ed25519::SK_LEN,
+                mldsa65_ed25519::SIG_LEN,
+            ),
+            (
+                quantaegis_mldsa65_ed25519_sign_deterministic,
+                mldsa65_ed25519::SK_LEN,
+                mldsa65_ed25519::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_128f_sign,
+                slh_dsa_shake_128f::SK_LEN,
+                slh_dsa_shake_128f::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_128f_sign_deterministic,
+                slh_dsa_shake_128f::SK_LEN,
+                slh_dsa_shake_128f::SIG_LEN,
+            ),
+        ];
+        let null = ptr::null();
+        for (f, sk_len, sig_len) in signers {
+            // Overlap is rejected before the key is parsed, so an all-zero key suffices.
+            let sk_store = vec![0u8; sk_len];
+            let sk = sk_store.as_ptr();
+            let mut buf = vec![0u8; sk_len + sig_len + 64];
+            let base = buf.as_mut_ptr();
+            unsafe {
+                let sig = base.add(64);
+                // `msg` identical to the start of `sig_out`, or overlapping its last byte.
+                assert_eq!(f(sk, sk_len, sig, 64, null, 0, sig, sig_len), OVERLAP);
+                let last = sig.add(sig_len - 1);
+                assert_eq!(f(sk, sk_len, last, 64, null, 0, sig, sig_len), OVERLAP);
+                // `msg` ending right before `sig_out` does not overlap; `ctx` inside it does.
+                assert_eq!(
+                    f(sk, sk_len, base, 64, sig.add(8), 8, sig, sig_len),
+                    OVERLAP
+                );
+                // The signing key overlapping `sig_out`.
+                assert_eq!(
+                    f(base, sk_len, null, 0, null, 0, base.add(1), sig_len),
+                    OVERLAP
+                );
+            }
+        }
+
+        // Adjacent buffers, and `msg` and `ctx` sharing bytes (input/input), are accepted.
+        let seed = [7u8; 32];
+        let mut pk = [0u8; PK];
+        let mut buf = vec![0u8; SK + SIG + 64];
+        let base = buf.as_mut_ptr();
+        unsafe {
+            let (sk, sig, msg) = (base, base.add(SK), base.add(SK + SIG));
+            let (msg_len, ctx, ctx_len) = (64, msg.add(16), 16);
+            assert_eq!(
+                quantaegis_ml_dsa_44_keygen_from_seed(
+                    seed.as_ptr(),
+                    32,
+                    pk.as_mut_ptr(),
+                    PK,
+                    sk,
+                    SK
+                ),
+                OK
+            );
+            assert_eq!(
+                quantaegis_ml_dsa_44_sign_deterministic(
+                    sk, SK, msg, msg_len, ctx, ctx_len, sig, SIG
+                ),
+                OK
+            );
+            assert_eq!(
+                quantaegis_ml_dsa_44_verify(pk.as_ptr(), PK, msg, msg_len, ctx, ctx_len, sig, SIG),
+                OK
+            );
+        }
+    }
+
+    /// Runs `f` on a fresh copy of `msg` and returns the buffer afterwards.
+    fn in_place(msg: &[u8], f: impl FnOnce(*mut u8) -> c_int) -> Vec<u8> {
+        let mut buf = msg.to_vec();
+        assert_eq!(f(buf.as_mut_ptr()), OK);
+        buf
+    }
+
+    #[test]
+    fn ffi_sha3_and_shake_support_overlapping_buffers() {
+        let msg: Vec<u8> = (0..200u8).collect();
+
+        // Fully in place: the 32-byte input buffer is replaced by its own digest.
+        let buf = in_place(&msg[..32], |p| unsafe { quantaegis_sha3_256(p, 32, p, 32) });
+        assert_eq!(buf, Sha3_256::digest(&msg[..32]));
+        let buf = in_place(&msg[..64], |p| unsafe { quantaegis_sha3_512(p, 64, p, 64) });
+        assert_eq!(buf, Sha3_512::digest(&msg[..64]));
+
+        // Same start, output shorter than the input.
+        let buf = in_place(&msg, |p| unsafe { quantaegis_sha3_256(p, 200, p, 32) });
+        assert_eq!(buf[..32], Sha3_256::digest(&msg));
+        assert_eq!(buf[32..], msg[32..]);
+
+        // Partial overlaps: output inside the input, and output covering the input's head.
+        let buf = in_place(&msg, |p| unsafe {
+            quantaegis_sha3_512(p, 200, p.add(100), 64)
+        });
+        assert_eq!(buf[100..164], Sha3_512::digest(&msg));
+        let buf = in_place(&msg, |p| unsafe {
+            quantaegis_sha3_256(p.add(16), 100, p, 32)
+        });
+        assert_eq!(buf[..32], Sha3_256::digest(&msg[16..116]));
+
+        // SHAKE: output longer than the input it overwrites, and a partial overlap.
+        let buf = in_place(&msg, |p| unsafe { quantaegis_shake128(p, 50, p, 200) });
+        let mut expected = [0u8; 200];
+        Shake128::xof(&msg[..50], &mut expected);
+        assert_eq!(buf, expected);
+        let buf = in_place(&msg, |p| unsafe {
+            quantaegis_shake256(p.add(100), 100, p.add(50), 150)
+        });
+        let mut expected = [0u8; 150];
+        Shake256::xof(&msg[100..], &mut expected);
+        assert_eq!(buf[50..], expected);
+    }
+
+    #[test]
+    fn ffi_rejects_lengths_above_isize_max_before_building_slices() {
+        let mut ek = [0u8; ml_kem_768::EK_LEN];
+        let mut dk = [0u8; ml_kem_768::DK_LEN];
+        let sk = [0u8; ml_dsa_44::SK_LEN];
+        let mut sig = [0u8; ml_dsa_44::SIG_LEN];
+        let mut out = [0xAAu8; 64];
+        let msg = [0u8; 32];
+        let null = ptr::null();
+        for len in [MAX_SLICE_LEN + 1, usize::MAX] {
+            unsafe {
+                // Variable-length inputs (keys, messages, hash input).
+                assert_eq!(
+                    quantaegis_ml_kem_768_validate_ek(ek.as_ptr(), len),
+                    INVALID_LENGTH
+                );
+                assert_eq!(
+                    quantaegis_ml_dsa_44_sign(
+                        sk.as_ptr(),
+                        len,
+                        null,
+                        0,
+                        null,
+                        0,
+                        sig.as_mut_ptr(),
+                        sig.len()
+                    ),
+                    INVALID_LENGTH
+                );
+                assert_eq!(
+                    quantaegis_ml_dsa_44_sign(
+                        sk.as_ptr(),
+                        sk.len(),
+                        msg.as_ptr(),
+                        len,
+                        null,
+                        0,
+                        sig.as_mut_ptr(),
+                        sig.len()
+                    ),
+                    INVALID_LENGTH
+                );
+                assert_eq!(
+                    quantaegis_sha3_256(msg.as_ptr(), len, out.as_mut_ptr(), 32),
+                    INVALID_LENGTH
+                );
+                // Variable-length output.
+                assert_eq!(
+                    quantaegis_shake128(msg.as_ptr(), 32, out.as_mut_ptr(), len),
+                    INVALID_LENGTH
+                );
+                // Fixed-size input and output.
+                assert_eq!(
+                    quantaegis_ml_kem_768_keygen_derand(
+                        msg.as_ptr(),
+                        len,
+                        msg.as_ptr(),
+                        32,
+                        ek.as_mut_ptr(),
+                        ek.len(),
+                        dk.as_mut_ptr(),
+                        dk.len()
+                    ),
+                    INVALID_LENGTH
+                );
+                assert_eq!(
+                    quantaegis_ml_kem_768_keygen(ek.as_mut_ptr(), len, dk.as_mut_ptr(), dk.len()),
+                    INVALID_LENGTH
+                );
+                // `quantaegis_zeroize` has no status code and ignores impossible lengths.
+                quantaegis_zeroize(out.as_mut_ptr(), len);
+            }
+        }
+        assert_eq!(out, [0xAAu8; 64]);
+        assert_eq!(
+            unsafe { core::ffi::CStr::from_ptr(quantaegis_status_message(OVERLAP)) }.to_bytes(),
+            b"overlapping input/output buffers"
+        );
     }
 }
