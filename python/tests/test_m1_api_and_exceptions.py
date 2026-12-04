@@ -258,9 +258,11 @@ def test_agile_signature_cross_family_keyring_rotation() -> None:
 
 
 def test_rfc9935_rfc9881_rfc9909_der_codecs() -> None:
+    from quantaegis import hazmat
+
     # RFC 9935 ML-KEM-768 SPKI & PKCS#8 DER
     d, z = bytes([0x11] * 32), bytes([0x22] * 32)
-    ek, dk = MlKem768.keygen_derand(d, z)
+    ek, dk = hazmat.MlKem768.keygen_derand(d, z)
     spki_der = ml_kem_public_to_spki_der("ml-kem-768", ek)
     alg, decoded_ek = ml_kem_public_from_spki_der(
         spki_der, policy=SecurityPolicy.CRYPTREC_CATEGORY3_PLUS

@@ -12,12 +12,7 @@ no-default-features = false
 
 [advisories]
 yanked = "deny"
-ignore = [
-    # Review by 2027-03-31 (or earlier if a dalek release fixes it): re-check whether the advisory
-    # still applies and whether a curve25519-dalek / x25519-dalek / ed25519-dalek update removes the
-    # need for this entry. Track the review in an issue and link it here.
-    { id = "RUSTSEC-2026-0620", reason = "Affects only curve25519-dalek AVX-512 backend on nightly; QuantAegis builds exclusively on stable Rust (per advisory workaround) until dalek v3 migration" },
-]
+ignore = []
 
 [licenses]
 confidence-threshold = 0.8
@@ -47,15 +42,10 @@ deny = [
     { crate = "openssl", reason = "Pure-Rust PQC workspace forbids OpenSSL native linkage" },
 ]
 
-# Known unavoidable transitive multi-version pairs in Layer 2/3 ecosystem crates:
-# - getrandom 0.2 vs getrandom 0.4 (workspace crates): rand_core 0.6 is shared by x25519-dalek 2.0
-#   and crypto-common 0.1, but its optional `getrandom` dependency is enabled only through
-#   aes-gcm / chacha20poly1305 default features (`getrandom` -> aead -> crypto-common -> rand_core).
-#   Verify with `cargo tree -e features,normal -i getrandom@0.2`.
-# - syn 2.x (via zeroize_derive / curve25519-dalek-derive) vs syn 3.x (via pyo3 0.30)
+# Known unavoidable transitive multi-version pair in Layer 2/3 proc-macro crates:
+# - syn 2.x (via curve25519-dalek-derive) vs syn 3.x (via pyo3 0.30)
 skip = [
-    { crate = "getrandom@0.2", reason = "Enabled via aes-gcm / chacha20poly1305 default `getrandom` feature (aead -> crypto-common -> rand_core 0.6)" },
-    { crate = "syn@2", reason = "Transitive proc-macro dependency of zeroize_derive / curve25519-dalek-derive" },
+    { crate = "syn@2", reason = "Transitive proc-macro dependency of curve25519-dalek-derive" },
 ]
 
 [sources]

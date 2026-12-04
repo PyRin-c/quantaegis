@@ -53,15 +53,30 @@ def _find_shared_lib() -> Path:
     pytest.skip(msg)
 
 
-def _header_to_cdef(header_text: str) -> str:
-    """Strips preprocessor directives and C++ extern guards so cffi can parse `quantaegis.h` verbatim."""
+def _header_to_cdef(header_text: str, *, include_hazmat: bool = True) -> str:
+    """Strips preprocessor directives and C++ extern guards so cffi can parse `quantaegis.h` verbatim.
+
+    Honors `#ifdef QUANTAEGIS_HAZMAT` / `#endif` blocks so tests can verify both the default
+    safe-only header surface and the opt-in hazmat surface.
+    """
     # Remove block comments
     cleaned = re.sub(r"/\*.*?\*/", "", header_text, flags=re.DOTALL)
     lines: list[str] = []
     skip_extern_close = False
+    hazmat_depth = 0
     for raw_line in cleaned.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
+            continue
+        if line.startswith("#ifdef QUANTAEGIS_HAZMAT"):
+            hazmat_depth += 1
+            continue
+        if line.startswith("#endif") and hazmat_depth > 0:
+            hazmat_depth -= 1
+            continue
+        if line.startswith("#"):
+            continue
+        if hazmat_depth > 0 and not include_hazmat:
             continue
         if line == 'extern "C" {':
             skip_extern_close = True
@@ -70,7 +85,29 @@ def _header_to_cdef(header_text: str) -> str:
             skip_extern_close = False
             continue
         lines.append(line)
+    assert hazmat_depth == 0, "unbalanced #ifdef QUANTAEGIS_HAZMAT in quantaegis.h"
     return "\n".join(lines)
+
+
+def test_c_abi_header_gates_derand_behind_quant_aegis_hazmat() -> None:
+    header_text = HEADER_PATH.read_text(encoding="utf-8")
+    safe_cdef = _header_to_cdef(header_text, include_hazmat=False)
+    hazmat_cdef = _header_to_cdef(header_text, include_hazmat=True)
+    for fn_name in (
+        "quantaegis_ml_kem_512_keygen_derand",
+        "quantaegis_ml_kem_512_encaps_derand",
+        "quantaegis_ml_kem_768_keygen_derand",
+        "quantaegis_ml_kem_768_encaps_derand",
+        "quantaegis_ml_kem_1024_keygen_derand",
+        "quantaegis_ml_kem_1024_encaps_derand",
+        "quantaegis_xwing_keygen_derand",
+        "quantaegis_xwing_encaps_derand",
+    ):
+        assert fn_name not in safe_cdef, f"{fn_name} leaked into default quantaegis.h surface"
+        assert fn_name in hazmat_cdef, f"{fn_name} missing under QUANTAEGIS_HAZMAT"
+    # Verify safe-only header parses cleanly with cffi
+    safe_ffi = FFI()
+    safe_ffi.cdef(safe_cdef)
 
 
 @pytest.fixture(scope="module")

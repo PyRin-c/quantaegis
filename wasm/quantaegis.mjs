@@ -1,10 +1,10 @@
 /**
  * Zero-dependency WebAssembly ESM wrapper for `quantaegis-wasm` (Browser / Node.js / Cloudflare Workers).
  *
- * Uses standard WebCrypto (`globalThis.crypto.getRandomValues`) for CSPRNG entropy and
- * explicitly zeroizes every secret buffer this wrapper allocates in WASM linear memory before
- * freeing it, on success and on every error path. Copies that the compiled Rust code leaves on
- * its own stack (also inside linear memory) are outside this wrapper's control and are not wiped.
+ * Uses standard WebCrypto (`globalThis.crypto.getRandomValues`) for CSPRNG entropy, explicitly
+ * zeroizes every secret buffer this wrapper allocates in WASM linear memory before freeing it
+ * (on success and on every error path), and scrubs the WASM shadow stack (`quantaegis_wasm_scrub_stack`)
+ * on every secret-handling exit path so transient Rust stack copies do not linger in linear memory.
  */
 
 export class QuantAegisWasmError extends Error {
@@ -121,6 +121,12 @@ export async function initQuantAegisWasm(wasmSource) {
     if (ptr !== 0 && len > 0) exp.quantaegis_wasm_zeroize_free(ptr, len);
   }
 
+  function scrubStack() {
+    if (typeof exp.quantaegis_wasm_scrub_stack === "function") {
+      exp.quantaegis_wasm_scrub_stack();
+    }
+  }
+
   function makeMlKem(prefix, ekLen, dkLen, ctLen) {
     return Object.freeze({
       EK_LEN: ekLen,
@@ -138,6 +144,7 @@ export async function initQuantAegisWasm(wasmSource) {
         } finally {
           freePublic(ekPtr, ekLen);
           freeSecret(dkPtr, dkLen);
+          scrubStack();
         }
       },
       encaps(ek) {
@@ -158,6 +165,7 @@ export async function initQuantAegisWasm(wasmSource) {
           freePublic(ekPtr, ekBytes.length);
           freePublic(ctPtr, ctLen);
           freeSecret(ssPtr, 32);
+          scrubStack();
         }
       },
       decaps(dk, ct) {
@@ -179,6 +187,7 @@ export async function initQuantAegisWasm(wasmSource) {
           freeSecret(dkPtr, dkBytes.length);
           freePublic(ctPtr, ctBytes.length);
           freeSecret(ssPtr, 32);
+          scrubStack();
         }
       },
     });
@@ -201,6 +210,7 @@ export async function initQuantAegisWasm(wasmSource) {
         } finally {
           freePublic(pkPtr, pkLen);
           freeSecret(skPtr, skLen);
+          scrubStack();
         }
       },
       sign(sk, msg, ctx = new Uint8Array(0)) {
@@ -228,6 +238,7 @@ export async function initQuantAegisWasm(wasmSource) {
           freePublic(msgPtr, msgBytes.length);
           freePublic(ctxPtr, ctxBytes.length);
           freePublic(sigPtr, sigLen);
+          scrubStack();
         }
       },
       signDeterministic(sk, msg, ctx = new Uint8Array(0)) {
@@ -255,6 +266,7 @@ export async function initQuantAegisWasm(wasmSource) {
           freePublic(msgPtr, msgBytes.length);
           freePublic(ctxPtr, ctxBytes.length);
           freePublic(sigPtr, sigLen);
+          scrubStack();
         }
       },
       verify(pk, msg, sig, ctx = new Uint8Array(0)) {
@@ -306,6 +318,7 @@ export async function initQuantAegisWasm(wasmSource) {
           freeSecret(seedPtr, seedBytes.length);
           freePublic(pkPtr, pkLen);
           freeSecret(skPtr, skLen);
+          scrubStack();
         }
       };
     }
@@ -313,53 +326,60 @@ export async function initQuantAegisWasm(wasmSource) {
     return Object.freeze(api);
   }
 
-  const XWing = Object.freeze({
-    ...makeMlKem("quantaegis_wasm_xwing", 1216, 32, 1120),
-    ENCAPS_SEED_LEN: 64,
-    keygenDerand(skSeed) {
-      const s = asBytes(skSeed, "skSeed");
-      let sPtr = 0;
-      let ekPtr = 0;
-      let dkPtr = 0;
-      try {
-        sPtr = writeBytes(s, freeSecret);
-        ekPtr = allocBytes(1216);
-        dkPtr = allocBytes(32);
-        checkStatus(
-          exp.quantaegis_wasm_xwing_keygen_derand(sPtr, s.length, ekPtr, 1216, dkPtr, 32),
-          "XWing.keygenDerand",
-        );
-        return { ek: readCopy(ekPtr, 1216), dk: readCopy(dkPtr, 32) };
-      } finally {
-        freeSecret(sPtr, s.length);
-        freePublic(ekPtr, 1216);
-        freeSecret(dkPtr, 32);
-      }
-    },
-    encapsDerand(ek, eseed) {
-      const ekBytes = asBytes(ek, "ek");
-      const es = asBytes(eseed, "eseed");
-      let ekPtr = 0;
-      let esPtr = 0;
-      let ctPtr = 0;
-      let ssPtr = 0;
-      try {
-        ekPtr = writeBytes(ekBytes, freePublic);
-        esPtr = writeBytes(es, freeSecret);
-        ctPtr = allocBytes(1120);
-        ssPtr = allocBytes(32);
-        checkStatus(
-          exp.quantaegis_wasm_xwing_encaps_derand(ekPtr, ekBytes.length, esPtr, es.length, ctPtr, 1120, ssPtr, 32),
-          "XWing.encapsDerand",
-        );
-        return { ct: readCopy(ctPtr, 1120), sharedSecret: readCopy(ssPtr, 32) };
-      } finally {
-        freePublic(ekPtr, ekBytes.length);
-        freeSecret(esPtr, es.length);
-        freePublic(ctPtr, 1120);
-        freeSecret(ssPtr, 32);
-      }
-    },
+  const XWing = makeMlKem("quantaegis_wasm_xwing", 1216, 32, 1120);
+
+  const hazmat = Object.freeze({
+    XWing: Object.freeze({
+      ENCAPS_SEED_LEN: 64,
+      keygenDerand(skSeed) {
+        const s = asBytes(skSeed, "skSeed");
+        let sPtr = 0;
+        let ekPtr = 0;
+        let dkPtr = 0;
+        try {
+          sPtr = writeBytes(s, freeSecret);
+          ekPtr = allocBytes(1216);
+          dkPtr = allocBytes(32);
+          checkStatus(
+            exp.quantaegis_wasm_xwing_keygen_derand(sPtr, s.length, ekPtr, 1216, dkPtr, 32),
+            "hazmat.XWing.keygenDerand",
+          );
+          return { ek: readCopy(ekPtr, 1216), dk: readCopy(dkPtr, 32) };
+        } finally {
+          freeSecret(sPtr, s.length);
+          freePublic(ekPtr, 1216);
+          freeSecret(dkPtr, 32);
+          scrubStack();
+        }
+      },
+      encapsDerand(ek, eseed) {
+        const ekBytes = asBytes(ek, "ek");
+        const es = asBytes(eseed, "eseed");
+        let ekPtr = 0;
+        let esPtr = 0;
+        let ctPtr = 0;
+        let ssPtr = 0;
+        try {
+          ekPtr = writeBytes(ekBytes, freePublic);
+          esPtr = writeBytes(es, freeSecret);
+          ctPtr = allocBytes(1120);
+          ssPtr = allocBytes(32);
+          checkStatus(
+            exp.quantaegis_wasm_xwing_encaps_derand(
+              ekPtr, ekBytes.length, esPtr, es.length, ctPtr, 1120, ssPtr, 32,
+            ),
+            "hazmat.XWing.encapsDerand",
+          );
+          return { ct: readCopy(ctPtr, 1120), sharedSecret: readCopy(ssPtr, 32) };
+        } finally {
+          freePublic(ekPtr, ekBytes.length);
+          freeSecret(esPtr, es.length);
+          freePublic(ctPtr, 1120);
+          freeSecret(ssPtr, 32);
+          scrubStack();
+        }
+      },
+    }),
   });
 
   return Object.freeze({
@@ -406,5 +426,6 @@ export async function initQuantAegisWasm(wasmSource) {
     SlhDsaShake128f: makeSig("quantaegis_wasm_slh_dsa_shake_128f", 32, 64, 17088, null),
     SlhDsaShake192f: makeSig("quantaegis_wasm_slh_dsa_shake_192f", 48, 96, 35664, null),
     SlhDsaShake256f: makeSig("quantaegis_wasm_slh_dsa_shake_256f", 64, 128, 49856, null),
+    hazmat,
   });
 }

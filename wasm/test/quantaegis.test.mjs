@@ -47,14 +47,18 @@ test("WASM FIPS 203 ML-KEM-512 / 768 / 1024 roundtrip & implicit rejection", () 
 });
 
 test("WASM CFRG X-Wing roundtrip & Go-verified KAT", () => {
+  assert.equal("keygenDerand" in qa.XWing, false);
+  assert.equal("encapsDerand" in qa.XWing, false);
+  assert.equal(qa.hazmat.XWing.ENCAPS_SEED_LEN, 64);
+
   const { ek, dk } = qa.XWing.keygen();
   const { ct, sharedSecret } = qa.XWing.encaps(ek);
   assert.deepEqual(qa.XWing.decaps(dk, ct), sharedSecret);
 
   const skSeed = new Uint8Array(32).fill(0x7f);
   const eseed = new Uint8Array(64).fill(0x3e);
-  const katKeys = qa.XWing.keygenDerand(skSeed);
-  const katEnc = qa.XWing.encapsDerand(katKeys.ek, eseed);
+  const katKeys = qa.hazmat.XWing.keygenDerand(skSeed);
+  const katEnc = qa.hazmat.XWing.encapsDerand(katKeys.ek, eseed);
   assert.equal(
     toHex(katEnc.sharedSecret),
     "619ad73cda73270d9444e15f2f1b433aad8c08f18507a7511ce64406226a3f09",
@@ -268,10 +272,10 @@ test("WASM glue releases every region exactly once when an allocation fails", as
   }
   const skSeed = new Uint8Array(32).fill(0x7f);
   const eseed = new Uint8Array(64).fill(0x3e);
-  const xwingEk = qa.XWing.keygenDerand(skSeed).ek;
+  const xwingEk = qa.hazmat.XWing.keygenDerand(skSeed).ek;
   scenarios.push(
-    ["XWing.keygenDerand", (q) => q.XWing.keygenDerand(skSeed), [S, P, S]],
-    ["XWing.encapsDerand", (q) => q.XWing.encapsDerand(xwingEk, eseed), [P, S, P, S]],
+    ["hazmat.XWing.keygenDerand", (q) => q.hazmat.XWing.keygenDerand(skSeed), [S, P, S]],
+    ["hazmat.XWing.encapsDerand", (q) => q.hazmat.XWing.encapsDerand(xwingEk, eseed), [P, S, P, S]],
   );
   for (const name of [
     "MlDsa44",
@@ -389,4 +393,61 @@ test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", as
   const rngPtr = HIGH + 32 * 1024;
   assert.equal(imports.env.quantaegis_host_random_bytes(rngPtr | 0, 64), 0);
   assert.ok(mem.subarray(rngPtr, rngPtr + 64).some((b) => b !== 0));
+});
+
+test("WASM glue leaves zero secret-key residue anywhere in linear memory (heap + shadow stack)", async () => {
+  // Instantiate a fresh WASM module so we have direct read access to its entire linear memory.
+  let rawMemory = null;
+  const origInstantiate = WebAssembly.instantiate;
+  let capturedGlue = null;
+  WebAssembly.instantiate = async (src, imports) => {
+    const res = await origInstantiate(src, imports);
+    const instance = res instanceof WebAssembly.Instance ? res : res.instance;
+    rawMemory = instance.exports.memory;
+    return res;
+  };
+  try {
+    capturedGlue = await initQuantAegisWasm(wasmBytes);
+  } finally {
+    WebAssembly.instantiate = origInstantiate;
+  }
+
+  function countSliceInLinearMemory(needle) {
+    const mem = new Uint8Array(rawMemory.buffer);
+    let count = 0;
+    outer: for (let i = 0; i <= mem.length - needle.length; i++) {
+      for (let j = 0; j < needle.length; j++) {
+        if (mem[i + j] !== needle[j]) continue outer;
+      }
+      count++;
+    }
+    return count;
+  }
+
+  // ML-KEM-768 keygen + encaps + decaps
+  const kem = capturedGlue.MlKem768.keygen();
+  const kemEnc = capturedGlue.MlKem768.encaps(kem.ek);
+  const kemSs = capturedGlue.MlKem768.decaps(kem.dk, kemEnc.ct);
+  assert.equal(countSliceInLinearMemory(kem.dk.subarray(0, 32)), 0, "ML-KEM-768 s_hat leaked in WASM linear memory");
+  assert.equal(countSliceInLinearMemory(kem.dk.subarray(2368, 2400)), 0, "ML-KEM-768 z leaked in WASM linear memory");
+  assert.equal(countSliceInLinearMemory(kemSs), 0, "ML-KEM-768 shared secret leaked in WASM linear memory");
+
+  // X-Wing keygen + encaps + decaps
+  const xw = capturedGlue.XWing.keygen();
+  const xwEnc = capturedGlue.XWing.encaps(xw.ek);
+  const xwSs = capturedGlue.XWing.decaps(xw.dk, xwEnc.ct);
+  assert.equal(countSliceInLinearMemory(xw.dk), 0, "X-Wing dk leaked in WASM linear memory");
+  assert.equal(countSliceInLinearMemory(xwSs), 0, "X-Wing shared secret leaked in WASM linear memory");
+
+  // ML-DSA-87 (deepest shadow-stack frame: ~80.6 KiB) keygen + sign
+  const dsa87 = capturedGlue.MlDsa87.keygen();
+  capturedGlue.MlDsa87.sign(dsa87.sk, "zero-residue-test-payload", "ctx");
+  assert.equal(countSliceInLinearMemory(dsa87.sk.subarray(32, 64)), 0, "ML-DSA-87 secret K leaked in WASM linear memory");
+  assert.equal(countSliceInLinearMemory(dsa87.sk.subarray(128, 160)), 0, "ML-DSA-87 s1 leaked in WASM linear memory");
+
+  // Composite MLDSA65-Ed25519 keygen + sign
+  const comp = capturedGlue.MlDsa65Ed25519.keygen();
+  capturedGlue.MlDsa65Ed25519.sign(comp.sk, "zero-residue-composite", "ctx");
+  assert.equal(countSliceInLinearMemory(comp.sk.subarray(0, 32)), 0, "Composite ML-DSA seed leaked in WASM linear memory");
+  assert.equal(countSliceInLinearMemory(comp.sk.subarray(32, 64)), 0, "Composite Ed25519 seed leaked in WASM linear memory");
 });

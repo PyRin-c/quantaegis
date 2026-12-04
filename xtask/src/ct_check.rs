@@ -7,10 +7,11 @@
 //! - An experiment fails if the uncropped (full-sample) Welch t-statistic or any of the
 //!   percentile-cropped t-statistics reaches the threshold, so a leak concentrated in the slowest
 //!   few percent of one class cannot be cropped away.
-//! - Three experiments are timed: ML-KEM-768 decapsulation of a valid versus a tampered
-//!   ciphertext, ML-KEM-768 decapsulation under two secret vectors that share one public key and
-//!   ciphertext, and the `quantaegis-core` `ct_eq_slice` / `ct_select_array` primitives. Nothing
-//!   else (ML-KEM-512/1024, ML-DSA, SLH-DSA, the hybrids) is covered.
+//! - Covers all three FIPS 203 ML-KEM parameter sets (`512`, `768`, `1024`: valid vs tampered
+//!   implicit rejection, and same public key with different secret vectors), `X-Wing` decapsulation
+//!   (valid vs tampered ML-KEM component, and valid vs all-zero X25519 ephemeral point),
+//!   `SLH-DSA-SHAKE-128f` signing under two distinct secret keys with freshly randomized messages,
+//!   and the `quantaegis-core` `ct_eq_slice` / `ct_select_array` primitives.
 //!
 //! Shared CI runners are noisy: run this as a scheduled job and keep its output as an artifact
 //! rather than gating pull requests on it.
@@ -22,7 +23,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use quantaegis_core::ct::{ct_eq_slice, ct_select_array};
-use quantaegis_ml_kem::ml_kem_768;
+use quantaegis_hybrid::xwing;
+use quantaegis_ml_kem::{ml_kem_512, ml_kem_768, ml_kem_1024};
+use quantaegis_slh_dsa::slh_dsa_shake_128f;
 
 /// Standard `dudect` threshold (`|t| < 4.5` indicates no statistically significant timing leak).
 const DUDECT_THRESHOLD: f64 = 4.5;
@@ -39,9 +42,9 @@ const MIN_SAMPLES_PER_CLASS: usize = 100;
 /// Percentiles of the combined distribution used as crop thresholds.
 const CROP_PERCENTILES: [usize; 4] = [50, 75, 90, 95];
 
-/// Length of the secret vector `s_hat` at the start of an ML-KEM-768 decapsulation key
-/// (FIPS 203: `384 * k` bytes, `k = 3`).
-const S_HAT_LEN: usize = 384 * 3;
+/// Maximum per-class samples for the slower SLH-DSA-SHAKE-128f experiment (~2 ms per sign)
+/// so the full scheduled suite completes within a few minutes even at 100,000 base samples.
+const MAX_SLH_DSA_SAMPLES: usize = 500;
 
 /// Minimum samples per class remaining after a crop for its t-statistic to be considered.
 const MIN_CROPPED_SAMPLES: usize = 50;
@@ -282,83 +285,183 @@ where
     Ok(())
 }
 
+macro_rules! run_ml_kem_ct_pair {
+    ($label:literal, $mod_path:ident, $k:expr, $samples:expr, $batch:expr) => {{
+        const S_HAT_LEN: usize = 384 * $k;
+
+        // Valid ciphertext vs 1-bit tampered implicit rejection
+        let d_fix = [0x42u8; 32];
+        let z_fix = [0x99u8; 32];
+        let m_fix = [0x77u8; 32];
+        let (ek, dk) = $mod_path::hazmat::keygen_internal(&d_fix, &z_fix);
+        let (valid_ct, _ss) = $mod_path::hazmat::encaps_internal(&ek, &m_fix);
+        let mut bad_bytes = *valid_ct.as_bytes();
+        bad_bytes[0] ^= 0x01;
+        let tampered_ct =
+            $mod_path::Ciphertext::from_bytes(&bad_bytes).map_err(|e| e.to_string())?;
+
+        let mut active_ct = valid_ct.clone();
+        run_dudect_experiment(
+            concat!($label, " Decaps (valid vs implicit-rejection)"),
+            $samples,
+            &mut active_ct,
+            |ct_slot, class| {
+                *ct_slot = if class == 0 {
+                    valid_ct.clone()
+                } else {
+                    tampered_ct.clone()
+                };
+            },
+            |ct_slot| {
+                for _ in 0..$batch {
+                    let ss = $mod_path::hazmat::decaps_internal(black_box(&dk), black_box(ct_slot));
+                    black_box(ss);
+                }
+            },
+        )?;
+
+        // Same public key & ciphertext (identical `rho`), different secret vector `s_hat`
+        let (ek_a, dk_a) = $mod_path::hazmat::keygen_internal(&[0u8; 32], &[0u8; 32]);
+        let (_, dk_b) = $mod_path::hazmat::keygen_internal(&[0xA5u8; 32], &[0x5Au8; 32]);
+        let (ct_a, _) = $mod_path::hazmat::encaps_internal(&ek_a, &[0xF0u8; 32]);
+        let mut other_secret = *dk_a.expose_bytes();
+        other_secret[..S_HAT_LEN].copy_from_slice(&dk_b.expose_bytes()[..S_HAT_LEN]);
+        let dk_other =
+            $mod_path::DecapsulationKey::from_bytes(&other_secret).map_err(|e| e.to_string())?;
+
+        let mut exp2_dk = $mod_path::DecapsulationKey::from_bytes(dk_a.expose_bytes())
+            .map_err(|e| e.to_string())?;
+        run_dudect_experiment(
+            concat!($label, " Decaps (same public key, different secret vector)"),
+            $samples,
+            &mut exp2_dk,
+            |dk_slot, class| {
+                let src = if class == 0 { &dk_a } else { &dk_other };
+                if let Ok(parsed) = $mod_path::DecapsulationKey::from_bytes(src.expose_bytes()) {
+                    *dk_slot = parsed;
+                }
+            },
+            |dk_slot| {
+                for _ in 0..$batch {
+                    let ss =
+                        $mod_path::hazmat::decaps_internal(black_box(dk_slot), black_box(&ct_a));
+                    black_box(ss);
+                }
+            },
+        )?;
+    }};
+}
+
+struct SlhState {
+    sk: slh_dsa_shake_128f::SigningKey,
+    msg: [u8; 32],
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run() -> Result<(), String> {
     const DECAPS_BATCH: usize = 8;
+    const DECAPS_1024_BATCH: usize = 4;
+    const XWING_BATCH: usize = 2;
     const CT_BATCH: usize = 512;
 
     println!("=== [CT Check] Statistical Constant-Time Timing Check (dudect Welch t-test) ===");
     let samples = samples_per_class()?;
     println!("  [INFO] {samples} samples per class (override with {SAMPLES_ENV}=<n>)");
 
-    // Experiment 1: ML-KEM-768 Decaps (Valid ciphertext vs 1-bit tampered implicit rejection)
-    let d_fix = [0x42u8; 32];
-    let z_fix = [0x99u8; 32];
-    let m_fix = [0x77u8; 32];
-    let (ek, dk) = ml_kem_768::hazmat::keygen_internal(&d_fix, &z_fix);
-    let (valid_ct, _ss) = ml_kem_768::hazmat::encaps_internal(&ek, &m_fix);
-    let mut bad_bytes = *valid_ct.as_bytes();
-    bad_bytes[0] ^= 0x01;
-    let tampered_ct = ml_kem_768::Ciphertext::from_bytes(&bad_bytes).map_err(|e| e.to_string())?;
+    // Experiments 1–6: FIPS 203 ML-KEM-512, ML-KEM-768, and ML-KEM-1024
+    run_ml_kem_ct_pair!("ML-KEM-512", ml_kem_512, 2, samples, DECAPS_BATCH);
+    run_ml_kem_ct_pair!("ML-KEM-768", ml_kem_768, 3, samples, DECAPS_BATCH);
+    run_ml_kem_ct_pair!("ML-KEM-1024", ml_kem_1024, 4, samples, DECAPS_1024_BATCH);
 
-    let mut active_ct = valid_ct.clone();
+    // Experiments 7–8: CFRG X-Wing Decaps (same dk/rho -> ML-KEM tampered & all-zero X25519 point)
+    let (xwing_encap_key, xwing_decap_key) = xwing::hazmat::keygen_derand(&[0x7Fu8; 32]);
+    let (xw_valid_ct, _) =
+        xwing::hazmat::encaps_derand(&xwing_encap_key, &[0x3Eu8; 64]).map_err(|e| e.to_string())?;
+
+    let mut xw_tampered_mlkem = *xw_valid_ct.as_bytes();
+    xw_tampered_mlkem[0] ^= 0x01;
+    let xw_ct_bad_mlkem =
+        xwing::Ciphertext::from_bytes(&xw_tampered_mlkem).map_err(|e| e.to_string())?;
+    let mut xw_slot = xw_valid_ct.clone();
     run_dudect_experiment(
-        "ML-KEM-768 Decaps (valid vs implicit-rejection)",
+        "X-Wing Decaps (valid vs ML-KEM-tampered implicit-rejection)",
         samples,
-        &mut active_ct,
+        &mut xw_slot,
         |ct_slot, class| {
             *ct_slot = if class == 0 {
-                valid_ct.clone()
+                xw_valid_ct.clone()
             } else {
-                tampered_ct.clone()
+                xw_ct_bad_mlkem.clone()
             };
         },
         |ct_slot| {
-            for _ in 0..DECAPS_BATCH {
-                let ss = ml_kem_768::hazmat::decaps_internal(black_box(&dk), black_box(ct_slot));
-                black_box(ss);
+            for _ in 0..XWING_BATCH {
+                let ss =
+                    xwing::hazmat::decaps_internal(black_box(&xwing_decap_key), black_box(ct_slot));
+                let _ = black_box(ss);
             }
         },
     )?;
 
-    // Experiment 2: ML-KEM-768 Decaps (same public key and ciphertext, different secret vector)
-    //
-    // Two independently generated keys cannot be compared directly: their public seeds `rho`
-    // differ, and expanding the matrix from `rho` is rejection sampling whose number of steps is
-    // specific to each (public) seed. With enough samples a t-test detects that public,
-    // key-specific cost and fails without any secret-dependent leak. To isolate the secret, both
-    // classes use the encapsulation key, `H(ek)`, `z` and ciphertext of key A. Class 1 replaces
-    // only the secret vector `s_hat` (the first `384 * k` bytes of the FIPS 203 decapsulation
-    // key) with the one of key B. It decrypts to a different message and takes the
-    // implicit-rejection path, which experiment 1 covers on its own.
-    let (ek_a, dk_a) = ml_kem_768::hazmat::keygen_internal(&[0u8; 32], &[0u8; 32]);
-    let (_, dk_b) = ml_kem_768::hazmat::keygen_internal(&[0xA5u8; 32], &[0x5Au8; 32]);
-    let (ct_a, _) = ml_kem_768::hazmat::encaps_internal(&ek_a, &[0xF0u8; 32]);
-    let mut other_secret = *dk_a.expose_bytes();
-    other_secret[..S_HAT_LEN].copy_from_slice(&dk_b.expose_bytes()[..S_HAT_LEN]);
-    let dk_other =
-        ml_kem_768::DecapsulationKey::from_bytes(&other_secret).map_err(|e| e.to_string())?;
-
-    let mut exp2_dk =
-        ml_kem_768::DecapsulationKey::from_bytes(dk_a.expose_bytes()).map_err(|e| e.to_string())?;
+    let mut xw_zero_x25519 = *xw_valid_ct.as_bytes();
+    xw_zero_x25519[ml_kem_768::CT_LEN..].fill(0);
+    let xw_ct_zero_x = xwing::Ciphertext::from_bytes(&xw_zero_x25519).map_err(|e| e.to_string())?;
     run_dudect_experiment(
-        "ML-KEM-768 Decaps (same public key, different secret vector)",
+        "X-Wing Decaps (valid vs all-zero X25519 ephemeral point)",
         samples,
-        &mut exp2_dk,
-        |dk_slot, class| {
-            let src = if class == 0 { &dk_a } else { &dk_other };
-            if let Ok(parsed) = ml_kem_768::DecapsulationKey::from_bytes(src.expose_bytes()) {
-                *dk_slot = parsed;
-            }
+        &mut xw_slot,
+        |ct_slot, class| {
+            *ct_slot = if class == 0 {
+                xw_valid_ct.clone()
+            } else {
+                xw_ct_zero_x.clone()
+            };
         },
-        |dk_slot| {
-            for _ in 0..DECAPS_BATCH {
-                let ss = ml_kem_768::hazmat::decaps_internal(black_box(dk_slot), black_box(&ct_a));
-                black_box(ss);
+        |ct_slot| {
+            for _ in 0..XWING_BATCH {
+                let ss =
+                    xwing::hazmat::decaps_internal(black_box(&xwing_decap_key), black_box(ct_slot));
+                let _ = black_box(ss);
             }
         },
     )?;
 
-    // Experiment 3: quantaegis-core ct_eq_slice + ct_select_array (equal 1088B vs first-byte mismatch)
+    // Experiment 9: FIPS 205 SLH-DSA-SHAKE-128f Sign (different secret keys, randomized messages)
+    //
+    // Each measurement uses a fresh random 32-byte message so public WOTS+ base-16 digest sums
+    // follow the identical distribution across both classes while isolating `SK.seed`/`SK.prf`.
+    let (_, slh_sk_a) =
+        slh_dsa_shake_128f::hazmat::keygen_internal(&[0x11u8; 16], &[0x22u8; 16], &[0x33u8; 16]);
+    let (_, slh_sk_b) =
+        slh_dsa_shake_128f::hazmat::keygen_internal(&[0xAAu8; 16], &[0xBBu8; 16], &[0x33u8; 16]);
+    let slh_samples = samples.min(MAX_SLH_DSA_SAMPLES);
+    let mut slh_state = SlhState {
+        sk: slh_dsa_shake_128f::SigningKey::from_bytes(slh_sk_a.expose_bytes())
+            .map_err(|e| e.to_string())?,
+        msg: [0u8; 32],
+    };
+    run_dudect_experiment(
+        "SLH-DSA-SHAKE-128f Sign (two secret keys, randomized 32B messages)",
+        slh_samples,
+        &mut slh_state,
+        |st, class| {
+            let src = if class == 0 { &slh_sk_a } else { &slh_sk_b };
+            if let Ok(parsed) = slh_dsa_shake_128f::SigningKey::from_bytes(src.expose_bytes()) {
+                st.sk = parsed;
+            }
+            let _ = getrandom::fill(&mut st.msg);
+        },
+        |st| {
+            let sig = slh_dsa_shake_128f::hazmat::sign_internal(
+                black_box(&st.sk),
+                black_box(&st.msg),
+                None,
+            );
+            black_box(sig);
+        },
+    )?;
+
+    // Experiment 10: quantaegis-core ct_eq_slice + ct_select_array (equal 1088B vs first-byte mismatch)
     // Uses a single shared `b_buf` mutated before timing so address/cache alignment is identical.
     let a = [0x5Au8; 1088];
     let mut b_buf = [0x5Au8; 1088];

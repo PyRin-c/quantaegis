@@ -160,7 +160,19 @@ macro_rules! define_ml_dsa_variant {
 
                 /// Verifies `sig` against a precomputed 64-byte External-mu representative `mu`.
                 pub fn verify_mu(&self, mu: &[u8; MU_LEN], sig: &Signature) -> Result<()> {
-                    hazmat::verify_mu_internal(self, mu, sig)
+                    crate::mldsa::verify_mu_internal::<
+                        { P::K },
+                        { P::L },
+                        { P::TAU },
+                        { P::BETA },
+                        { P::GAMMA1 },
+                        { P::GAMMA2 },
+                        { P::OMEGA },
+                        { P::C_TILDE_LEN },
+                        { P::W1_LEN },
+                        PK_LEN,
+                        SIG_LEN,
+                    >(&self.bytes, mu, &sig.bytes)
                 }
 
                 /// Verifies `sig` over `msg` and domain-separation context `ctx` (`|ctx| <= 255`).
@@ -243,7 +255,7 @@ macro_rules! define_ml_dsa_variant {
                 ) -> Result<Signature> {
                     let mut rnd = [0u8; RND_LEN];
                     rng.try_fill_bytes(&mut rnd)?;
-                    let res = hazmat::sign_mu_internal(self, mu, &rnd);
+                    let res = sign_mu_raw(self, mu, &rnd);
                     rnd.zeroize();
                     res
                 }
@@ -251,7 +263,7 @@ macro_rules! define_ml_dsa_variant {
                 /// Signs a precomputed 64-byte External-mu `mu` in deterministic mode (`rnd = [0; 32]`).
                 pub fn sign_mu_deterministic(&self, mu: &[u8; MU_LEN]) -> Result<Signature> {
                     let rnd = [0u8; RND_LEN];
-                    hazmat::sign_mu_internal(self, mu, &rnd)
+                    sign_mu_raw(self, mu, &rnd)
                 }
 
                 /// Signs `msg` with context `ctx` using fresh OS/CSPRNG randomness (hedged mode,
@@ -360,25 +372,52 @@ macro_rules! define_ml_dsa_variant {
                 }
             }
 
+            pub(crate) fn keygen_raw(xi: &[u8; SEED_LEN]) -> (VerifyingKey, SigningKey) {
+                let (pk_bytes, mut sk_bytes) = crate::mldsa::keygen_internal::<
+                    { P::K },
+                    { P::L },
+                    { P::ETA },
+                    PK_LEN,
+                    SK_LEN,
+                >(xi);
+                let sk = SigningKey {
+                    bytes: SecretBytes::new(sk_bytes),
+                };
+                sk_bytes.zeroize();
+                (VerifyingKey { bytes: pk_bytes }, sk)
+            }
+
+            pub(crate) fn sign_mu_raw(
+                sk: &SigningKey,
+                mu: &[u8; MU_LEN],
+                rnd: &[u8; RND_LEN],
+            ) -> Result<Signature> {
+                let bytes = crate::mldsa::sign_mu_internal::<
+                    { P::K },
+                    { P::L },
+                    { P::ETA },
+                    { P::TAU },
+                    { P::BETA },
+                    { P::GAMMA1 },
+                    { P::GAMMA2 },
+                    { P::OMEGA },
+                    { P::C_TILDE_LEN },
+                    { P::W1_LEN },
+                    SK_LEN,
+                    SIG_LEN,
+                >(sk.expose_bytes(), mu, rnd)?;
+                Ok(Signature { bytes })
+            }
+
             /// Low-level deterministic and internal FIPS 204 interfaces for KAT testing and
-            /// RFC 9881 External-mu workflows.
+            /// RFC 9881 External-mu workflows (requires Cargo feature `hazmat`).
+            #[cfg(feature = "hazmat")]
             pub mod hazmat {
                 use super::*;
 
                 /// FIPS 204 Algorithm 6: `ML-DSA.KeyGen_internal(xi)`.
                 pub fn keygen_internal(xi: &[u8; SEED_LEN]) -> (VerifyingKey, SigningKey) {
-                    let (pk_bytes, mut sk_bytes) = crate::mldsa::keygen_internal::<
-                        { P::K },
-                        { P::L },
-                        { P::ETA },
-                        PK_LEN,
-                        SK_LEN,
-                    >(xi);
-                    let sk = SigningKey {
-                        bytes: SecretBytes::new(sk_bytes),
-                    };
-                    sk_bytes.zeroize();
-                    (VerifyingKey { bytes: pk_bytes }, sk)
+                    keygen_raw(xi)
                 }
 
                 /// FIPS 204 Algorithm 7: `ML-DSA.Sign_internal(sk, M', rnd)`.
@@ -399,21 +438,7 @@ macro_rules! define_ml_dsa_variant {
                     mu: &[u8; MU_LEN],
                     rnd: &[u8; RND_LEN],
                 ) -> Result<Signature> {
-                    let bytes = crate::mldsa::sign_mu_internal::<
-                        { P::K },
-                        { P::L },
-                        { P::ETA },
-                        { P::TAU },
-                        { P::BETA },
-                        { P::GAMMA1 },
-                        { P::GAMMA2 },
-                        { P::OMEGA },
-                        { P::C_TILDE_LEN },
-                        { P::W1_LEN },
-                        SK_LEN,
-                        SIG_LEN,
-                    >(sk.expose_bytes(), mu, rnd)?;
-                    Ok(Signature { bytes })
+                    sign_mu_raw(sk, mu, rnd)
                 }
 
                 /// FIPS 204 Algorithm 8: `ML-DSA.Verify_internal(pk, M', sigma)`.
@@ -460,7 +485,7 @@ macro_rules! define_ml_dsa_variant {
             pub fn from_seed(
                 seed: &[u8; SEED_LEN],
             ) -> ($mod_name::VerifyingKey, $mod_name::SigningKey) {
-                $mod_name::hazmat::keygen_internal(seed)
+                $mod_name::keygen_raw(seed)
             }
 
             /// Signs `msg` with context `ctx` in deterministic mode (`rnd = [0; 32]`).
@@ -509,7 +534,7 @@ macro_rules! define_ml_dsa_variant {
             ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
                 let mut xi = [0u8; SEED_LEN];
                 rng.try_fill_bytes(&mut xi)?;
-                let pair = $mod_name::hazmat::keygen_internal(&xi);
+                let pair = $mod_name::keygen_raw(&xi);
                 xi.zeroize();
                 Ok(pair)
             }

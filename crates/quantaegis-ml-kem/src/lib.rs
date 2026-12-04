@@ -171,10 +171,10 @@ macro_rules! define_ml_kem_variant {
                     rng.try_fill_bytes(&mut d)?;
                     rng.try_fill_bytes(&mut z)?;
 
-                    let pair = hazmat::keygen_internal(&d, &z);
+                    let (ek, dk) = mlkem_keygen_internal::<$k, $eta1, EK_LEN, DK_LEN>(&d, &z);
                     d.zeroize();
                     z.zeroize();
-                    Ok(pair)
+                    Ok((EncapsulationKey(ek), DecapsulationKey(SecretBytes::new(dk))))
                 }
 
                 /// Encapsulates a shared secret to `ek` (`FIPS 203, Algorithm 20: ML-KEM.Encaps()`).
@@ -185,9 +185,13 @@ macro_rules! define_ml_kem_variant {
                     let mut m = [0u8; SEED_LEN];
                     rng.try_fill_bytes(&mut m)?;
 
-                    let res = hazmat::encaps_internal(ek, &m);
+                    let (ct, ss) =
+                        mlkem_encaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
+                            ek.as_bytes(),
+                            &m,
+                        );
                     m.zeroize();
-                    Ok(res)
+                    Ok((Ciphertext(ct), ss))
                 }
 
                 /// Decapsulates `ct` using `dk` (`FIPS 203, Algorithm 21: ML-KEM.Decaps()`).
@@ -195,14 +199,21 @@ macro_rules! define_ml_kem_variant {
                     dk: &Self::DecapsulationKey,
                     ct: &Self::Ciphertext,
                 ) -> Result<Self::SharedSecret> {
-                    Ok(hazmat::decaps_internal(dk, ct))
+                    Ok(
+                        mlkem_decaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
+                            dk.expose_bytes(),
+                            ct.as_bytes(),
+                        ),
+                    )
                 }
             }
 
             /// Deterministic internal FIPS 203 algorithms (`Section 6`) for ACVP/KAT validation.
             ///
-            /// **Hazardous Materials**: Never pass static, predictable, or reused seeds in
-            /// production. Prefer the randomized [`Kem`] trait methods instead.
+            /// **Hazardous Materials** (requires Cargo feature `hazmat`): Never pass static,
+            /// predictable, or reused seeds in production. Prefer the randomized [`Kem`] trait
+            /// methods instead.
+            #[cfg(feature = "hazmat")]
             pub mod hazmat {
                 use super::*;
 

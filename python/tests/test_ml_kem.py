@@ -7,7 +7,16 @@ import sysconfig
 import pytest
 
 import quantaegis
-from quantaegis import MlDsa65, MlDsa87, MlKem512, MlKem768, MlKem1024, QuantAegisError, XWing
+from quantaegis import (
+    MlDsa65,
+    MlDsa87,
+    MlKem512,
+    MlKem768,
+    MlKem1024,
+    QuantAegisError,
+    XWing,
+    hazmat,
+)
 
 
 @pytest.mark.parametrize(
@@ -45,8 +54,8 @@ def test_ml_kem_implicit_rejection_matches_fips_203() -> None:
     z = b"\x22" * 32
     m = b"\x33" * 32
 
-    ek, dk = MlKem768.keygen_derand(d, z)
-    ct, ss_valid = MlKem768.encaps_derand(ek, m)
+    ek, dk = hazmat.MlKem768.keygen_derand(d, z)
+    ct, ss_valid = hazmat.MlKem768.encaps_derand(ek, m)
     assert MlKem768.decaps(dk, ct) == ss_valid
 
     # Flip 1 bit in ciphertext -> constant-time implicit rejection SHAKE256(z || ct, 32)
@@ -70,7 +79,7 @@ def test_ml_kem_validation_errors_raise_quantaegis_error() -> None:
     with pytest.raises(QuantAegisError):
         MlKem768.decaps(dk, b"\x00" * 10)
     with pytest.raises(QuantAegisError):
-        MlKem768.keygen_derand(b"\x00" * 16, b"\x00" * 32)
+        hazmat.MlKem768.keygen_derand(b"\x00" * 16, b"\x00" * 32)
 
     # FIPS 203 Section 7.2 modulus check: coefficient 0 = 3329 (0x0D01)
     bad_ek = bytearray(ek)
@@ -90,16 +99,16 @@ def test_ml_kem_validation_errors_raise_quantaegis_error() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kem", "expected_hex"),
+    ("kem", "hazmat_kem", "expected_hex"),
     [
-        (MlKem512, "86b1b4703b8ffef6f7f3290c6dbce4ad954498a0673ded401a94828e8c519a59"),
+        (MlKem512, hazmat.MlKem512, "86b1b4703b8ffef6f7f3290c6dbce4ad954498a0673ded401a94828e8c519a59"),
         # Exact match with Go 1.27.4 stdlib crypto/mlkem/mlkem_test.go (n = 100)
-        (MlKem768, "1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415"),
+        (MlKem768, hazmat.MlKem768, "1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415"),
         # Cross-verified against Go 1.27.4 stdlib crypto/mlkem (n = 100)
-        (MlKem1024, "800018fec3e2723f73f1d657fe239b4d5d8782efaade297e8cd448e54cc2ac00"),
+        (MlKem1024, hazmat.MlKem1024, "800018fec3e2723f73f1d657fe239b4d5d8782efaade297e8cd448e54cc2ac00"),
     ],
 )
-def test_fips_203_accumulated_100_via_python(kem, expected_hex: str) -> None:
+def test_fips_203_accumulated_100_via_python(kem, hazmat_kem, expected_hex: str) -> None:
     iterations = 100
     per_iter = 32 + 32 + 32 + kem.CT_LEN
     stream = hashlib.shake_128(b"").digest(iterations * per_iter)
@@ -111,12 +120,12 @@ def test_fips_203_accumulated_100_via_python(kem, expected_hex: str) -> None:
         pos += 32
         z = stream[pos : pos + 32]
         pos += 32
-        ek, dk = kem.keygen_derand(d, z)
+        ek, dk = hazmat_kem.keygen_derand(d, z)
         acc.update(ek)
 
         m = stream[pos : pos + 32]
         pos += 32
-        ct, k = kem.encaps_derand(ek, m)
+        ct, k = hazmat_kem.encaps_derand(ek, m)
         acc.update(ct)
         acc.update(k)
         assert kem.decaps(dk, ct) == k

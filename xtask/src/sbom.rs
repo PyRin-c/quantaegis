@@ -14,10 +14,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quantaegis_sha3::Sha3_256;
+use sha2::{Digest as _, Sha256};
 
 const LAYER1_CRATES: &[&str] = &[
     "quantaegis-core",
@@ -482,11 +483,535 @@ struct PkgInfo {
     license: String,
     source: Option<String>,
     description: Option<String>,
+    manifest_dir: Option<PathBuf>,
     is_workspace: bool,
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_notice_text(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.split('\n').map(str::trim_end).collect();
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn is_primary_notice_file(file_name: &str) -> bool {
+    let upper = file_name.to_ascii_uppercase();
+    upper.starts_with("LICENSE")
+        || upper.starts_with("COPYING")
+        || upper.starts_with("COPYRIGHT")
+        || upper.starts_with("NOTICE")
+}
+
+fn collect_crate_notice_files(pkg: &PkgInfo) -> Result<Vec<(String, String)>, String> {
+    let Some(ref dir) = pkg.manifest_dir else {
+        return Err(format!(
+            "external crate `{}@{}` is missing `manifest_path` in cargo metadata",
+            pkg.name, pkg.version
+        ));
+    };
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read crate directory {}: {e}", dir.display()))?;
+    let mut names: Vec<String> = Vec::new();
+    let mut has_authors = false;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read dir entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if is_primary_notice_file(fname) {
+            names.push(fname.to_owned());
+        } else if fname.eq_ignore_ascii_case("AUTHORS") {
+            has_authors = true;
+        }
+    }
+    if names.is_empty() && has_authors {
+        names.push(String::from("AUTHORS"));
+    }
+    names.sort();
+    if names.is_empty() {
+        return Err(format!(
+            "external crate `{}@{}` has no LICENSE/COPYING/COPYRIGHT/NOTICE/AUTHORS file in {}",
+            pkg.name,
+            pkg.version,
+            dir.display()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(names.len());
+    for fname in names {
+        let raw = fs::read_to_string(dir.join(&fname)).map_err(|e| {
+            format!(
+                "failed to read notice file {} for `{}@{}`: {e}",
+                fname, pkg.name, pkg.version
+            )
+        })?;
+        let norm = normalize_notice_text(&raw.replace("\r\n", "\n").replace('\r', "\n"));
+        if !norm.is_empty() {
+            out.push((fname, norm));
+        }
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "all notice files for `{}@{}` were empty",
+            pkg.name, pkg.version
+        ));
+    }
+    Ok(out)
+}
+
+fn build_third_party_notices(pkg_list: &[PkgInfo]) -> Result<(String, usize, usize), String> {
+    let mut external: Vec<&PkgInfo> = pkg_list.iter().filter(|p| !p.is_workspace).collect();
+    external.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+
+    // Deduplicate identical verbatim license/copyright texts across crates by SHA3-256 hash.
+    let mut by_hash: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for pkg in &external {
+        for (fname, norm) in collect_crate_notice_files(pkg)? {
+            let hash = hex_lower(&Sha3_256::digest(norm.as_bytes()));
+            let owner = format!("{} {} ({fname})", pkg.name, pkg.version);
+            by_hash
+                .entry(hash)
+                .and_modify(|(_, owners)| owners.push(owner.clone()))
+                .or_insert_with(|| (norm, vec![owner]));
+        }
+    }
+
+    // Order deduplicated sections deterministically by their first sorted owner label.
+    let mut sections: Vec<(String, Vec<String>)> = by_hash
+        .into_values()
+        .map(|(text, mut owners)| {
+            owners.sort();
+            owners.dedup();
+            (text, owners)
+        })
+        .collect();
+    sections.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut notices = String::with_capacity(192 * 1024);
+    notices.push_str("QuantAegis - Third-Party Software Notices\n");
+    notices.push_str("=========================================\n\n");
+    notices.push_str(
+        "QuantAegis itself is licensed under the Apache License, Version 2.0 (see LICENSE).\n",
+    );
+    notices.push_str(
+        "Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-ml-kem,\n",
+    );
+    notices.push_str(
+        "quantaegis-ml-dsa, quantaegis-slh-dsa) have ZERO third-party runtime dependencies.\n\n",
+    );
+    notices.push_str(
+        "Layer 2/3 crates and compiled Python wheels incorporate the following open-source\n",
+    );
+    notices
+        .push_str("Rust crates from crates.io (generated deterministically by `xtask sbom`):\n\n");
+    for pkg in &external {
+        let _ = writeln!(
+            notices,
+            "- {} {} | License: {} | https://crates.io/crates/{}/{}",
+            pkg.name, pkg.version, pkg.license, pkg.name, pkg.version
+        );
+    }
+
+    notices.push_str(
+        "\n================================================================================\n",
+    );
+    notices.push_str(
+        "Full Third-Party Copyright Notices and License Texts (Verbatim, Deduplicated)\n",
+    );
+    notices.push_str(
+        "================================================================================\n",
+    );
+
+    let section_count = sections.len();
+    for (idx, (text, owners)) in sections.iter().enumerate() {
+        let _ = writeln!(
+            notices,
+            "\n--------------------------------------------------------------------------------\nNotice {} of {} — Applies to:\n",
+            idx + 1,
+            section_count
+        );
+        for owner in owners {
+            let _ = writeln!(notices, "  * {owner}");
+        }
+        notices.push_str(
+            "--------------------------------------------------------------------------------\n\n",
+        );
+        notices.push_str(text);
+        notices.push('\n');
+    }
+
+    Ok((notices, external.len(), section_count))
+}
+
+struct ReleaseArtifact {
+    file_name: String,
+    version: String,
+    purl: String,
+    sha256: String,
+    sha3_256: String,
+    size_bytes: u64,
+}
+
+fn infer_pypi_version(file_name: &str, fallback: &str) -> String {
+    let parts: Vec<&str> = file_name.split('-').collect();
+    if parts.len() >= 2 && parts[0] == "quantaegis" {
+        return parts[1].trim_end_matches(".tar.gz").to_owned();
+    }
+    fallback.to_owned()
+}
+
+fn write_components_and_deps(
+    sbom: &mut String,
+    pkg_list: &[PkgInfo],
+    dep_edges: &BTreeMap<String, Vec<String>>,
+    extra_components: &[ReleaseArtifact],
+    extra_dep_edges: &[(String, Vec<String>)],
+) {
+    sbom.push_str("  \"components\": [\n");
+    let total_components = extra_components.len() + pkg_list.len();
+    let mut emitted = 0usize;
+
+    for art in extra_components {
+        emitted += 1;
+        sbom.push_str("    {\n");
+        sbom.push_str("      \"type\": \"library\",\n");
+        let _ = writeln!(sbom, "      \"bom-ref\": {},", json_escape(&art.purl));
+        sbom.push_str("      \"name\": \"quantaegis\",\n");
+        let _ = writeln!(sbom, "      \"version\": {},", json_escape(&art.version));
+        let _ = writeln!(sbom, "      \"purl\": {},", json_escape(&art.purl));
+        sbom.push_str("      \"hashes\": [\n");
+        let _ = writeln!(
+            sbom,
+            "        {{ \"alg\": \"SHA-256\", \"content\": {} }},",
+            json_escape(&art.sha256)
+        );
+        let _ = writeln!(
+            sbom,
+            "        {{ \"alg\": \"SHA3-256\", \"content\": {} }}",
+            json_escape(&art.sha3_256)
+        );
+        sbom.push_str("      ],\n");
+        sbom.push_str("      \"properties\": [\n");
+        let _ = writeln!(
+            sbom,
+            "        {{ \"name\": \"quantaegis:artifact_file\", \"value\": {} }},",
+            json_escape(&art.file_name)
+        );
+        let _ = writeln!(
+            sbom,
+            "        {{ \"name\": \"quantaegis:artifact_bytes\", \"value\": \"{}\" }}",
+            art.size_bytes
+        );
+        sbom.push_str("      ],\n");
+        sbom.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
+        if emitted < total_components {
+            sbom.push_str("    },\n");
+        } else {
+            sbom.push_str("    }\n");
+        }
+    }
+
+    for pkg in pkg_list {
+        emitted += 1;
+        sbom.push_str("    {\n");
+        sbom.push_str("      \"type\": \"library\",\n");
+        let _ = writeln!(sbom, "      \"bom-ref\": {},", json_escape(&pkg.bom_ref));
+        let _ = writeln!(sbom, "      \"name\": {},", json_escape(&pkg.name));
+        let _ = writeln!(sbom, "      \"version\": {},", json_escape(&pkg.version));
+        let _ = writeln!(sbom, "      \"purl\": {},", json_escape(&pkg.bom_ref));
+        if let Some(ref desc) = pkg.description {
+            let _ = writeln!(sbom, "      \"description\": {},", json_escape(desc));
+        }
+        let _ = writeln!(
+            sbom,
+            "      \"scope\": \"{}\",",
+            if pkg.is_workspace {
+                "required"
+            } else {
+                "optional"
+            }
+        );
+        if let Some(layer) = layer_for_crate(&pkg.name) {
+            let _ = writeln!(
+                sbom,
+                "      \"properties\": [{{ \"name\": \"quantaegis:layer\", \"value\": \"{layer}\" }}],"
+            );
+        } else if let Some(ref src) = pkg.source {
+            let _ = writeln!(
+                sbom,
+                "      \"properties\": [{{ \"name\": \"cargo:source\", \"value\": {} }}],",
+                json_escape(src)
+            );
+        }
+        let _ = writeln!(
+            sbom,
+            "      \"licenses\": [{{ \"expression\": {} }}]",
+            json_escape(&pkg.license)
+        );
+        if emitted < total_components {
+            sbom.push_str("    },\n");
+        } else {
+            sbom.push_str("    }\n");
+        }
+    }
+    sbom.push_str("  ],\n");
+
+    // Dependencies array
+    sbom.push_str("  \"dependencies\": [\n");
+    let total_edges = extra_dep_edges.len() + dep_edges.len();
+    let mut edge_idx = 0usize;
+    for (src, targets) in extra_dep_edges {
+        edge_idx += 1;
+        write_dep_edge(sbom, src, targets, edge_idx < total_edges);
+    }
+    for (src, targets) in dep_edges {
+        edge_idx += 1;
+        write_dep_edge(sbom, src, targets, edge_idx < total_edges);
+    }
+    sbom.push_str("  ]\n");
+}
+
+fn write_dep_edge(sbom: &mut String, src: &str, targets: &[String], has_more: bool) {
+    sbom.push_str("    {\n");
+    let _ = writeln!(sbom, "      \"ref\": {},", json_escape(src));
+    if targets.is_empty() {
+        sbom.push_str("      \"dependsOn\": []\n");
+    } else {
+        sbom.push_str("      \"dependsOn\": [\n");
+        for (t_idx, tgt) in targets.iter().enumerate() {
+            let comma = if t_idx + 1 < targets.len() { "," } else { "" };
+            let _ = writeln!(sbom, "        {}{comma}", json_escape(tgt));
+        }
+        sbom.push_str("      ]\n");
+    }
+    if has_more {
+        sbom.push_str("    },\n");
+    } else {
+        sbom.push_str("    }\n");
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run() -> Result<(), String> {
+fn emit_release_artifact_sboms(
+    release_dir: &Path,
+    release_out: &Path,
+    tool_version: &str,
+    workspace_version: &str,
+    pkg_list: &[PkgInfo],
+    dep_edges: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(release_dir)
+        .map_err(|e| format!("failed to read release dir {}: {e}", release_dir.display()))?;
+    let mut file_paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read dir entry in {}: {e}", release_dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let is_wheel = Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("whl"));
+        if is_wheel || name.ends_with(".tar.gz") {
+            file_paths.push(path);
+        }
+    }
+    file_paths.sort();
+    if file_paths.is_empty() {
+        return Err(format!(
+            "no .whl or .tar.gz release artifacts found in {}",
+            release_dir.display()
+        ));
+    }
+
+    let mut artifacts: Vec<ReleaseArtifact> = Vec::with_capacity(file_paths.len());
+    for path in &file_paths {
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("non-UTF-8 artifact filename: {}", path.display()))?
+            .to_owned();
+        let data = fs::read(path)
+            .map_err(|e| format!("failed to read artifact {}: {e}", path.display()))?;
+        let sha256 = hex_lower(&Sha256::digest(&data));
+        let sha3_256 = hex_lower(&Sha3_256::digest(&data));
+        let version = infer_pypi_version(&file_name, workspace_version);
+        let purl = format!("pkg:pypi/quantaegis@{version}?file_name={file_name}");
+        artifacts.push(ReleaseArtifact {
+            file_name,
+            version,
+            purl,
+            sha256,
+            sha3_256,
+            size_bytes: data.len() as u64,
+        });
+    }
+
+    fs::create_dir_all(release_out)
+        .map_err(|e| format!("failed to create {}: {e}", release_out.display()))?;
+    let per_artifact_dir = release_out.join("artifacts");
+    fs::create_dir_all(&per_artifact_dir)
+        .map_err(|e| format!("failed to create {}: {e}", per_artifact_dir.display()))?;
+
+    let py_crate_ref = format!("pkg:cargo/quantaegis-python@{workspace_version}");
+
+    // 1. Emit per-artifact CycloneDX 1.5 SBOM (<filename>.cdx.json)
+    for art in &artifacts {
+        let mut doc = String::with_capacity(36 * 1024);
+        doc.push_str("{\n");
+        doc.push_str("  \"bomFormat\": \"CycloneDX\",\n");
+        doc.push_str("  \"specVersion\": \"1.5\",\n");
+        doc.push_str("  \"version\": 1,\n");
+        doc.push_str("  \"metadata\": {\n");
+        doc.push_str("    \"tools\": {\n");
+        doc.push_str("      \"components\": [\n");
+        doc.push_str("        {\n");
+        doc.push_str("          \"type\": \"application\",\n");
+        doc.push_str("          \"name\": \"quantaegis-xtask-sbom\",\n");
+        let _ = writeln!(doc, "          \"version\": {}", json_escape(tool_version));
+        doc.push_str("        }\n");
+        doc.push_str("      ]\n");
+        doc.push_str("    },\n");
+        doc.push_str("    \"component\": {\n");
+        doc.push_str("      \"type\": \"library\",\n");
+        let _ = writeln!(doc, "      \"bom-ref\": {},", json_escape(&art.purl));
+        doc.push_str("      \"name\": \"quantaegis\",\n");
+        let _ = writeln!(doc, "      \"version\": {},", json_escape(&art.version));
+        let _ = writeln!(doc, "      \"purl\": {},", json_escape(&art.purl));
+        doc.push_str("      \"hashes\": [\n");
+        let _ = writeln!(
+            doc,
+            "        {{ \"alg\": \"SHA-256\", \"content\": {} }},",
+            json_escape(&art.sha256)
+        );
+        let _ = writeln!(
+            doc,
+            "        {{ \"alg\": \"SHA3-256\", \"content\": {} }}",
+            json_escape(&art.sha3_256)
+        );
+        doc.push_str("      ],\n");
+        doc.push_str("      \"properties\": [\n");
+        let _ = writeln!(
+            doc,
+            "        {{ \"name\": \"quantaegis:artifact_file\", \"value\": {} }},",
+            json_escape(&art.file_name)
+        );
+        let _ = writeln!(
+            doc,
+            "        {{ \"name\": \"quantaegis:artifact_bytes\", \"value\": \"{}\" }}",
+            art.size_bytes
+        );
+        doc.push_str("      ],\n");
+        doc.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
+        doc.push_str("    }\n");
+        doc.push_str("  },\n");
+        let extra_edges = vec![(art.purl.clone(), vec![py_crate_ref.clone()])];
+        write_components_and_deps(&mut doc, pkg_list, dep_edges, &[], &extra_edges);
+        doc.push_str("}\n");
+
+        let _ = parse_json(&doc).map_err(|e| {
+            format!(
+                "generated per-artifact SBOM for {} failed self-parse: {e}",
+                art.file_name
+            )
+        })?;
+        let out_file = per_artifact_dir.join(format!("{}.cdx.json", art.file_name));
+        fs::write(&out_file, doc.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", out_file.display()))?;
+    }
+
+    // 2. Emit consolidated release-artifacts CycloneDX 1.5 SBOM
+    let mut bundle = String::with_capacity(48 * 1024);
+    bundle.push_str("{\n");
+    bundle.push_str("  \"bomFormat\": \"CycloneDX\",\n");
+    bundle.push_str("  \"specVersion\": \"1.5\",\n");
+    bundle.push_str("  \"version\": 1,\n");
+    bundle.push_str("  \"metadata\": {\n");
+    bundle.push_str("    \"tools\": {\n");
+    bundle.push_str("      \"components\": [\n");
+    bundle.push_str("        {\n");
+    bundle.push_str("          \"type\": \"application\",\n");
+    bundle.push_str("          \"name\": \"quantaegis-xtask-sbom\",\n");
+    let _ = writeln!(
+        bundle,
+        "          \"version\": {}",
+        json_escape(tool_version)
+    );
+    bundle.push_str("        }\n");
+    bundle.push_str("      ]\n");
+    bundle.push_str("    },\n");
+    bundle.push_str("    \"component\": {\n");
+    bundle.push_str("      \"type\": \"library\",\n");
+    let _ = writeln!(
+        bundle,
+        "      \"bom-ref\": {},",
+        json_escape(&format!("pkg:pypi/quantaegis@{workspace_version}"))
+    );
+    bundle.push_str("      \"name\": \"quantaegis-release\",\n");
+    let _ = writeln!(
+        bundle,
+        "      \"version\": {},",
+        json_escape(workspace_version)
+    );
+    bundle.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
+    bundle.push_str("    }\n");
+    bundle.push_str("  },\n");
+    let extra_edges: Vec<(String, Vec<String>)> = artifacts
+        .iter()
+        .map(|a| (a.purl.clone(), vec![py_crate_ref.clone()]))
+        .collect();
+    write_components_and_deps(&mut bundle, pkg_list, dep_edges, &artifacts, &extra_edges);
+    bundle.push_str("}\n");
+
+    let _ = parse_json(&bundle)
+        .map_err(|e| format!("generated consolidated release SBOM failed self-parse: {e}"))?;
+    let bundle_path = release_out.join("quantaegis-release-artifacts.cdx.json");
+    fs::write(&bundle_path, bundle.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", bundle_path.display()))?;
+
+    // 3. Emit SHA256SUMS.txt and SHA3-256SUMS.txt
+    let mut sha256_sums = String::new();
+    let mut sha3_sums = String::new();
+    for art in &artifacts {
+        let _ = writeln!(sha256_sums, "{}  {}", art.sha256, art.file_name);
+        let _ = writeln!(sha3_sums, "{}  {}", art.sha3_256, art.file_name);
+    }
+    fs::write(release_out.join("SHA256SUMS.txt"), sha256_sums.as_bytes())
+        .map_err(|e| format!("failed to write SHA256SUMS.txt: {e}"))?;
+    fs::write(release_out.join("SHA3-256SUMS.txt"), sha3_sums.as_bytes())
+        .map_err(|e| format!("failed to write SHA3-256SUMS.txt: {e}"))?;
+
+    println!(
+        "  [PASS] Generated per-artifact CycloneDX 1.5 SBOMs ({} artifacts) + SHA256SUMS.txt + SHA3-256SUMS.txt in {}",
+        artifacts.len(),
+        release_out.display()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Result<(), String> {
     println!("=== [Supply Chain] Verification & CycloneDX 1.5 SBOM ===");
 
     let output = Command::new("cargo")
@@ -550,6 +1075,11 @@ pub(crate) fn run() -> Result<(), String> {
             .get("description")
             .and_then(Json::as_str)
             .map(ToOwned::to_owned);
+        let manifest_dir = pkg
+            .get("manifest_path")
+            .and_then(Json::as_str)
+            .and_then(|p| Path::new(p).parent())
+            .map(Path::to_path_buf);
         let is_workspace = workspace_members.contains(&id);
 
         if is_workspace {
@@ -589,6 +1119,7 @@ pub(crate) fn run() -> Result<(), String> {
             license,
             source,
             description,
+            manifest_dir,
             is_workspace,
         });
     }
@@ -720,75 +1251,7 @@ pub(crate) fn run() -> Result<(), String> {
     sbom.push_str("    }\n");
     sbom.push_str("  },\n");
 
-    // Components array
-    sbom.push_str("  \"components\": [\n");
-    for (idx, pkg) in pkg_list.iter().enumerate() {
-        sbom.push_str("    {\n");
-        sbom.push_str("      \"type\": \"library\",\n");
-        let _ = writeln!(sbom, "      \"bom-ref\": {},", json_escape(&pkg.bom_ref));
-        let _ = writeln!(sbom, "      \"name\": {},", json_escape(&pkg.name));
-        let _ = writeln!(sbom, "      \"version\": {},", json_escape(&pkg.version));
-        let _ = writeln!(sbom, "      \"purl\": {},", json_escape(&pkg.bom_ref));
-        if let Some(ref desc) = pkg.description {
-            let _ = writeln!(sbom, "      \"description\": {},", json_escape(desc));
-        }
-        let _ = writeln!(
-            sbom,
-            "      \"scope\": \"{}\",",
-            if pkg.is_workspace {
-                "required"
-            } else {
-                "optional"
-            }
-        );
-        if let Some(layer) = layer_for_crate(&pkg.name) {
-            let _ = writeln!(
-                sbom,
-                "      \"properties\": [{{ \"name\": \"quantaegis:layer\", \"value\": \"{layer}\" }}],"
-            );
-        } else if let Some(ref src) = pkg.source {
-            let _ = writeln!(
-                sbom,
-                "      \"properties\": [{{ \"name\": \"cargo:source\", \"value\": {} }}],",
-                json_escape(src)
-            );
-        }
-        let _ = writeln!(
-            sbom,
-            "      \"licenses\": [{{ \"expression\": {} }}]",
-            json_escape(&pkg.license)
-        );
-        if idx + 1 < pkg_list.len() {
-            sbom.push_str("    },\n");
-        } else {
-            sbom.push_str("    }\n");
-        }
-    }
-    sbom.push_str("  ],\n");
-
-    // Dependencies array
-    sbom.push_str("  \"dependencies\": [\n");
-    let dep_vec: Vec<(&String, &Vec<String>)> = dep_edges.iter().collect();
-    for (idx, (src, targets)) in dep_vec.iter().enumerate() {
-        sbom.push_str("    {\n");
-        let _ = writeln!(sbom, "      \"ref\": {},", json_escape(src));
-        if targets.is_empty() {
-            sbom.push_str("      \"dependsOn\": []\n");
-        } else {
-            sbom.push_str("      \"dependsOn\": [\n");
-            for (t_idx, tgt) in targets.iter().enumerate() {
-                let comma = if t_idx + 1 < targets.len() { "," } else { "" };
-                let _ = writeln!(sbom, "        {}{comma}", json_escape(tgt));
-            }
-            sbom.push_str("      ]\n");
-        }
-        if idx + 1 < dep_vec.len() {
-            sbom.push_str("    },\n");
-        } else {
-            sbom.push_str("    }\n");
-        }
-    }
-    sbom.push_str("  ]\n");
+    write_components_and_deps(&mut sbom, &pkg_list, &dep_edges, &[], &[]);
     sbom.push_str("}\n");
 
     // Self-verify the emitted SBOM parses cleanly as valid RFC 8259 JSON.
@@ -802,40 +1265,13 @@ pub(crate) fn run() -> Result<(), String> {
     fs::write(&out_path, sbom.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
 
-    // Emit deterministic THIRD_PARTY_NOTICES.txt bundled into PyPI wheels and sdists.
-    let mut notices = String::with_capacity(8 * 1024);
-    notices.push_str("QuantAegis - Third-Party Software Notices\n");
-    notices.push_str("=========================================\n\n");
-    notices.push_str(
-        "QuantAegis itself is licensed under the Apache License, Version 2.0 (see LICENSE).\n",
-    );
-    notices.push_str(
-        "Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-ml-kem,\n",
-    );
-    notices.push_str(
-        "quantaegis-ml-dsa, quantaegis-slh-dsa) have ZERO third-party runtime dependencies.\n\n",
-    );
-    notices.push_str(
-        "Layer 2/3 crates and compiled Python wheels incorporate the following open-source\n",
-    );
-    notices
-        .push_str("Rust crates from crates.io (generated deterministically by `xtask sbom`):\n\n");
-    for pkg in pkg_list.iter().filter(|p| !p.is_workspace) {
-        let _ = writeln!(
-            notices,
-            "- {} {} | License: {} | https://crates.io/crates/{}/{}",
-            pkg.name, pkg.version, pkg.license, pkg.name, pkg.version
-        );
-    }
+    // Emit deterministic THIRD_PARTY_NOTICES.txt with verbatim copyright & license texts.
+    let (notices, ext_notice_count, unique_notice_sections) = build_third_party_notices(&pkg_list)?;
     let notices_path = PathBuf::from("THIRD_PARTY_NOTICES.txt");
     fs::write(&notices_path, notices.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", notices_path.display()))?;
 
-    let digest = Sha3_256::digest(sbom.as_bytes());
-    let mut digest_hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(digest_hex, "{b:02x}");
-    }
+    let digest_hex = hex_lower(&Sha3_256::digest(sbom.as_bytes()));
 
     let ws_count = pkg_list.iter().filter(|p| p.is_workspace).count();
     let ext_count = pkg_list.len().saturating_sub(ws_count);
@@ -856,8 +1292,22 @@ pub(crate) fn run() -> Result<(), String> {
     );
     println!("         SHA3-256: {digest_hex}");
     println!(
-        "  [PASS] Generated wheel/sdist notices: {} ({ext_count} third-party crates)",
-        notices_path.display()
+        "  [PASS] Generated wheel/sdist notices: {} ({ext_notice_count} third-party crates, {unique_notice_sections} verbatim license/copyright sections, {} bytes)",
+        notices_path.display(),
+        notices.len()
     );
+
+    if let Some(rel_dir) = release_dir {
+        let out_root = release_out.map_or_else(|| out_dir.clone(), PathBuf::from);
+        emit_release_artifact_sboms(
+            Path::new(rel_dir),
+            &out_root,
+            tool_version,
+            workspace_version,
+            &pkg_list,
+            &dep_edges,
+        )?;
+    }
+
     Ok(())
 }

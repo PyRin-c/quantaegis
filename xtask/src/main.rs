@@ -22,6 +22,7 @@
 mod asm_audit;
 mod bench;
 mod ct_check;
+mod ctgrind;
 mod interop;
 mod sbom;
 
@@ -36,9 +37,11 @@ Commands:
                                  Layer 1 crates and surviving zero stores in quantaegis-core
                                  zeroize_* routines (default target: host)
   interop [--strict]             Live ML-KEM / ML-DSA interop against Go's standard library
-  ct-check                       dudect-style constant-time timing check
+  ct-check                       dudect-style constant-time timing check (10 experiments)
+  ctgrind                        Valgrind Memcheck taint-tracking CT check (run under valgrind)
   bench                          Release benchmarks (alongside Go when available)
-  sbom                           Supply-chain gates, CycloneDX SBOM and THIRD_PARTY_NOTICES.txt
+  sbom [--release-dir <dir>]     Supply-chain gates, CycloneDX SBOM, THIRD_PARTY_NOTICES.txt
+       [--release-out <dir>]     and (with --release-dir) per-artifact SBOMs & SHA-256/SHA3-256 sums
   all [--strict]                 asm-audit (host), interop, ct-check, bench and sbom
   help                           Print this message
 
@@ -51,6 +54,8 @@ Environment:
 struct Options {
     target: Option<String>,
     strict: bool,
+    release_dir: Option<String>,
+    release_out: Option<String>,
 }
 
 fn parse_options(cmd: &str, args: &[String]) -> Result<Options, String> {
@@ -71,11 +76,41 @@ fn parse_options(cmd: &str, args: &[String]) -> Result<Options, String> {
                     .ok_or_else(|| format!("unexpected argument `{arg}` for `{cmd}`"))?;
                 opts.target = Some(triple.to_owned());
             }
+            ("sbom", "--release-dir") => {
+                let dir = iter
+                    .next()
+                    .ok_or_else(|| String::from("`--release-dir` requires a directory path"))?;
+                opts.release_dir = Some(dir.clone());
+            }
+            ("sbom", "--release-out") => {
+                let dir = iter
+                    .next()
+                    .ok_or_else(|| String::from("`--release-out` requires a directory path"))?;
+                opts.release_out = Some(dir.clone());
+            }
+            ("sbom", flag) => {
+                if let Some(dir) = flag.strip_prefix("--release-dir=") {
+                    opts.release_dir = Some(dir.to_owned());
+                } else if let Some(dir) = flag.strip_prefix("--release-out=") {
+                    opts.release_out = Some(dir.to_owned());
+                } else {
+                    return Err(format!("unexpected argument `{arg}` for `{cmd}`"));
+                }
+            }
             _ => return Err(format!("unexpected argument `{arg}` for `{cmd}`")),
         }
     }
     if opts.target.as_deref() == Some("") {
         return Err(String::from("`--target` requires a target triple"));
+    }
+    if opts.release_dir.as_deref() == Some("") {
+        return Err(String::from("`--release-dir` requires a directory path"));
+    }
+    if opts.release_out.as_deref() == Some("") {
+        return Err(String::from("`--release-out` requires a directory path"));
+    }
+    if opts.release_out.is_some() && opts.release_dir.is_none() {
+        return Err(String::from("`--release-out` requires `--release-dir`"));
     }
     Ok(opts)
 }
@@ -94,7 +129,7 @@ fn main() -> ExitCode {
     }
     if !matches!(
         cmd,
-        "asm-audit" | "interop" | "ct-check" | "bench" | "sbom" | "all"
+        "asm-audit" | "interop" | "ct-check" | "ctgrind" | "bench" | "sbom" | "all"
     ) {
         eprintln!("error: unknown command `{cmd}`\n\n{USAGE}");
         return ExitCode::from(2);
@@ -111,13 +146,14 @@ fn main() -> ExitCode {
         "asm-audit" => asm_audit::run(opts.target.as_deref()),
         "interop" => interop::run(opts.strict),
         "ct-check" => ct_check::run(),
+        "ctgrind" => ctgrind::run(),
         "bench" => bench::run(),
-        "sbom" => sbom::run(),
+        "sbom" => sbom::run(opts.release_dir.as_deref(), opts.release_out.as_deref()),
         _ => asm_audit::run(None)
             .and_then(|()| interop::run(opts.strict))
             .and_then(|()| ct_check::run())
             .and_then(|()| bench::run())
-            .and_then(|()| sbom::run()),
+            .and_then(|()| sbom::run(None, None)),
     };
 
     match res {

@@ -298,7 +298,29 @@ macro_rules! define_slh_dsa_variant {
                 }
             }
 
-            /// Low-level FIPS 205 internal algorithms (`Algorithms 18–20`) for NIST ACVP KAT validation.
+            pub(crate) fn keygen_raw(
+                sk_seed: &[u8; N],
+                sk_prf: &[u8; N],
+                pk_seed: &[u8; N],
+            ) -> (VerifyingKey, SigningKey) {
+                let (pk_bytes, mut sk_bytes) = crate::slhdsa::keygen_internal::<
+                    { P::N },
+                    { P::D },
+                    { P::HP },
+                    { P::WOTS_LEN },
+                    PK_LEN,
+                    SK_LEN,
+                >(sk_seed, sk_prf, pk_seed);
+                let sk = SigningKey {
+                    bytes: SecretBytes::new(sk_bytes),
+                };
+                sk_bytes.zeroize();
+                (VerifyingKey { bytes: pk_bytes }, sk)
+            }
+
+            /// Low-level FIPS 205 internal algorithms (`Algorithms 18–20`) for NIST ACVP KAT
+            /// validation (requires Cargo feature `hazmat`).
+            #[cfg(feature = "hazmat")]
             pub mod hazmat {
                 use super::*;
 
@@ -308,19 +330,7 @@ macro_rules! define_slh_dsa_variant {
                     sk_prf: &[u8; N],
                     pk_seed: &[u8; N],
                 ) -> (VerifyingKey, SigningKey) {
-                    let (pk_bytes, mut sk_bytes) = crate::slhdsa::keygen_internal::<
-                        { P::N },
-                        { P::D },
-                        { P::HP },
-                        { P::WOTS_LEN },
-                        PK_LEN,
-                        SK_LEN,
-                    >(sk_seed, sk_prf, pk_seed);
-                    let sk = SigningKey {
-                        bytes: SecretBytes::new(sk_bytes),
-                    };
-                    sk_bytes.zeroize();
-                    (VerifyingKey { bytes: pk_bytes }, sk)
+                    keygen_raw(sk_seed, sk_prf, pk_seed)
                 }
 
                 /// FIPS 205 Algorithm 19: `slh_sign_internal(M', SK, opt_rand)`.
@@ -396,7 +406,7 @@ macro_rules! define_slh_dsa_variant {
                 rng.try_fill_bytes(&mut sk_seed)?;
                 rng.try_fill_bytes(&mut sk_prf)?;
                 rng.try_fill_bytes(&mut pk_seed)?;
-                let pair = $mod_name::hazmat::keygen_internal(&sk_seed, &sk_prf, &pk_seed);
+                let pair = $mod_name::keygen_raw(&sk_seed, &sk_prf, &pk_seed);
                 sk_seed.zeroize();
                 sk_prf.zeroize();
                 Ok(pair)

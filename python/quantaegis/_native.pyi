@@ -40,6 +40,10 @@ __all__ = [
     "UnsupportedAlgorithmError",
     "VerificationError",
     "XWing",
+    "_HazmatMlKem1024",
+    "_HazmatMlKem512",
+    "_HazmatMlKem768",
+    "_HazmatXWing",
     "__version__",
     "ml_dsa_private_from_pkcs8_der",
     "ml_dsa_private_from_pkcs8_pem",
@@ -184,20 +188,6 @@ class MlKem512:
     def validate_ek(ek: bytes) -> None: ...
     @staticmethod
     def validate_dk(dk: bytes) -> None: ...
-    @staticmethod
-    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
-        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
-
-        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
-        values again only to re-derive the same key pair.
-        """
-    @staticmethod
-    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
-        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
-
-        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
-        Reusing ``m`` yields the same ciphertext and shared secret.
-        """
 
 @final
 class MlKem768:
@@ -217,20 +207,6 @@ class MlKem768:
     def validate_ek(ek: bytes) -> None: ...
     @staticmethod
     def validate_dk(dk: bytes) -> None: ...
-    @staticmethod
-    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
-        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
-
-        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
-        values again only to re-derive the same key pair.
-        """
-    @staticmethod
-    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
-        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
-
-        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
-        Reusing ``m`` yields the same ciphertext and shared secret.
-        """
 
 @final
 class MlKem1024:
@@ -250,20 +226,6 @@ class MlKem1024:
     def validate_ek(ek: bytes) -> None: ...
     @staticmethod
     def validate_dk(dk: bytes) -> None: ...
-    @staticmethod
-    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
-        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
-
-        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
-        values again only to re-derive the same key pair.
-        """
-    @staticmethod
-    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
-        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
-
-        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
-        Reusing ``m`` yields the same ciphertext and shared secret.
-        """
 
 @final
 class XWing:
@@ -271,7 +233,6 @@ class XWing:
     DK_LEN: Final[int]
     CT_LEN: Final[int]
     SHARED_SECRET_LEN: Final[int]
-    ENCAPS_SEED_LEN: Final[int]
 
     @staticmethod
     def keygen() -> tuple[bytes, bytes]: ...
@@ -281,16 +242,78 @@ class XWing:
     def decaps(dk: bytes, ct: bytes) -> bytes: ...
     @staticmethod
     def validate_ek(ek: bytes) -> None: ...
+
+@final
+class _HazmatMlKem512:
+    SEED_LEN: Final[int]
+
+    @staticmethod
+    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``MlKem512.keygen()`` in production.
+
+        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
+        values again only to re-derive the same key pair.
+        """
+    @staticmethod
+    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``MlKem512.encaps()`` in production.
+
+        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
+        Reusing ``m`` yields the same ciphertext and shared secret.
+        """
+
+@final
+class _HazmatMlKem768:
+    SEED_LEN: Final[int]
+
+    @staticmethod
+    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``MlKem768.keygen()`` in production.
+
+        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
+        values again only to re-derive the same key pair.
+        """
+    @staticmethod
+    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``MlKem768.encaps()`` in production.
+
+        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
+        Reusing ``m`` yields the same ciphertext and shared secret.
+        """
+
+@final
+class _HazmatMlKem1024:
+    SEED_LEN: Final[int]
+
+    @staticmethod
+    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``MlKem1024.keygen()`` in production.
+
+        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
+        values again only to re-derive the same key pair.
+        """
+    @staticmethod
+    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``MlKem1024.encaps()`` in production.
+
+        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
+        Reusing ``m`` yields the same ciphertext and shared secret.
+        """
+
+@final
+class _HazmatXWing:
+    ENCAPS_SEED_LEN: Final[int]
+
     @staticmethod
     def keygen_derand(sk: bytes) -> tuple[bytes, bytes]:
-        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
+        """Deterministic key generation for known-answer tests. Use ``XWing.keygen()`` in production.
 
         Hazardous: ``sk`` (the 32-byte seed) must come from a CSPRNG and be kept secret. Pass
         the same value again only to re-derive the same key pair.
         """
     @staticmethod
     def encaps_derand(ek: bytes, eseed: bytes) -> tuple[bytes, bytes]:
-        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
+        """Deterministic encapsulation for known-answer tests. Use ``XWing.encaps()`` in production.
 
         Hazardous: ``eseed`` must come from a CSPRNG, be kept secret and be fresh for every
         call. Reusing ``eseed`` yields the same ciphertext and shared secret.

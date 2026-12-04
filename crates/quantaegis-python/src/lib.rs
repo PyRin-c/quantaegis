@@ -338,6 +338,7 @@ fn shake256<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bo
 macro_rules! define_py_ml_kem {
     (
         py_name: $py_name:ident,
+        hazmat_name: $hazmat_name:ident,
         rust_mod: $rust_mod:ident,
         rust_kem: $rust_kem:ident,
         doc: $doc:literal,
@@ -426,6 +427,17 @@ macro_rules! define_py_ml_kem {
                 let _ = $rust_mod::DecapsulationKey::from_bytes(dk).map_err(map_key_err)?;
                 Ok(())
             }
+        }
+
+        /// Hazardous deterministic internal FIPS 203 interface (exposed under `quantaegis.hazmat`).
+        #[pyclass(frozen)]
+        pub struct $hazmat_name;
+
+        #[pymethods]
+        impl $hazmat_name {
+            /// Deterministic seed component length in bytes (32).
+            #[classattr]
+            pub const SEED_LEN: usize = 32;
 
             /// Deterministic `ML-KEM.KeyGen_internal(d, z)` (`FIPS 203, Algorithm 16`) for KAT testing.
             ///
@@ -478,6 +490,7 @@ macro_rules! define_py_ml_kem {
 
 define_py_ml_kem! {
     py_name: PyMlKem512,
+    hazmat_name: PyHazmatMlKem512,
     rust_mod: ml_kem_512,
     rust_kem: MlKem512,
     doc: "NIST FIPS 203 ML-KEM-512 (NIST Security Category 1).",
@@ -485,6 +498,7 @@ define_py_ml_kem! {
 
 define_py_ml_kem! {
     py_name: PyMlKem768,
+    hazmat_name: PyHazmatMlKem768,
     rust_mod: ml_kem_768,
     rust_kem: MlKem768,
     doc: "NIST FIPS 203 ML-KEM-768 (NIST Security Category 3).",
@@ -492,6 +506,7 @@ define_py_ml_kem! {
 
 define_py_ml_kem! {
     py_name: PyMlKem1024,
+    hazmat_name: PyHazmatMlKem1024,
     rust_mod: ml_kem_1024,
     rust_kem: MlKem1024,
     doc: "NIST FIPS 203 ML-KEM-1024 (NIST Security Category 5).",
@@ -518,10 +533,6 @@ impl PyXWing {
     /// Shared secret length in bytes (`32`).
     #[classattr]
     pub const SHARED_SECRET_LEN: usize = xwing::SHARED_SECRET_LEN;
-
-    /// Deterministic encapsulation seed length in bytes (`64`).
-    #[classattr]
-    pub const ENCAPS_SEED_LEN: usize = xwing::ENCAPS_SEED_LEN;
 
     /// Generates a fresh `(ek, dk)` X-Wing hybrid key pair using the OS CSPRNG.
     #[staticmethod]
@@ -569,11 +580,22 @@ impl PyXWing {
         let _ = xwing::EncapsulationKey::from_bytes(ek).map_err(map_key_err)?;
         Ok(())
     }
+}
+
+/// Hazardous deterministic X-Wing interface (exposed under `quantaegis.hazmat`).
+#[pyclass(frozen)]
+pub struct PyHazmatXWing;
+
+#[pymethods]
+impl PyHazmatXWing {
+    /// Deterministic encapsulation seed length in bytes (`64`).
+    #[classattr]
+    pub const ENCAPS_SEED_LEN: usize = xwing::ENCAPS_SEED_LEN;
 
     /// Deterministic `GenerateKeyPairDerand(sk)` for KAT testing.
     ///
     /// Hazardous outside known-answer tests: `sk` must be fresh CSPRNG output that is kept secret.
-    /// Use `keygen()` in production.
+    /// Use `XWing.keygen()` in production.
     #[staticmethod]
     fn keygen_derand(py: Python<'_>, sk: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
         let sk_arr = exact_secret::<32>(sk, "sk", InvalidKeyError::new_err)?;
@@ -587,7 +609,7 @@ impl PyXWing {
     /// Deterministic `EncapsulateDerand(ek, eseed)` for KAT testing.
     ///
     /// Hazardous outside known-answer tests: reusing or predicting `eseed` reproduces the same
-    /// ciphertext and shared secret. Use `encaps()` in production.
+    /// ciphertext and shared secret. Use `XWing.encaps()` in production.
     #[staticmethod]
     fn encaps_derand(
         py: Python<'_>,
@@ -1946,6 +1968,11 @@ fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SlhDsaShake256f", py.get_type::<PySlhDsaShake256f>())?;
     m.add("XWing", py.get_type::<PyXWing>())?;
     m.add("MlDsa65Ed25519", py.get_type::<PyMlDsa65Ed25519>())?;
+    // Hazardous deterministic KEM internals (re-exported only via `quantaegis.hazmat`)
+    m.add("_HazmatMlKem512", py.get_type::<PyHazmatMlKem512>())?;
+    m.add("_HazmatMlKem768", py.get_type::<PyHazmatMlKem768>())?;
+    m.add("_HazmatMlKem1024", py.get_type::<PyHazmatMlKem1024>())?;
+    m.add("_HazmatXWing", py.get_type::<PyHazmatXWing>())?;
     // Commercial Migration & Crypto-Agility SDK
     m.add("Envelope", py.get_type::<PyEnvelope>())?;
     m.add("AgileKem", py.get_type::<PyAgileKem>())?;

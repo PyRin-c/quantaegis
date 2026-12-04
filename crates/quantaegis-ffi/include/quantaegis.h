@@ -66,9 +66,11 @@ typedef int32_t quantaegis_status_t;
  * *_encaps_derand, *_keygen_from_seed, *_sign_deterministic)
  *
  * *_keygen_derand, *_encaps_derand and *_keygen_from_seed take their randomness
- * from the caller instead of the OS CSPRNG. They exist for known-answer tests
- * and for re-deriving a key pair from a seed the caller already stores
- * securely. Their security rests entirely on the caller:
+ * from the caller instead of the OS CSPRNG. The *_keygen_derand and
+ * *_encaps_derand declarations are hidden by default and require defining
+ * `#define QUANTAEGIS_HAZMAT` before `#include "quantaegis.h"`. They exist for
+ * known-answer tests and for re-deriving a key pair from a seed the caller
+ * already stores securely. Their security rests entirely on the caller:
  *   - Every value (d, z, seed, the X-Wing sk seed, m, eseed) MUST come from a
  *     CSPRNG and MUST be kept secret.
  *   - A key seed (d and z, seed, the X-Wing sk seed) may be passed again only
@@ -223,12 +225,14 @@ quantaegis_status_t quantaegis_ml_kem_512_keygen(
     uint8_t *dk_out, size_t dk_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_ml_kem_512_keygen_derand(
     const uint8_t *d, size_t d_len,
     const uint8_t *z, size_t z_len,
     uint8_t *ek_out, size_t ek_len,
     uint8_t *dk_out, size_t dk_len
 );
+#endif
 
 quantaegis_status_t quantaegis_ml_kem_512_encaps(
     const uint8_t *ek, size_t ek_len,
@@ -236,12 +240,14 @@ quantaegis_status_t quantaegis_ml_kem_512_encaps(
     uint8_t *ss_out, size_t ss_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_ml_kem_512_encaps_derand(
     const uint8_t *ek, size_t ek_len,
     const uint8_t *m, size_t m_len,
     uint8_t *ct_out, size_t ct_len,
     uint8_t *ss_out, size_t ss_len
 );
+#endif
 
 quantaegis_status_t quantaegis_ml_kem_512_decaps(
     const uint8_t *dk, size_t dk_len,
@@ -265,12 +271,14 @@ quantaegis_status_t quantaegis_ml_kem_768_keygen(
     uint8_t *dk_out, size_t dk_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_ml_kem_768_keygen_derand(
     const uint8_t *d, size_t d_len,
     const uint8_t *z, size_t z_len,
     uint8_t *ek_out, size_t ek_len,
     uint8_t *dk_out, size_t dk_len
 );
+#endif
 
 quantaegis_status_t quantaegis_ml_kem_768_encaps(
     const uint8_t *ek, size_t ek_len,
@@ -278,12 +286,14 @@ quantaegis_status_t quantaegis_ml_kem_768_encaps(
     uint8_t *ss_out, size_t ss_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_ml_kem_768_encaps_derand(
     const uint8_t *ek, size_t ek_len,
     const uint8_t *m, size_t m_len,
     uint8_t *ct_out, size_t ct_len,
     uint8_t *ss_out, size_t ss_len
 );
+#endif
 
 quantaegis_status_t quantaegis_ml_kem_768_decaps(
     const uint8_t *dk, size_t dk_len,
@@ -307,12 +317,14 @@ quantaegis_status_t quantaegis_ml_kem_1024_keygen(
     uint8_t *dk_out, size_t dk_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_ml_kem_1024_keygen_derand(
     const uint8_t *d, size_t d_len,
     const uint8_t *z, size_t z_len,
     uint8_t *ek_out, size_t ek_len,
     uint8_t *dk_out, size_t dk_len
 );
+#endif
 
 quantaegis_status_t quantaegis_ml_kem_1024_encaps(
     const uint8_t *ek, size_t ek_len,
@@ -320,12 +332,14 @@ quantaegis_status_t quantaegis_ml_kem_1024_encaps(
     uint8_t *ss_out, size_t ss_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_ml_kem_1024_encaps_derand(
     const uint8_t *ek, size_t ek_len,
     const uint8_t *m, size_t m_len,
     uint8_t *ct_out, size_t ct_len,
     uint8_t *ss_out, size_t ss_len
 );
+#endif
 
 quantaegis_status_t quantaegis_ml_kem_1024_decaps(
     const uint8_t *dk, size_t dk_len,
@@ -360,11 +374,13 @@ quantaegis_status_t quantaegis_xwing_keygen(
     uint8_t *dk_out, size_t dk_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_xwing_keygen_derand(
     const uint8_t *sk, size_t sk_len,
     uint8_t *ek_out, size_t ek_len,
     uint8_t *dk_out, size_t dk_len
 );
+#endif
 
 quantaegis_status_t quantaegis_xwing_encaps(
     const uint8_t *ek, size_t ek_len,
@@ -372,12 +388,14 @@ quantaegis_status_t quantaegis_xwing_encaps(
     uint8_t *ss_out, size_t ss_len
 );
 
+#ifdef QUANTAEGIS_HAZMAT
 quantaegis_status_t quantaegis_xwing_encaps_derand(
     const uint8_t *ek, size_t ek_len,
     const uint8_t *eseed, size_t eseed_len,
     uint8_t *ct_out, size_t ct_len,
     uint8_t *ss_out, size_t ss_len
 );
+#endif
 
 quantaegis_status_t quantaegis_xwing_decaps(
     const uint8_t *dk, size_t dk_len,

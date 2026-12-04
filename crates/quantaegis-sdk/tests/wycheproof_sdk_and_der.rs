@@ -193,11 +193,12 @@ fn wycheproof_v1_aead_aes256gcm_and_chacha20poly1305() {
             "AES-256-GCM" => {
                 aes_count += 1;
                 let cipher = Aes256Gcm::new_from_slice(&key).expect("aes key");
-                let nonce = aes_gcm::Nonce::from_slice(&iv);
+                let nonce_arr: [u8; 12] = iv.as_slice().try_into().expect("aes 96-bit iv");
+                let nonce = aes_gcm::Nonce::from(nonce_arr);
                 if result == "valid" {
                     let enc = cipher
                         .encrypt(
-                            nonce,
+                            &nonce,
                             Payload {
                                 msg: &msg,
                                 aad: &aad,
@@ -207,7 +208,7 @@ fn wycheproof_v1_aead_aes256gcm_and_chacha20poly1305() {
                     assert_eq!(enc, ct_with_tag, "WP AES-256-GCM encrypt tc={tc}");
                 }
                 cipher.decrypt(
-                    nonce,
+                    &nonce,
                     Payload {
                         msg: &ct_with_tag,
                         aad: &aad,
@@ -217,11 +218,12 @@ fn wycheproof_v1_aead_aes256gcm_and_chacha20poly1305() {
             "ChaCha20-Poly1305" => {
                 chacha_count += 1;
                 let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("chacha key");
-                let nonce = chacha20poly1305::Nonce::from_slice(&iv);
+                let nonce_arr: [u8; 12] = iv.as_slice().try_into().expect("chacha 96-bit iv");
+                let nonce = chacha20poly1305::Nonce::from(nonce_arr);
                 if result == "valid" {
                     let enc = cipher
                         .encrypt(
-                            nonce,
+                            &nonce,
                             Payload {
                                 msg: &msg,
                                 aad: &aad,
@@ -231,7 +233,7 @@ fn wycheproof_v1_aead_aes256gcm_and_chacha20poly1305() {
                     assert_eq!(enc, ct_with_tag, "WP ChaCha20-Poly1305 encrypt tc={tc}");
                 }
                 cipher.decrypt(
-                    nonce,
+                    &nonce,
                     Payload {
                         msg: &ct_with_tag,
                         aad: &aad,

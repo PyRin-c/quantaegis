@@ -208,24 +208,31 @@ def test_kem_wrong_length_ciphertext_vs_key(kem) -> None:
 
 
 def test_kem_derand_argument_lengths() -> None:
+    from quantaegis import hazmat
+
     ek, _ = MlKem768.keygen()
+    # Top-level safe KEM classes must not expose caller-randomness derand methods.
+    for safe_cls in (MlKem512, MlKem768, MlKem1024, XWing):
+        assert not hasattr(safe_cls, "keygen_derand")
+        assert not hasattr(safe_cls, "encaps_derand")
+
     # d / z form the ML-KEM key seed; the X-Wing `sk` is the decapsulation key itself.
     with pytest.raises(InvalidKeyError):
-        MlKem768.keygen_derand(b"\x00" * 31, b"\x00" * 32)
+        hazmat.MlKem768.keygen_derand(b"\x00" * 31, b"\x00" * 32)
     with pytest.raises(InvalidKeyError):
-        MlKem768.keygen_derand(b"\x00" * 32, b"\x00" * 33)
+        hazmat.MlKem768.keygen_derand(b"\x00" * 32, b"\x00" * 33)
     with pytest.raises(InvalidKeyError):
-        XWing.keygen_derand(b"\x00" * 31)
+        hazmat.XWing.keygen_derand(b"\x00" * 31)
     with pytest.raises(InvalidKeyError):
-        MlKem768.encaps_derand(ek[:-1], b"\x00" * 32)
+        hazmat.MlKem768.encaps_derand(ek[:-1], b"\x00" * 32)
 
     # Encapsulation randomness is neither a key nor a ciphertext.
     with pytest.raises(QuantAegisError) as excinfo:
-        MlKem768.encaps_derand(ek, b"\x00" * 31)
+        hazmat.MlKem768.encaps_derand(ek, b"\x00" * 31)
     assert excinfo.type is QuantAegisError
     xwing_ek, _ = XWing.keygen()
     with pytest.raises(QuantAegisError) as excinfo:
-        XWing.encaps_derand(xwing_ek, b"\x00" * 63)
+        hazmat.XWing.encaps_derand(xwing_ek, b"\x00" * 63)
     assert excinfo.type is QuantAegisError
 
 
@@ -412,8 +419,10 @@ def _pem(der: bytes) -> str:
 def test_pkcs8_version1_keys_with_public_key_are_imported() -> None:
     permissive = SecurityPolicy.PERMISSIVE
 
+    from quantaegis import hazmat
+
     kem_seed = bytes(range(64))
-    kem_ek, _ = MlKem768.keygen_derand(kem_seed[:32], kem_seed[32:])
+    kem_ek, _ = hazmat.MlKem768.keygen_derand(kem_seed[:32], kem_seed[32:])
     kem_other_ek, _ = MlKem768.keygen()
     kem_v0 = ml_kem_seed_to_pkcs8_der("ml-kem-768", kem_seed)
 

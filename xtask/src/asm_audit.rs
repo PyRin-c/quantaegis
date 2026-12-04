@@ -586,6 +586,12 @@ fn emit_release_asm(pkg: &str, target_dir: &Path, target: Option<&str>) -> Resul
         "--lib",
         "--no-default-features",
     ]);
+    if matches!(
+        pkg,
+        "quantaegis-ml-kem" | "quantaegis-ml-dsa" | "quantaegis-slh-dsa"
+    ) {
+        cmd.args(["--features", "hazmat"]);
+    }
     if let Some(triple) = target {
         cmd.args(["--target", triple]);
     }

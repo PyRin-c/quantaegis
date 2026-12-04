@@ -108,15 +108,17 @@ impl Envelope {
             AeadAlgorithm::Aes256Gcm => {
                 let cipher =
                     Aes256Gcm::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
+                let aes_nonce = AesNonce::from(nonce);
                 cipher
-                    .encrypt(AesNonce::from_slice(&nonce), payload)
+                    .encrypt(&aes_nonce, payload)
                     .map_err(|_| Error::InvalidCiphertext)?
             }
             AeadAlgorithm::ChaCha20Poly1305 => {
                 let cipher =
                     ChaCha20Poly1305::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
+                let chacha_nonce = ChaChaNonce::from(nonce);
                 cipher
-                    .encrypt(ChaChaNonce::from_slice(&nonce), payload)
+                    .encrypt(&chacha_nonce, payload)
                     .map_err(|_| Error::InvalidCiphertext)?
             }
         };
@@ -158,15 +160,17 @@ impl Envelope {
             AeadAlgorithm::Aes256Gcm => {
                 let cipher =
                     Aes256Gcm::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
+                let aes_nonce = AesNonce::from(nonce);
                 cipher
-                    .decrypt(AesNonce::from_slice(&nonce), payload)
+                    .decrypt(&aes_nonce, payload)
                     .map_err(|_| Error::InvalidCiphertext)
             }
             AeadAlgorithm::ChaCha20Poly1305 => {
                 let cipher =
                     ChaCha20Poly1305::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
+                let chacha_nonce = ChaChaNonce::from(nonce);
                 cipher
-                    .decrypt(ChaChaNonce::from_slice(&nonce), payload)
+                    .decrypt(&chacha_nonce, payload)
                     .map_err(|_| Error::InvalidCiphertext)
             }
         };

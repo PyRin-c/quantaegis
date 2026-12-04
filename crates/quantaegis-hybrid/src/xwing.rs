@@ -212,7 +212,7 @@ impl Kem for XWing {
     ) -> Result<(Self::EncapsulationKey, Self::DecapsulationKey)> {
         let mut sk = [0u8; DK_LEN];
         rng.try_fill_bytes(&mut sk)?;
-        let pair = hazmat::keygen_derand(&sk);
+        let pair = keygen_derand_raw(&sk);
         sk.zeroize();
         Ok(pair)
     }
@@ -223,99 +223,113 @@ impl Kem for XWing {
     ) -> Result<(Self::Ciphertext, Self::SharedSecret)> {
         let mut eseed = [0u8; ENCAPS_SEED_LEN];
         rng.try_fill_bytes(&mut eseed)?;
-        let res = hazmat::encaps_derand(ek, &eseed);
+        let res = encaps_derand_raw(ek, &eseed);
         eseed.zeroize();
         res
     }
 
     fn decaps(dk: &Self::DecapsulationKey, ct: &Self::Ciphertext) -> Result<Self::SharedSecret> {
-        hazmat::decaps_internal(dk, ct)
+        decaps_internal_raw(dk, ct)
     }
 }
 
+fn keygen_derand_raw(sk: &[u8; DK_LEN]) -> (EncapsulationKey, DecapsulationKey) {
+    let (_sk_m, _sk_x, pk_m, pk_x) = expand_decapsulation_key(sk);
+    let mut ek = [0u8; EK_LEN];
+    ek[..ml_kem_768::EK_LEN].copy_from_slice(pk_m.as_bytes());
+    ek[ml_kem_768::EK_LEN..].copy_from_slice(pk_x.as_bytes());
+    (
+        EncapsulationKey(ek),
+        DecapsulationKey(SecretBytes::new(*sk)),
+    )
+}
+
+fn encaps_derand_raw(
+    ek: &EncapsulationKey,
+    eseed: &[u8; ENCAPS_SEED_LEN],
+) -> Result<(Ciphertext, SharedSecret)> {
+    let pk_m = ml_kem_768::EncapsulationKey::from_bytes(&ek.0[..ml_kem_768::EK_LEN])?;
+    let mut pk_x_bytes = [0u8; 32];
+    pk_x_bytes.copy_from_slice(&ek.0[ml_kem_768::EK_LEN..]);
+    let pk_x = X25519PublicKey::from(pk_x_bytes);
+
+    let mut m = [0u8; 32];
+    let mut ek_x_scalar = [0u8; 32];
+    m.copy_from_slice(&eseed[0..32]);
+    ek_x_scalar.copy_from_slice(&eseed[32..64]);
+
+    let (ct_m, mlkem_ss) = ml_kem_768::hazmat::encaps_internal(&pk_m, &m);
+    let eph_sk_x = X25519Secret::from(ek_x_scalar);
+    let ct_x = X25519PublicKey::from(&eph_sk_x);
+    let x25519_ss = eph_sk_x.diffie_hellman(&pk_x);
+
+    let ss = combiner(
+        mlkem_ss.expose_secret(),
+        x25519_ss.as_bytes(),
+        ct_x.as_bytes(),
+        pk_x.as_bytes(),
+    );
+
+    let mut ct = [0u8; CT_LEN];
+    ct[..ml_kem_768::CT_LEN].copy_from_slice(ct_m.as_bytes());
+    ct[ml_kem_768::CT_LEN..].copy_from_slice(ct_x.as_bytes());
+
+    m.zeroize();
+    ek_x_scalar.zeroize();
+
+    Ok((Ciphertext(ct), ss))
+}
+
+fn decaps_internal_raw(dk: &DecapsulationKey, ct: &Ciphertext) -> Result<SharedSecret> {
+    let (mlkem_dk, x25519_sk, _pk_m, pk_x) = expand_decapsulation_key(dk.expose_bytes());
+
+    let ct_m = ml_kem_768::Ciphertext::from_bytes(&ct.0[..ml_kem_768::CT_LEN])?;
+    let mut ct_x_bytes = [0u8; 32];
+    ct_x_bytes.copy_from_slice(&ct.0[ml_kem_768::CT_LEN..]);
+    let ct_x = X25519PublicKey::from(ct_x_bytes);
+
+    let mlkem_ss = ml_kem_768::hazmat::decaps_internal(&mlkem_dk, &ct_m);
+    let dh_secret = x25519_sk.diffie_hellman(&ct_x);
+
+    Ok(combiner(
+        mlkem_ss.expose_secret(),
+        dh_secret.as_bytes(),
+        ct_x.as_bytes(),
+        pk_x.as_bytes(),
+    ))
+}
+
 /// Deterministic X-Wing internal algorithms (`GenerateKeyPairDerand` / `EncapsulateDerand`)
-/// for specification test-vector validation.
+/// for specification test-vector validation (requires Cargo feature `hazmat`).
 ///
 /// **Hazardous Materials**: Never pass static or reused seeds in production.
+#[cfg(feature = "hazmat")]
 pub mod hazmat {
-    use quantaegis_core::{Result, SecretBytes, SharedSecret, Zeroize};
-    use quantaegis_ml_kem::ml_kem_768;
-    use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+    use quantaegis_core::{Result, SharedSecret};
 
     use super::{
-        CT_LEN, Ciphertext, DK_LEN, DecapsulationKey, EK_LEN, ENCAPS_SEED_LEN, EncapsulationKey,
-        combiner, expand_decapsulation_key,
+        Ciphertext, DK_LEN, DecapsulationKey, ENCAPS_SEED_LEN, EncapsulationKey,
+        decaps_internal_raw, encaps_derand_raw, keygen_derand_raw,
     };
 
-    /// `GenerateKeyPairDerand(sk)` per `draft-connolly-cfrg-xwing-kem`.
+    /// `GenerateKeyPairDerand(sk)` per `draft-connolly-cfrg-xwing-kem-11`.
     pub fn keygen_derand(sk: &[u8; DK_LEN]) -> (EncapsulationKey, DecapsulationKey) {
-        let (_sk_m, _sk_x, pk_m, pk_x) = expand_decapsulation_key(sk);
-        let mut ek = [0u8; EK_LEN];
-        ek[..ml_kem_768::EK_LEN].copy_from_slice(pk_m.as_bytes());
-        ek[ml_kem_768::EK_LEN..].copy_from_slice(pk_x.as_bytes());
-        (
-            EncapsulationKey(ek),
-            DecapsulationKey(SecretBytes::new(*sk)),
-        )
+        keygen_derand_raw(sk)
     }
 
-    /// `EncapsulateDerand(pk, eseed)` per `draft-connolly-cfrg-xwing-kem`.
+    /// `EncapsulateDerand(pk, eseed)` per `draft-connolly-cfrg-xwing-kem-11`.
     ///
     /// `eseed[0..32]` seeds ML-KEM-768 encapsulation; `eseed[32..64]` is the ephemeral X25519 scalar.
     pub fn encaps_derand(
         ek: &EncapsulationKey,
         eseed: &[u8; ENCAPS_SEED_LEN],
     ) -> Result<(Ciphertext, SharedSecret)> {
-        let pk_m = ml_kem_768::EncapsulationKey::from_bytes(&ek.0[..ml_kem_768::EK_LEN])?;
-        let mut pk_x_bytes = [0u8; 32];
-        pk_x_bytes.copy_from_slice(&ek.0[ml_kem_768::EK_LEN..]);
-        let pk_x = X25519PublicKey::from(pk_x_bytes);
-
-        let mut m = [0u8; 32];
-        let mut ek_x_scalar = [0u8; 32];
-        m.copy_from_slice(&eseed[0..32]);
-        ek_x_scalar.copy_from_slice(&eseed[32..64]);
-
-        let (ct_m, mlkem_ss) = ml_kem_768::hazmat::encaps_internal(&pk_m, &m);
-        let eph_sk_x = X25519Secret::from(ek_x_scalar);
-        let ct_x = X25519PublicKey::from(&eph_sk_x);
-        let x25519_ss = eph_sk_x.diffie_hellman(&pk_x);
-
-        let ss = combiner(
-            mlkem_ss.expose_secret(),
-            x25519_ss.as_bytes(),
-            ct_x.as_bytes(),
-            pk_x.as_bytes(),
-        );
-
-        let mut ct = [0u8; CT_LEN];
-        ct[..ml_kem_768::CT_LEN].copy_from_slice(ct_m.as_bytes());
-        ct[ml_kem_768::CT_LEN..].copy_from_slice(ct_x.as_bytes());
-
-        m.zeroize();
-        ek_x_scalar.zeroize();
-
-        Ok((Ciphertext(ct), ss))
+        encaps_derand_raw(ek, eseed)
     }
 
-    /// `Decapsulate(ct, sk)` per `draft-connolly-cfrg-xwing-kem`.
+    /// `Decapsulate(ct, sk)` per `draft-connolly-cfrg-xwing-kem-11`.
     pub fn decaps_internal(dk: &DecapsulationKey, ct: &Ciphertext) -> Result<SharedSecret> {
-        let (mlkem_dk, x25519_sk, _pk_m, pk_x) = expand_decapsulation_key(dk.expose_bytes());
-
-        let ct_m = ml_kem_768::Ciphertext::from_bytes(&ct.0[..ml_kem_768::CT_LEN])?;
-        let mut ct_x_bytes = [0u8; 32];
-        ct_x_bytes.copy_from_slice(&ct.0[ml_kem_768::CT_LEN..]);
-        let ct_x = X25519PublicKey::from(ct_x_bytes);
-
-        let mlkem_ss = ml_kem_768::hazmat::decaps_internal(&mlkem_dk, &ct_m);
-        let dh_secret = x25519_sk.diffie_hellman(&ct_x);
-
-        Ok(combiner(
-            mlkem_ss.expose_secret(),
-            dh_secret.as_bytes(),
-            ct_x.as_bytes(),
-            pk_x.as_bytes(),
-        ))
+        decaps_internal_raw(dk, ct)
     }
 }
 
@@ -402,7 +416,7 @@ mod tests {
     #[test]
     fn xwing_rejects_malformed_ml_kem_public_key_modulus() {
         let sk = [0x42u8; 32];
-        let (ek, _dk) = hazmat::keygen_derand(&sk);
+        let (ek, _dk) = keygen_derand_raw(&sk);
         let mut bad_ek = *ek.as_bytes();
         bad_ek[0] = 0x01;
         bad_ek[1] = (bad_ek[1] & 0xF0) | 0x0D; // coeff 0 = 3329
@@ -417,11 +431,11 @@ mod tests {
         // Cross-verified bit-for-bit against Go 1.27.4 stdlib (crypto/mlkem + crypto/ecdh X25519 + crypto/sha3)
         let sk = [0x7fu8; 32];
         let eseed = [0x3eu8; 64];
-        let (ek, dk) = hazmat::keygen_derand(&sk);
-        let (ct, ss1) = hazmat::encaps_derand(&ek, &eseed)
+        let (ek, dk) = keygen_derand_raw(&sk);
+        let (ct, ss1) = encaps_derand_raw(&ek, &eseed)
             .ok()
             .unwrap_or_else(|| unreachable!());
-        let ss2 = hazmat::decaps_internal(&dk, &ct)
+        let ss2 = decaps_internal_raw(&dk, &ct)
             .ok()
             .unwrap_or_else(|| unreachable!());
 

@@ -17,7 +17,7 @@
 1. **0からの仕様準拠コア実装（Layer 1）**
    NIST 標準（FIPS 202 / 203 / 204 / 205）を外部暗号ライブラリに頼らずゼロから実装し、`#![no_std]`・`#![forbid(unsafe_code)]`・**外部ランタイム依存ゼロ**を貫徹します。
 2. **暗号実装としての検証規律**
-   公式テストベクタ 5,776 件（NIST ACVP FIPS 202/203/204/205・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（`zeroize_*` ヘルパーのコード生成検査を含む）、週次の `dudect` 定数時間統計検定、ファジング基盤、Go 標準ライブラリとの厳格な双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
+   公式テストベクタ 5,776 件（NIST ACVP FIPS 202/203/204/205・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（WASM 線形メモリ内シャドウスタック消去・0 バイト残留検証を含む）、週次の `dudect` 定数時間統計検定（10 実験）および Valgrind `ctgrind` テイント解析、Rust / C / Python / JS 全言語でのオプトイン `hazmat` 分離、ファジング基盤、ライセンス全文同梱・成果物別 CycloneDX 1.5 SBOM、Go 標準ライブラリとの厳格な双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
 3. **商用移行 SDK と多言語エコシステム展開（Layer 2 / Layer 3）**
    ハイブリッド暗号（CFRG X-Wing、IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`）、ポリシー強制・AEAD エンベロープ・RFC 9935/9881/9909 PEM/DER 鍵交換を Layer 2 に集約し、C ABI・Python（`quantaegis`）・WebAssembly（`@quantaegis/wasm`）へ展開しています。
 

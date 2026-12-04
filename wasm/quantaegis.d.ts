@@ -25,8 +25,8 @@ export interface KemApi {
   decaps(dk: Uint8Array, ct: Uint8Array): Uint8Array;
 }
 
-export interface XWingApi extends KemApi {
-  /** Length in bytes of the `eseed` accepted by {@link XWingApi.encapsDerand}. */
+export interface XWingHazmatApi {
+  /** Length in bytes of the `eseed` accepted by {@link XWingHazmatApi.encapsDerand}. */
   readonly ENCAPS_SEED_LEN: 64;
   /**
    * Deterministic X-Wing `GenerateKeyPairDerand(skSeed)`.
@@ -46,6 +46,10 @@ export interface XWingApi extends KemApi {
    * secret, which breaks security. Use {@link KemApi.encaps} in production.
    */
   encapsDerand(ek: Uint8Array, eseed: Uint8Array): KemEncapsResult;
+}
+
+export interface QuantAegisWasmHazmat {
+  readonly XWing: XWingHazmatApi;
 }
 
 export interface SigKeyPair {
@@ -95,7 +99,7 @@ export interface QuantAegisWasmInstance {
   readonly MlKem512: KemApi;
   readonly MlKem768: KemApi;
   readonly MlKem1024: KemApi;
-  readonly XWing: XWingApi;
+  readonly XWing: KemApi;
   readonly MlDsa44: SeededSignatureApi;
   readonly MlDsa65: SeededSignatureApi;
   readonly MlDsa87: SeededSignatureApi;
@@ -103,6 +107,7 @@ export interface QuantAegisWasmInstance {
   readonly SlhDsaShake128f: SignatureApi;
   readonly SlhDsaShake192f: SignatureApi;
   readonly SlhDsaShake256f: SignatureApi;
+  readonly hazmat: QuantAegisWasmHazmat;
 }
 
 export function initQuantAegisWasm(

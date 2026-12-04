@@ -4,6 +4,7 @@ import hashlib
 import pytest
 
 import quantaegis
+from quantaegis import hazmat
 from quantaegis import (
     Envelope,
     MlKem768,
@@ -21,7 +22,9 @@ def test_xwing_roundtrip_and_go_cross_verified_kat() -> None:
     assert XWing.DK_LEN == 32
     assert XWing.CT_LEN == 1120
     assert XWing.SHARED_SECRET_LEN == 32
-    assert XWing.ENCAPS_SEED_LEN == 64
+    assert hazmat.XWing.ENCAPS_SEED_LEN == 64
+    assert not hasattr(XWing, "keygen_derand")
+    assert not hasattr(XWing, "encaps_derand")
 
     ek, dk = XWing.keygen()
     assert len(ek) == 1216
@@ -33,8 +36,8 @@ def test_xwing_roundtrip_and_go_cross_verified_kat() -> None:
     assert ss1 == ss2
 
     # Deterministic KAT cross-verified against Go 1.27.4 stdlib (crypto/mlkem + crypto/ecdh + crypto/sha3)
-    ek_det, dk_det = XWing.keygen_derand(b"\x7f" * 32)
-    ct_det, ss_det = XWing.encaps_derand(ek_det, b"\x3e" * 64)
+    ek_det, dk_det = hazmat.XWing.keygen_derand(b"\x7f" * 32)
+    ct_det, ss_det = hazmat.XWing.encaps_derand(ek_det, b"\x3e" * 64)
     assert (
         hashlib.sha3_256(ek_det).hexdigest()
         == "6601edc8a6d170d6f4871c5aa5a4eaf9a49ce6b1c46bc8912d5d8beccbf7eeee"
@@ -111,7 +114,7 @@ def test_rfc9935_spki_and_pkcs8_pem_roundtrip() -> None:
     assert len(expanded_dk) == MlKem768.DK_LEN
 
     # Verify decoded seed key works with derived ML-KEM-768 public key
-    ek_from_seed, _ = MlKem768.keygen_derand(seed[:32], seed[32:])
+    ek_from_seed, _ = hazmat.MlKem768.keygen_derand(seed[:32], seed[32:])
     ct, ss_enc = MlKem768.encaps(ek_from_seed)
     assert MlKem768.decaps(expanded_dk, ct) == ss_enc
     assert quantaegis.__version__.startswith("0.1.0")

@@ -131,6 +131,7 @@ pub(crate) fn compute_pure_mu(tr: &[u8; TR_LEN], msg: &[u8], ctx: &[u8]) -> Resu
 }
 
 /// Computes `mu = SHAKE256(tr || M', 64)` for internal FIPS 204 interfaces.
+#[cfg(feature = "hazmat")]
 pub(crate) fn compute_internal_mu(tr: &[u8; TR_LEN], msg_prime: &[u8]) -> [u8; MU_LEN] {
     let mut h = Shake256::new();
     h.update(tr);

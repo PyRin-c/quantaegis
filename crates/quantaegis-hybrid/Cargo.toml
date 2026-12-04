@@ -11,15 +11,19 @@ authors.workspace = true
 [features]
 default = []
 std = ["quantaegis-core/std", "quantaegis-sha3/std", "quantaegis-ml-kem/std", "quantaegis-ml-dsa/std"]
+hazmat = []
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core" }
 quantaegis-ml-dsa = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-dsa" }
-quantaegis-ml-kem = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-kem" }
+quantaegis-ml-kem = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-kem", features = ["hazmat"] }
 quantaegis-sha3 = { version = "0.1.0-alpha.0", path = "../quantaegis-sha3" }
-sha2 = { version = "0.10", default-features = false }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+sha2 = { version = "0.11", default-features = false }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+
+[dev-dependencies]
+quantaegis-hybrid = { path = ".", features = ["hazmat"] }
 
 [lints]
 workspace = true

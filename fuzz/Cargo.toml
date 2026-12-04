@@ -10,12 +10,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-quantaegis-hybrid = { path = "../crates/quantaegis-hybrid" }
-quantaegis-ml-dsa = { path = "../crates/quantaegis-ml-dsa" }
-quantaegis-ml-kem = { path = "../crates/quantaegis-ml-kem" }
+quantaegis-hybrid = { path = "../crates/quantaegis-hybrid", features = ["hazmat"] }
+quantaegis-ml-dsa = { path = "../crates/quantaegis-ml-dsa", features = ["hazmat"] }
+quantaegis-ml-kem = { path = "../crates/quantaegis-ml-kem", features = ["hazmat"] }
 quantaegis-sdk = { path = "../crates/quantaegis-sdk" }
 quantaegis-sha3 = { path = "../crates/quantaegis-sha3" }
-quantaegis-slh-dsa = { path = "../crates/quantaegis-slh-dsa" }
+quantaegis-slh-dsa = { path = "../crates/quantaegis-slh-dsa", features = ["hazmat"] }
 
 [[bin]]
 name = "ml_kem_parse_decaps"

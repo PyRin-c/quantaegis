@@ -433,17 +433,21 @@ jobs:
             THIRD_PARTY_NOTICES.txt
 
   # ---------------------------------------------------------------------------
-  # 6. Collect All Distributions, Run Strict Twine Metadata Check & Checksums
+  # 6. Collect All Distributions, Run Strict Twine Metadata Check, Per-Artifact SBOMs & Checksums
   # ---------------------------------------------------------------------------
   verify-distributions:
-    name: Verify All Distributions (twine check + SHA-256)
+    name: Verify All Distributions (twine check + Per-Artifact SBOM + SHA-256/SHA3-256)
     needs: [ci-gate, linux-manylinux, linux-musllinux, macos, windows, sdist-and-sbom]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: all-artifacts
-      - name: Gather distributions and verify with twine check --strict
+      - name: Gather distributions, verify with twine check --strict, and emit per-artifact CycloneDX 1.5 SBOMs
         run: |
           mkdir -p dist sbom
           find all-artifacts \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
@@ -452,7 +456,9 @@ jobs:
           ls -lh dist/ sbom/
           python -m pip install pip==26.3 twine==7.0.0
           twine check --strict dist/*
-          (cd dist && sha256sum * > ../sbom/SHA256SUMS.txt)
+          cargo run --locked --release -p xtask -- sbom --release-dir dist --release-out sbom
+          (cd dist && sha256sum -c ../sbom/SHA256SUMS.txt)
+          ls -lh sbom/ sbom/artifacts/ | head -n 45
           cat sbom/SHA256SUMS.txt
       - name: Upload verified release bundle
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -535,5 +541,8 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') || contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
           files: |
             bundle/sbom/quantaegis-workspace.cdx.json
+            bundle/sbom/quantaegis-release-artifacts.cdx.json
+            bundle/sbom/artifacts/*.cdx.json
             bundle/sbom/THIRD_PARTY_NOTICES.txt
             bundle/sbom/SHA256SUMS.txt
+            bundle/sbom/SHA3-256SUMS.txt

@@ -1,4 +1,4 @@
-name: Scheduled Security Checks (dudect ct-check & Fuzzing)
+name: Scheduled Security Checks (dudect, ctgrind & Fuzzing)
 
 on:
   schedule:
@@ -31,10 +31,29 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run xtask ct-check
+      - name: Run xtask ct-check (10 experiments across ML-KEM, X-Wing, SLH-DSA, core)
         env:
           QUANTAEGIS_CT_SAMPLES: ${{ inputs.ct_samples || '100000' }}
         run: cargo run --locked --release -p xtask -- ct-check
+
+  ctgrind:
+    name: Constant-Time Taint Analysis (Valgrind ctgrind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+      - name: Build xtask (release) and run deterministic ctgrind taint verification
+        run: |
+          cargo build --locked --release -p xtask
+          valgrind --error-exitcode=1 --leak-check=no --track-origins=yes ./target/release/xtask ctgrind
 
   fuzz-extended:
     name: Extended libFuzzer Run (all 6 targets)

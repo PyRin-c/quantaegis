@@ -11,10 +11,14 @@ description = "Pure-Rust, no_std, zero-unsafe implementation of NIST FIPS 204 ML
 [features]
 default = []
 std = ["quantaegis-core/std", "quantaegis-sha3/std"]
+hazmat = []
 
 [dependencies]
 quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core" }
 quantaegis-sha3 = { version = "0.1.0-alpha.0", path = "../quantaegis-sha3" }
+
+[dev-dependencies]
+quantaegis-ml-dsa = { path = ".", features = ["hazmat"] }
 
 [lints]
 workspace = true

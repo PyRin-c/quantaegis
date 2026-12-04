@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core" }
-quantaegis-hybrid = { version = "0.1.0-alpha.0", path = "../quantaegis-hybrid" }
+quantaegis-hybrid = { version = "0.1.0-alpha.0", path = "../quantaegis-hybrid", features = ["hazmat"] }
 quantaegis-ml-dsa = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-dsa" }
 quantaegis-ml-kem = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-kem" }
 quantaegis-sha3 = { version = "0.1.0-alpha.0", path = "../quantaegis-sha3" }
