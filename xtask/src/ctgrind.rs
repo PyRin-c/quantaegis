@@ -133,8 +133,9 @@ fn check_core_primitives() {
 
     valgrind::declassify(&mut out1);
     valgrind::declassify(&mut out2);
-    assert_eq!(out1, [0x11u8; 32]);
-    assert_eq!(out2, [0x99u8; 32]);
+    // `ct_select_array(if_false, if_true, choice)` returns `if_true` (`k1`) when `choice` is true.
+    assert_eq!(out1, [0x99u8; 32]);
+    assert_eq!(out2, [0x11u8; 32]);
     println!("  [PASS] quantaegis-core CT primitives (ct_eq_slice, ct_select_*)");
 }
 
