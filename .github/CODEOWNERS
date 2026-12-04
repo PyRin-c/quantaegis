@@ -1,0 +1,9 @@
+# Default repository owner for all cryptographic crates, bindings, workflows, and policies.
+* @PyRin-c
+
+# Explicit ownership markers for audit traceability:
+/crates/ @PyRin-c
+/.github/ @PyRin-c
+/SECURITY.md @PyRin-c
+/RELEASING.md @PyRin-c
+/deny.toml @PyRin-c
