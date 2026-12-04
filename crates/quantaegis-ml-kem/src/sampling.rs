@@ -12,27 +12,34 @@ use crate::poly::Poly;
 /// `SHAKE128(rho || b0 || b1)` byte stream. Because `rho` is public (part of `ek`),
 /// rejection branching does not touch secret data.
 pub(crate) fn sample_ntt(rho: &[u8; SEED_LEN], b0: u8, b1: u8) -> Poly {
-    let mut xof = Shake128::new();
-    xof.update(rho);
-    xof.update(&[b0, b1]);
-    let mut reader = xof.finalize_xof();
+    let suffix = [b0, b1];
+    let mut reader = Shake128::xof_reader_from_chunks(&[rho, &suffix]);
 
     let mut a_hat = Poly::zero();
     let mut j: usize = 0;
-    let mut buf = [0u8; 3];
+    // Squeeze one full SHAKE128 rate block (168 = 56 * 3 bytes) at a time to eliminate per-3B calls.
+    let mut block = [0u8; 168];
 
     while j < N {
-        reader.squeeze(&mut buf);
-        let d1 = u16::from(buf[0]) | ((u16::from(buf[1]) & 0x0F) << 8);
-        let d2 = (u16::from(buf[1]) >> 4) | (u16::from(buf[2]) << 4);
+        reader.squeeze(&mut block);
+        for chunk in block.as_chunks::<3>().0 {
+            let d1 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0F) << 8);
+            let d2 = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
 
-        if d1 < Q {
-            a_hat.coeffs[j] = d1;
-            j += 1;
-        }
-        if d2 < Q && j < N {
-            a_hat.coeffs[j] = d2;
-            j += 1;
+            if d1 < Q {
+                a_hat.coeffs[j] = d1;
+                j += 1;
+                if j == N {
+                    break;
+                }
+            }
+            if d2 < Q {
+                a_hat.coeffs[j] = d2;
+                j += 1;
+                if j == N {
+                    break;
+                }
+            }
         }
     }
 
@@ -45,22 +52,19 @@ pub(crate) fn sample_ntt(rho: &[u8; SEED_LEN], b0: u8, b1: u8) -> Poly {
 /// Constant-time with respect to the secret seed `s`: uses only bitwise operations and
 /// branchless `sub_mod`.
 pub(crate) fn sample_poly_cbd<const ETA: usize>(seed: &[u8; SEED_LEN], nonce: u8) -> Poly {
-    let mut prf = Shake256::new();
-    prf.update(seed);
-    prf.update(&[nonce]);
-    let mut reader = prf.finalize_xof();
+    let nonce_buf = [nonce];
 
     match ETA {
         2 => {
             let mut bytes = [0u8; 128];
-            reader.squeeze(&mut bytes);
+            Shake256::xof_chunks(&[seed, &nonce_buf], &mut bytes);
             let poly = cbd_eta2(&bytes);
             quantaegis_core::Zeroize::zeroize(&mut bytes);
             poly
         }
         3 => {
             let mut bytes = [0u8; 192];
-            reader.squeeze(&mut bytes);
+            Shake256::xof_chunks(&[seed, &nonce_buf], &mut bytes);
             let poly = cbd_eta3(&bytes);
             quantaegis_core::Zeroize::zeroize(&mut bytes);
             poly

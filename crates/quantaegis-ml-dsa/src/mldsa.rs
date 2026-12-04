@@ -157,12 +157,9 @@ pub(crate) fn keygen_internal<
 
     // 1. (rho, rho', K) <- H(xi || IntegerToBytes(k, 1) || IntegerToBytes(l, 1), 128)
     let mut expanded = [0u8; 128];
-    let mut h = Shake256::new();
-    h.update(xi);
     #[allow(clippy::cast_possible_truncation)]
     let domain = [K as u8, L as u8];
-    h.update(&domain);
-    h.finalize_xof().squeeze(&mut expanded);
+    Shake256::xof_chunks(&[xi, &domain], &mut expanded);
 
     let mut rho = [0u8; 32];
     let mut rho_prime = [0u8; 64];
@@ -190,6 +187,7 @@ pub(crate) fn keygen_internal<
 
     // 3. Stream s2, A_hat, t1, and t0 row-by-row directly into pk and sk (minimal stack RAM).
     let t0_base = sk_off + K * eta_len;
+    let mut acc_u64 = [0u64; N];
     let mut acc = Poly::zero();
     let mut t1_row = Poly::zero();
     let mut t0_row = [0i32; N];
@@ -199,12 +197,13 @@ pub(crate) fn keygen_internal<
         pack_eta::<ETA>(&s2_r, &mut sk[sk_off..sk_off + eta_len]);
         sk_off += eta_len;
 
-        acc.coeffs.fill(0);
+        acc_u64.fill(0);
         for (s, s1_s) in s1_hat.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let a_rs = rej_ntt_poly(&rho, s as u8, r as u8);
-            acc.pointwise_mul_acc(&a_rs, s1_s);
+            Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs, s1_s);
         }
+        acc.reduce_from_u64_acc(&acc_u64);
         inv_ntt(&mut acc);
         acc.add_assign(&s2_r);
         s2_r.zeroize();
@@ -227,12 +226,11 @@ pub(crate) fn keygen_internal<
     debug_assert_eq!(t0_base + K * T0_POLY_LEN, SK_LEN);
 
     // 4. tr <- H(pk, 64) stored in sk[64..128]
-    let mut h_tr = Shake256::new();
-    h_tr.update(&pk);
-    h_tr.finalize_xof().squeeze(&mut sk[64..64 + TR_LEN]);
+    Shake256::xof(&pk, &mut sk[64..64 + TR_LEN]);
 
     // Zeroize all sensitive locals before returning.
     rho_prime.zeroize();
+    acc_u64.zeroize();
     acc.zeroize();
     t0_row.zeroize();
     for p in &mut s1_hat {
@@ -283,11 +281,7 @@ pub(crate) fn sign_mu_internal<
 
     // rho'' <- H(K || rnd || mu, 64)
     let mut rho_pp = [0u8; 64];
-    let mut h_rpp = Shake256::new();
-    h_rpp.update(&decoded.key_k);
-    h_rpp.update(rnd);
-    h_rpp.update(mu);
-    h_rpp.finalize_xof().squeeze(&mut rho_pp);
+    Shake256::xof_chunks(&[&decoded.key_k, rnd, mu], &mut rho_pp);
 
     let mut kappa = 0u16;
     let w1_step = w1_poly_len::<GAMMA2>();
@@ -301,6 +295,7 @@ pub(crate) fn sign_mu_internal<
     let mut c_tilde = [0u8; C_TILDE_LEN];
     let mut hints = [[0u8; N]; K];
     let mut tmp = Poly::zero();
+    let mut acc_u64 = [0u64; N];
 
     let result = loop {
         // 1. y <- ExpandMask(rho'', kappa), and compute y_hat <- NTT(y).
@@ -326,12 +321,13 @@ pub(crate) fn sign_mu_internal<
 
         // 2. w <- INTT(A_hat * NTT(y)) row-by-row (avoids materializing the K*L matrix on stack).
         for r in 0..K {
-            w[r].coeffs.fill(0);
+            acc_u64.fill(0);
             for s in 0..L {
                 #[allow(clippy::cast_possible_truncation)]
                 let a_rs = rej_ntt_poly(&decoded.rho, s as u8, r as u8);
-                w[r].pointwise_mul_acc(&a_rs, &y_hat[s]);
+                Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs, &y_hat[s]);
             }
+            w[r].reduce_from_u64_acc(&acc_u64);
             inv_ntt(&mut w[r]);
 
             // Compute w1[r] = HighBits(w[r]) and pack immediately.
@@ -420,6 +416,7 @@ pub(crate) fn sign_mu_internal<
     // Zeroize all sensitive signing state before returning (`decoded` is zeroized on drop).
     rho_pp.zeroize();
     tmp.zeroize();
+    acc_u64.zeroize();
     for p in &mut y {
         p.zeroize();
     }
@@ -503,15 +500,17 @@ pub(crate) fn verify_mu_internal<
     //    and w'1 = UseHint(h, w'_approx)
     let w1_step = w1_poly_len::<GAMMA2>();
     let mut w1_encoded = [0u8; W1_LEN];
+    let mut acc_u64 = [0u64; N];
     let mut acc = Poly::zero();
     let mut ct1 = Poly::zero();
     for r in 0..K {
-        acc.coeffs.fill(0);
+        acc_u64.fill(0);
         for (s, z_s) in z_hat.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let a_rs = rej_ntt_poly(&rho, s as u8, r as u8);
-            acc.pointwise_mul_acc(&a_rs, z_s);
+            Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs, z_s);
         }
+        acc.reduce_from_u64_acc(&acc_u64);
 
         let start = 32 + r * T1_POLY_LEN;
         let mut t1_shifted = unpack_t1(&pk[start..start + T1_POLY_LEN]);

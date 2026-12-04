@@ -11,7 +11,7 @@ use crate::encoding::{
     byte_decode_12_mod, byte_encode_12, decode_decompressed, decode_decompressed_1,
     encode_compressed, encode_compressed_1,
 };
-use crate::ntt::{intt, multiply_ntts, polyvec_dot_ntt, polyvec_intt, polyvec_ntt};
+use crate::ntt::{intt, multiply_ntts_acc, polyvec_dot_ntt, polyvec_intt, polyvec_ntt};
 use crate::params::{POLY_BYTES, SEED_LEN};
 use crate::poly::{Poly, PolyVec};
 use crate::sampling::{sample_ntt, sample_poly_cbd};
@@ -29,11 +29,8 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
     debug_assert_eq!(dk_out.len(), POLY_BYTES * K);
 
     // Algorithm 13, line 1: (rho, sigma) <- G(d || k) (FIPS 203 Final domain separation!)
-    let mut g_in = [0u8; SEED_LEN + 1];
-    g_in[..SEED_LEN].copy_from_slice(d);
-    g_in[SEED_LEN] = K as u8;
-    let mut g_out = Sha3_512::digest(&g_in);
-    g_in.zeroize();
+    let k_byte = [K as u8];
+    let mut g_out = Sha3_512::digest_chunks(&[d, &k_byte]);
 
     let mut rho = [0u8; SEED_LEN];
     let mut sigma = [0u8; SEED_LEN];
@@ -67,8 +64,7 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
         let mut acc = Poly::zero();
         for (j, s_j) in s.polys.iter().enumerate() {
             let a_ij = sample_ntt(&rho, j as u8, i as u8);
-            let prod = multiply_ntts(&a_ij, s_j);
-            acc.add_assign(&prod);
+            multiply_ntts_acc(&mut acc, &a_ij, s_j);
         }
         acc.add_assign(&e.polys[i]);
         t_hat.polys[i] = acc;
@@ -143,8 +139,7 @@ pub(crate) fn kpke_encrypt<
         let mut acc = Poly::zero();
         for (j, y_j) in y.polys.iter().enumerate() {
             let a_t_ij = sample_ntt(&rho, i as u8, j as u8);
-            let prod = multiply_ntts(&a_t_ij, y_j);
-            acc.add_assign(&prod);
+            multiply_ntts_acc(&mut acc, &a_t_ij, y_j);
         }
         *u_i = acc;
     }

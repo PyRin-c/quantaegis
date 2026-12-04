@@ -14,9 +14,7 @@ use crate::poly::Poly;
 /// Samples a challenge polynomial `c` in `R_q` with exactly `TAU` coefficients in `{-1, +1}`
 /// (encoded as `{Q - 1, 1}`) and all remaining coefficients equal to `0`.
 pub(crate) fn sample_in_ball<const TAU: usize>(c_tilde: &[u8]) -> Poly {
-    let mut shake = Shake256::new();
-    shake.update(c_tilde);
-    let mut xof = shake.finalize_xof();
+    let mut xof = Shake256::xof_reader_from_chunks(&[c_tilde]);
 
     let mut sign_bytes = [0u8; 8];
     xof.squeeze(&mut sign_bytes);
@@ -45,10 +43,8 @@ pub(crate) fn sample_in_ball<const TAU: usize>(c_tilde: &[u8]) -> Poly {
 /// Note byte order specified by FIPS 204 Algorithm 32 (`ExpandA`):
 /// `rho` (32 bytes) || `col_s` (1 byte) || `row_r` (1 byte).
 pub(crate) fn rej_ntt_poly(rho: &[u8; 32], col_s: u8, row_r: u8) -> Poly {
-    let mut shake = Shake128::new();
-    shake.update(rho);
-    shake.update(&[col_s, row_r]);
-    let mut xof = shake.finalize_xof();
+    let suffix = [col_s, row_r];
+    let mut xof = Shake128::xof_reader_from_chunks(&[rho, &suffix]);
 
     let mut poly = Poly::zero();
     let mut block = [0u8; 168]; // One SHAKE128 rate block at a time for efficiency
@@ -94,10 +90,8 @@ const fn coeff_from_half_byte_eta4(b: u32) -> Option<u32> {
 
 /// FIPS 204 Algorithm 31 / 33: `RejBoundedPoly(rho_prime || IntegerToBytes(nonce, 2))`.
 pub(crate) fn rej_bounded_poly<const ETA: u32>(rho_prime: &[u8; 64], nonce: u16) -> Poly {
-    let mut shake = Shake256::new();
-    shake.update(rho_prime);
-    shake.update(&nonce.to_le_bytes());
-    let mut xof = shake.finalize_xof();
+    let nonce_bytes = nonce.to_le_bytes();
+    let mut xof = Shake256::xof_reader_from_chunks(&[rho_prime, &nonce_bytes]);
 
     let mut poly = Poly::zero();
     let mut block = [0u8; 136]; // One SHAKE256 rate block
@@ -139,14 +133,12 @@ pub(crate) fn rej_bounded_poly<const ETA: u32>(rho_prime: &[u8; 64], nonce: u16)
 
 /// FIPS 204 Algorithm 34: One polynomial of `ExpandMask(rho_pp, nonce)`.
 pub(crate) fn expand_mask_poly<const GAMMA1: u32>(rho_pp: &[u8; 64], nonce: u16) -> Poly {
-    let mut shake = Shake256::new();
-    shake.update(rho_pp);
-    shake.update(&nonce.to_le_bytes());
+    let nonce_bytes = nonce.to_le_bytes();
 
     let mut buf = [0u8; 640]; // max(576, 640)
     let len = z_poly_len::<GAMMA1>();
     debug_assert!(len <= buf.len());
-    shake.finalize_xof().squeeze(&mut buf[..len]);
+    Shake256::xof_chunks(&[rho_pp, &nonce_bytes], &mut buf[..len]);
     let poly = unpack_z::<GAMMA1>(&buf[..len]);
     buf.zeroize();
     poly

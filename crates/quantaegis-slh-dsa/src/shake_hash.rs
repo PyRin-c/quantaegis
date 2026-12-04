@@ -8,24 +8,16 @@ use crate::address::Adrs;
 /// `PRF(PK.seed, SK.seed, ADRS) = SHAKE256(PK.seed || ADRS || SK.seed, 8n)`.
 #[inline]
 pub(crate) fn prf<const N: usize>(pk_seed: &[u8; N], sk_seed: &[u8; N], adrs: &Adrs) -> [u8; N] {
-    let mut h = Shake256::new();
-    h.update(pk_seed);
-    h.update(adrs.as_bytes());
-    h.update(sk_seed);
     let mut out = [0u8; N];
-    h.finalize_xof().squeeze(&mut out);
+    Shake256::xof_chunks(&[pk_seed, adrs.as_bytes(), sk_seed], &mut out);
     out
 }
 
 /// `F(PK.seed, ADRS, M1) = SHAKE256(PK.seed || ADRS || M1, 8n)`.
 #[inline]
 pub(crate) fn hash_f<const N: usize>(pk_seed: &[u8; N], adrs: &Adrs, m1: &[u8; N]) -> [u8; N] {
-    let mut h = Shake256::new();
-    h.update(pk_seed);
-    h.update(adrs.as_bytes());
-    h.update(m1);
     let mut out = [0u8; N];
-    h.finalize_xof().squeeze(&mut out);
+    Shake256::xof_chunks(&[pk_seed, adrs.as_bytes(), m1], &mut out);
     out
 }
 
@@ -37,13 +29,8 @@ pub(crate) fn hash_h<const N: usize>(
     left: &[u8; N],
     right: &[u8; N],
 ) -> [u8; N] {
-    let mut h = Shake256::new();
-    h.update(pk_seed);
-    h.update(adrs.as_bytes());
-    h.update(left);
-    h.update(right);
     let mut out = [0u8; N];
-    h.finalize_xof().squeeze(&mut out);
+    Shake256::xof_chunks(&[pk_seed, adrs.as_bytes(), left, right], &mut out);
     out
 }
 

@@ -2,7 +2,7 @@
 
 use quantaegis_core::Zeroize;
 
-use crate::field::{abs_centered, add_mod, mul_mod, reduce_u64, sub_mod};
+use crate::field::{abs_centered, add_mod, mul_mod, reduce_u64_accum, sub_mod};
 use crate::params::{D, N, Q};
 
 /// A polynomial in `R_q` (or NTT domain `T_q`) with canonical coefficients in `[0, Q - 1]`.
@@ -61,7 +61,7 @@ impl Poly {
             *c = if shifted < u64::from(Q) {
                 shifted as u32
             } else {
-                reduce_u64(shifted)
+                reduce_u64_accum(shifted)
             };
         }
     }
@@ -83,12 +83,22 @@ impl Poly {
         }
     }
 
-    /// Pointwise multiply-accumulate in the NTT domain: `self += a * b`.
+    /// Accumulates unreduced 64-bit products `acc[i] += a[i] * b[i]` in the NTT domain.
+    ///
+    /// Up to 8 terms (`L <= 7` in FIPS 204 ML-DSA-87) can be accumulated before calling
+    /// [`Poly::reduce_from_u64_acc`], cutting modular reductions by `L`x.
     #[inline]
-    pub(crate) fn pointwise_mul_acc(&mut self, a: &Self, b: &Self) {
-        for i in 0..N {
-            let prod = mul_mod(a.coeffs[i], b.coeffs[i]);
-            self.coeffs[i] = add_mod(self.coeffs[i], prod);
+    pub(crate) fn pointwise_mul_acc_u64(acc: &mut [u64; N], a: &Self, b: &Self) {
+        for ((slot, &lhs), &rhs) in acc.iter_mut().zip(&a.coeffs).zip(&b.coeffs) {
+            *slot += u64::from(lhs) * u64::from(rhs);
+        }
+    }
+
+    /// Reduces an accumulated 64-bit product array (`<= 8 * (Q - 1)^2` per lane) into `self`.
+    #[inline]
+    pub(crate) fn reduce_from_u64_acc(&mut self, acc: &[u64; N]) {
+        for (dst, &val) in self.coeffs.iter_mut().zip(acc) {
+            *dst = reduce_u64_accum(val);
         }
     }
 

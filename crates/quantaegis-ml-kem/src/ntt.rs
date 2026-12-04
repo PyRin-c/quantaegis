@@ -118,8 +118,15 @@ const fn base_case_multiply(a0: u16, a1: u16, b0: u16, b1: u16, gamma: u16) -> (
 }
 
 /// Multiplication of two NTT-domain polynomials `MultiplyNTTs(f_hat, g_hat)` (FIPS 203, Algorithm 11).
+#[cfg(test)]
 pub(crate) fn multiply_ntts(f: &Poly, g: &Poly) -> Poly {
     let mut h = Poly::zero();
+    multiply_ntts_acc(&mut h, f, g);
+    h
+}
+
+/// Fused multiply-accumulate in the NTT domain `T_q`: `acc += MultiplyNTTs(f_hat, g_hat)`.
+pub(crate) fn multiply_ntts_acc(acc: &mut Poly, f: &Poly, g: &Poly) {
     for (i, &gamma) in GAMMAS.iter().enumerate() {
         let (c0, c1) = base_case_multiply(
             f.coeffs[2 * i],
@@ -128,18 +135,16 @@ pub(crate) fn multiply_ntts(f: &Poly, g: &Poly) -> Poly {
             g.coeffs[2 * i + 1],
             gamma,
         );
-        h.coeffs[2 * i] = c0;
-        h.coeffs[2 * i + 1] = c1;
+        acc.coeffs[2 * i] = add_mod(acc.coeffs[2 * i], c0);
+        acc.coeffs[2 * i + 1] = add_mod(acc.coeffs[2 * i + 1], c1);
     }
-    h
 }
 
 /// Computes the NTT-domain inner product `sum_{j=0..K} a[j] * b[j]` in `T_q`.
 pub(crate) fn polyvec_dot_ntt<const K: usize>(a: &PolyVec<K>, b: &PolyVec<K>) -> Poly {
     let mut acc = Poly::zero();
     for j in 0..K {
-        let prod = multiply_ntts(&a.polys[j], &b.polys[j]);
-        acc.add_assign(&prod);
+        multiply_ntts_acc(&mut acc, &a.polys[j], &b.polys[j]);
     }
     acc
 }

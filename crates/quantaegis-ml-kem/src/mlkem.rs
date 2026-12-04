@@ -127,12 +127,7 @@ pub(crate) fn mlkem_encaps_internal<
 ) -> ([u8; CT_LEN], SharedSecret) {
     // Algorithm 17, line 1: (K, r) <- G(m || H(ek))
     let h_ek = Sha3_256::digest(ek);
-    let mut g_in = [0u8; SEED_LEN + 32];
-    g_in[..SEED_LEN].copy_from_slice(m);
-    g_in[SEED_LEN..].copy_from_slice(&h_ek);
-
-    let mut g_out = Sha3_512::digest(&g_in);
-    g_in.zeroize();
+    let mut g_out = Sha3_512::digest_chunks(&[m, &h_ek]);
 
     let mut k_shared = [0u8; SHARED_SECRET_LEN];
     let mut r = [0u8; SEED_LEN];
@@ -180,11 +175,7 @@ pub(crate) fn mlkem_decaps_internal<
     let mut m_prime = kpke_decrypt::<K, DU, DV>(dk_pke, ct);
 
     // Algorithm 18, line 6: (K', r') <- G(m' || h)
-    let mut g_in = [0u8; SEED_LEN + 32];
-    g_in[..SEED_LEN].copy_from_slice(&m_prime);
-    g_in[SEED_LEN..].copy_from_slice(h);
-    let mut g_out = Sha3_512::digest(&g_in);
-    g_in.zeroize();
+    let mut g_out = Sha3_512::digest_chunks(&[&m_prime, h]);
 
     let mut k_prime = [0u8; SHARED_SECRET_LEN];
     let mut r_prime = [0u8; SEED_LEN];
