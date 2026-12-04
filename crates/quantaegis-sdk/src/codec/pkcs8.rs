@@ -124,8 +124,9 @@ pub(crate) struct OneAsymmetricKey<'a> {
 /// - `version` must be `v1` (0) or `v2` (1). Other values are rejected: their extension
 ///   fields are not defined.
 /// - `v1` forbids `publicKey`; with `v2` it is optional. (RFC 5958 says to emit `v2` only
-///   when `publicKey` is present, but `v2` without it is still valid ASN.1, and earlier releases
-///   of this SDK accepted it, so it is accepted.)
+///   when `publicKey` is present, but `v2` without it is still valid ASN.1 and carries nothing
+///   to check, so it is accepted. The ML-DSA and SLH-DSA decoders have always accepted it; the
+///   ML-KEM decoder used to accept `v1` only and now follows the same rule.)
 /// - `privateKeyAlgorithm.parameters` must be absent (RFC 9935 / RFC 9881 / RFC 9909).
 /// - `attributes`, if present, must be well-formed (each element is a DER `SEQUENCE`) and is
 ///   then **ignored**. Attributes are descriptive metadata such as a friendly name; they carry no

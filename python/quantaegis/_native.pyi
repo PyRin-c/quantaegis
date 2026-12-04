@@ -2,7 +2,8 @@
 
 Secret memory hygiene: the native layer zeroizes its own Rust-side copies of secret material
 (keys, seeds, derandomization inputs, shared secrets, decrypted plaintexts, PKCS#8 DER/PEM
-buffers) on every exit path, including errors. Python ``bytes`` and ``str`` objects that hold
+buffers) on every exit path, including errors, and borrows secret arguments instead of copying
+them where it can. Python ``bytes`` and ``str`` objects that hold
 secrets -- arguments you pass in and values returned to you (secret keys, seeds, shared secrets,
 plaintexts, private-key PEM text) -- are immutable and owned by the Python allocator, so this
 library cannot zeroize them; they may remain in process memory until the interpreter reuses it.
@@ -91,7 +92,7 @@ class PolicyViolationError(QuantAegisError):
     """Raised when a requested algorithm or key violates the active SecurityPolicy."""
 
 class SerializationError(QuantAegisError):
-    """Raised when PEM, DER, SPKI, PKCS#8, or agile wire encoding/decoding fails."""
+    """Raised when PEM, DER, SPKI, or PKCS#8 encoding/decoding fails."""
 
 class UnsupportedAlgorithmError(QuantAegisError):
     """Raised when an unknown or unsupported algorithm or security policy name is requested."""
@@ -184,9 +185,19 @@ class MlKem512:
     @staticmethod
     def validate_dk(dk: bytes) -> None: ...
     @staticmethod
-    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]: ...
+    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
+
+        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
+        values again only to re-derive the same key pair.
+        """
     @staticmethod
-    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]: ...
+    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
+
+        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
+        Reusing ``m`` yields the same ciphertext and shared secret.
+        """
 
 @final
 class MlKem768:
@@ -207,9 +218,19 @@ class MlKem768:
     @staticmethod
     def validate_dk(dk: bytes) -> None: ...
     @staticmethod
-    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]: ...
+    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
+
+        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
+        values again only to re-derive the same key pair.
+        """
     @staticmethod
-    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]: ...
+    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
+
+        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
+        Reusing ``m`` yields the same ciphertext and shared secret.
+        """
 
 @final
 class MlKem1024:
@@ -230,9 +251,19 @@ class MlKem1024:
     @staticmethod
     def validate_dk(dk: bytes) -> None: ...
     @staticmethod
-    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]: ...
+    def keygen_derand(d: bytes, z: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
+
+        Hazardous: ``d`` and ``z`` must come from a CSPRNG and be kept secret. Pass the same
+        values again only to re-derive the same key pair.
+        """
     @staticmethod
-    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]: ...
+    def encaps_derand(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
+
+        Hazardous: ``m`` must come from a CSPRNG, be kept secret and be fresh for every call.
+        Reusing ``m`` yields the same ciphertext and shared secret.
+        """
 
 @final
 class XWing:
@@ -251,9 +282,19 @@ class XWing:
     @staticmethod
     def validate_ek(ek: bytes) -> None: ...
     @staticmethod
-    def keygen_derand(sk: bytes) -> tuple[bytes, bytes]: ...
+    def keygen_derand(sk: bytes) -> tuple[bytes, bytes]:
+        """Deterministic key generation for known-answer tests. Use ``keygen()`` in production.
+
+        Hazardous: ``sk`` (the 32-byte seed) must come from a CSPRNG and be kept secret. Pass
+        the same value again only to re-derive the same key pair.
+        """
     @staticmethod
-    def encaps_derand(ek: bytes, eseed: bytes) -> tuple[bytes, bytes]: ...
+    def encaps_derand(ek: bytes, eseed: bytes) -> tuple[bytes, bytes]:
+        """Deterministic encapsulation for known-answer tests. Use ``encaps()`` in production.
+
+        Hazardous: ``eseed`` must come from a CSPRNG, be kept secret and be fresh for every
+        call. Reusing ``eseed`` yields the same ciphertext and shared secret.
+        """
 
 @final
 class MlDsaMuHasher:
@@ -511,7 +552,11 @@ class Envelope:
         The envelope's KEM algorithm is checked against ``policy`` first
         (``PolicyViolationError`` if forbidden). Only keys declaring that algorithm are parsed
         and tried, so legacy keys of other algorithms may remain in the ring during a migration.
-        A key whose wire header cannot be read raises ``InvalidKeyError``.
+
+        Every key's 7-byte wire header must be readable (``InvalidKeyError`` otherwise); the rest
+        of a key of another algorithm is not examined. A key of the envelope's algorithm that
+        fails to parse raises ``InvalidKeyError`` even if another key in the ring would decrypt.
+        ``secret_keys`` must contain ``bytes`` objects.
         """
     @staticmethod
     def inspect(envelope: bytes) -> tuple[str, str, int]: ...
@@ -603,7 +648,12 @@ class AgileSignature:
         The signature's algorithm is checked against ``policy`` first
         (``PolicyViolationError`` if forbidden). Only keys declaring that algorithm are parsed
         and tried, so legacy keys of other algorithms may remain in the ring during a migration.
-        A key whose wire header cannot be read raises ``InvalidKeyError``.
+
+        Every key's wire frame (11-byte header and declared length) must be well-formed
+        (``InvalidKeyError`` otherwise); the key material of a key of another algorithm is not
+        examined. A key of the signature's algorithm that fails to parse raises
+        ``InvalidKeyError`` even if another key in the ring would verify. A ``ctx`` longer than
+        255 bytes raises ``QuantAegisError``, as in ``verify``.
         """
     @staticmethod
     def inspect_verifying_key(

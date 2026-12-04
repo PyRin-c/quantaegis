@@ -19,8 +19,8 @@ pub enum SecurityPolicy {
     /// SLH-DSA, including Category 1 / 2 sets such as `ML-KEM-512`, and it allows hybrids. Every
     /// algorithm this SDK implements is in that set: ML-KEM, ML-DSA, SLH-DSA, `X-Wing` and
     /// `MLDSA65-Ed25519-SHA512`. Unlike [`Self::Permissive`], this policy states the compliance
-    /// intent explicitly, and it must reject any classical-only or non-NIST algorithm added in
-    /// the future. For a minimum security category, use [`Self::CryptrecCategory3Plus`].
+    /// intent explicitly, and it must reject any classical-only algorithm, and any post-quantum
+    /// algorithm NIST has not standardized, that is added in the future. For a minimum security category, use [`Self::CryptrecCategory3Plus`].
     NistPost2030,
     /// Aligned with **Japan CRYPTREC PQC List (2026)** baseline: enforces **NIST Category 3+**
     /// (`ML-KEM-768`, `ML-KEM-1024`, or `X-Wing`); rejects `ML-KEM-512`.

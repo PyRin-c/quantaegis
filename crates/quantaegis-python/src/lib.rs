@@ -12,8 +12,10 @@
 //! Every Rust-side copy of secret material (keys, seeds, derandomization inputs, shared secrets,
 //! decrypted plaintexts, PKCS#8 DER/PEM buffers) is held in a zeroize-on-drop container
 //! (`SecretBytes`, `SecretVec`, `SecretString`), so it is cleared on success, on `?` early
-//! returns, and on unwinding. Python `bytes` / `str` objects passed in or returned are immutable
-//! and owned by the Python allocator; this library cannot zeroize them.
+//! returns, and on unwinding. Secret arguments are borrowed from the caller's `bytes` objects, so
+//! a failed argument conversion leaves no Rust-side copy behind. Python `bytes` / `str` objects
+//! passed in or returned are immutable and owned by the Python allocator; this library cannot
+//! zeroize them.
 
 use std::ops::Deref;
 use std::sync::Mutex;
@@ -79,7 +81,7 @@ create_exception!(
     quantaegis._native,
     SerializationError,
     QuantAegisError,
-    "Raised when PEM, DER, SPKI, PKCS#8, or agile wire encoding/decoding fails."
+    "Raised when PEM, DER, SPKI, or PKCS#8 encoding/decoding fails."
 );
 create_exception!(
     quantaegis._native,
@@ -300,6 +302,17 @@ fn sha3_512<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
     PyBytes::new(py, &digest)
 }
 
+/// Copies an XOF output into a new Python `bytes` object.
+///
+/// `PyBytes::new` panics if Python cannot allocate the object, and a `PanicException` is not an
+/// `Exception`. `PyBytes::new_with` reports the failure as `MemoryError` instead.
+fn xof_output_to_bytes<'py>(py: Python<'py>, buf: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(py, buf.len(), |out| {
+        out.copy_from_slice(buf);
+        Ok(())
+    })
+}
+
 /// Computes `SHAKE128(data, output_len * 8)`.
 ///
 /// `output_len` is limited to 16 MiB; larger values raise `QuantAegisError` (a `ValueError`),
@@ -308,7 +321,7 @@ fn sha3_512<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
 fn shake128<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bound<'py, PyBytes>> {
     let mut buf = xof_output_buffer(output_len)?;
     py.detach(|| Shake128::xof(data, &mut buf));
-    Ok(PyBytes::new(py, &buf))
+    xof_output_to_bytes(py, &buf)
 }
 
 /// Computes `SHAKE256(data, output_len * 8)`.
@@ -319,7 +332,7 @@ fn shake128<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bo
 fn shake256<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bound<'py, PyBytes>> {
     let mut buf = xof_output_buffer(output_len)?;
     py.detach(|| Shake256::xof(data, &mut buf));
-    Ok(PyBytes::new(py, &buf))
+    xof_output_to_bytes(py, &buf)
 }
 
 macro_rules! define_py_ml_kem {
@@ -672,24 +685,30 @@ impl PyEnvelope {
     /// The envelope's KEM algorithm is checked against `policy` first; only keys declaring that
     /// algorithm are then parsed and tried, so legacy keys of other (possibly policy-forbidden)
     /// algorithms may stay in the ring during a migration.
+    ///
+    /// Every key's 7-byte wire header must be readable (`InvalidKeyError` otherwise); the rest of
+    /// a key of another algorithm is not examined. A key of the envelope's algorithm that fails
+    /// to parse raises `InvalidKeyError` even if another key in the ring would decrypt.
     #[staticmethod]
     #[pyo3(signature = (secret_keys, envelope, *, aad = None, policy = "cryptrec_category3_plus"))]
     fn open_with_keyring(
         py: Python<'_>,
-        secret_keys: Vec<Vec<u8>>,
+        secret_keys: Vec<Bound<'_, PyBytes>>,
         envelope: &[u8],
         aad: Option<&[u8]>,
         policy: &str,
     ) -> PyResult<Py<PyBytes>> {
-        // Take ownership of the extracted copies first so they are zeroized on every exit path.
-        let secret_keys: Vec<SecretVec> = secret_keys.into_iter().map(SecretVec).collect();
+        // Borrow the key bytes from the Python objects instead of extracting `Vec<Vec<u8>>`:
+        // PyO3 would drop such copies unwiped if a later element or argument failed to convert.
+        // `bytes` is immutable and the list keeps every object alive for the whole call.
+        let secret_keys: Vec<&[u8]> = secret_keys.iter().map(PyBytesMethods::as_bytes).collect();
         let pol = parse_policy(policy)?;
         let aad = aad.unwrap_or(&[]);
         let pt = py.detach(|| -> PyResult<_> {
             let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
             pol.validate_kem(hdr.kem).map_err(map_qa_err)?;
             let mut candidates = Vec::new();
-            for raw in &secret_keys {
+            for &raw in &secret_keys {
                 // Keys of other algorithms are skipped without being parsed or policy-checked.
                 if AgileSecretKey::wire_algorithm(raw).map_err(map_key_err)? == hdr.kem {
                     candidates
@@ -924,8 +943,13 @@ impl PyAgileSignature {
     /// algorithm are then parsed and tried, so legacy keys of other (possibly policy-forbidden)
     /// algorithms may stay in the ring during a migration.
     ///
+    /// Every key's wire frame (11-byte header and declared length) must be well-formed
+    /// (`InvalidKeyError` otherwise); the key material of a key of another algorithm is not
+    /// examined. A key of the signature's algorithm that fails to parse raises `InvalidKeyError`
+    /// even if another key in the ring would verify.
+    ///
     /// Returns the matched signature algorithm name on success; raises `VerificationError`
-    /// or `PolicyViolationError` otherwise.
+    /// or `PolicyViolationError` otherwise, and `QuantAegisError` if `ctx` exceeds 255 bytes.
     #[staticmethod]
     #[pyo3(signature = (verifying_keys, msg, signature, *, ctx = None, policy = "cryptrec_category3_plus"))]
     fn verify_with_keyring(

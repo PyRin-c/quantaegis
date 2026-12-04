@@ -2,6 +2,7 @@
 wrong-length keys / signatures / ciphertexts, and the SHAKE output-length limit.
 """
 
+import base64
 import hashlib
 
 import pytest
@@ -26,15 +27,19 @@ from quantaegis import (
     SlhDsaShake128f,
     VerificationError,
     XWing,
+    ml_dsa_private_from_pkcs8_der,
+    ml_dsa_private_from_pkcs8_pem,
     ml_dsa_public_to_spki_der,
     ml_dsa_seed_to_pkcs8_der,
     ml_dsa_seed_to_pkcs8_pem,
+    ml_kem_private_from_pkcs8_der,
     ml_kem_private_from_pkcs8_pem,
     ml_kem_public_to_spki_pem,
     ml_kem_seed_to_pkcs8_der,
     ml_kem_seed_to_pkcs8_pem,
     shake128,
     shake256,
+    slh_dsa_private_from_pkcs8_der,
     slh_dsa_private_from_pkcs8_pem,
     slh_dsa_private_to_pkcs8_der,
     slh_dsa_private_to_pkcs8_pem,
@@ -87,6 +92,27 @@ def test_envelope_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
     # A key of the matching algorithm with a malformed body still raises.
     with pytest.raises(InvalidKeyError):
         Envelope.open_with_keyring([new_sk[:-1]], env_new, aad=AAD, policy=HYBRID)
+    # A key of another algorithm is not examined beyond its 7-byte wire header.
+    for damaged in (legacy_sk[:-1], legacy_sk[:7]):
+        assert (
+            Envelope.open_with_keyring([damaged, new_sk], env_new, aad=AAD, policy=HYBRID)
+            == b"hybrid-record"
+        )
+
+    # Ring elements must be `bytes`. The keys are borrowed, not copied, so a bad element or a
+    # bad later argument fails without leaving key copies behind in the native layer.
+    for bad_ring in ([new_sk, "oops"], [new_sk, bytearray(new_sk)], [new_sk, None]):
+        with pytest.raises(TypeError):
+            Envelope.open_with_keyring(bad_ring, env_new, aad=AAD, policy=HYBRID)
+    with pytest.raises(TypeError):
+        Envelope.open_with_keyring([new_sk], "not-bytes", aad=AAD, policy=HYBRID)
+    with pytest.raises(TypeError):
+        Envelope.open_with_keyring([new_sk], env_new, aad="not-bytes", policy=HYBRID)
+    # Any sequence of `bytes` is accepted.
+    assert (
+        Envelope.open_with_keyring((legacy_sk, new_sk), env_new, aad=AAD, policy=HYBRID)
+        == b"hybrid-record"
+    )
 
 
 def test_signature_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
@@ -121,6 +147,33 @@ def test_signature_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
         AgileSignature.verify_with_keyring(
             [new_vk, b"QAVK"], msg, sig_new, ctx=ctx, policy=HYBRID
         )
+    # A verifying-key frame declares its length, so a truncated key of another algorithm is a
+    # malformed frame and raises too.
+    with pytest.raises(InvalidKeyError):
+        AgileSignature.verify_with_keyring(
+            [legacy_vk[:-1], new_vk], msg, sig_new, ctx=ctx, policy=HYBRID
+        )
+    # A well-framed key of another algorithm is skipped whatever its key material is.
+    assert (
+        AgileSignature.verify_with_keyring(
+            [_reframe(legacy_vk, b"\x00" * 16), new_vk], msg, sig_new, ctx=ctx, policy=HYBRID
+        )
+        == "MLDSA65-Ed25519-SHA512"
+    )
+
+    # An over-long context is an argument error, exactly as in `verify`. It is not reported
+    # as a failed verification.
+    for call in (
+        lambda: AgileSignature.verify(new_vk, msg, sig_new, ctx=b"c" * 256, policy=HYBRID),
+        lambda: AgileSignature.verify_with_keyring(
+            [new_vk], msg, sig_new, ctx=b"c" * 256, policy=HYBRID
+        ),
+    ):
+        with pytest.raises(QuantAegisError) as excinfo:
+            call()
+        assert excinfo.type is QuantAegisError
+    with pytest.raises(VerificationError):
+        AgileSignature.verify_with_keyring([new_vk], msg, sig_new, ctx=b"c" * 255, policy=HYBRID)
 
 
 # --- Wrong-length inputs raise the documented exception subclass ------------------------
@@ -319,6 +372,77 @@ def test_codec_wrong_length_keys_and_seeds() -> None:
         "SLH-DSA-SHAKE-128f",
         slh_sk,
     )
+
+
+# --- RFC 5958 version 1 private keys that carry the public key ---------------------------
+
+
+def _der(tag: int, body: bytes) -> bytes:
+    n = len(body)
+    if n < 0x80:
+        return bytes([tag, n]) + body
+    size = (n.bit_length() + 7) // 8
+    return bytes([tag, 0x80 | size]) + n.to_bytes(size, "big") + body
+
+
+def _with_public_key(pkcs8_v0: bytes, public_key: bytes, version: int = 1) -> bytes:
+    """Rebuilds a version-0 PKCS#8 key as `OneAsymmetricKey` with a `[1] publicKey` field."""
+    header = 2 if pkcs8_v0[1] < 0x80 else 2 + (pkcs8_v0[1] & 0x7F)
+    body = pkcs8_v0[header:]
+    assert pkcs8_v0[0] == 0x30 and body[:3] == b"\x02\x01\x00"
+    return _der(0x30, bytes([0x02, 0x01, version]) + body[3:] + _der(0x81, b"\x00" + public_key))
+
+
+def _pem(der: bytes) -> str:
+    return (
+        "-----BEGIN PRIVATE KEY-----\n"
+        + base64.encodebytes(der).decode("ascii")
+        + "-----END PRIVATE KEY-----\n"
+    )
+
+
+def test_pkcs8_version1_keys_with_public_key_are_imported() -> None:
+    permissive = SecurityPolicy.PERMISSIVE
+
+    kem_seed = bytes(range(64))
+    kem_ek, _ = MlKem768.keygen_derand(kem_seed[:32], kem_seed[32:])
+    kem_other_ek, _ = MlKem768.keygen()
+    kem_v0 = ml_kem_seed_to_pkcs8_der("ml-kem-768", kem_seed)
+
+    dsa_seed = bytes(range(32))
+    dsa_pk, _ = MlDsa65.from_seed(dsa_seed)
+    dsa_other_pk, _ = MlDsa65.keygen()
+    dsa_v0 = ml_dsa_seed_to_pkcs8_der("ml-dsa-65", dsa_seed)
+
+    slh_pk, slh_sk = SlhDsaShake128f.keygen()
+    slh_other_pk, _ = SlhDsaShake128f.keygen()
+    slh_v0 = slh_dsa_private_to_pkcs8_der("slh-dsa-shake-128f", slh_sk)
+
+    for v0, pk, other_pk, from_der, from_pem in (
+        (kem_v0, kem_ek, kem_other_ek, ml_kem_private_from_pkcs8_der, ml_kem_private_from_pkcs8_pem),
+        (dsa_v0, dsa_pk, dsa_other_pk, ml_dsa_private_from_pkcs8_der, ml_dsa_private_from_pkcs8_pem),
+        (slh_v0, slh_pk, slh_other_pk, slh_dsa_private_from_pkcs8_der, slh_dsa_private_from_pkcs8_pem),
+    ):
+        expected = from_der(v0, policy=permissive)
+        v1 = _with_public_key(v0, pk)
+        # The same private key is recovered with and without the public key, from DER and PEM.
+        assert from_der(v1, policy=permissive) == expected
+        assert from_pem(_pem(v0), policy=permissive) == expected
+        assert from_pem(_pem(v1), policy=permissive) == expected
+
+        # Rejected: a public key of another key pair, a public key under version 0, an
+        # unknown version, and data after the last field.
+        for bad in (
+            _with_public_key(v0, other_pk),
+            _with_public_key(v0, pk[:-1]),
+            _with_public_key(v0, pk, version=0),
+            _with_public_key(v0, pk, version=2),
+            v1 + b"\x00",
+        ):
+            with pytest.raises(QuantAegisError):
+                from_der(bad, policy=permissive)
+        with pytest.raises(QuantAegisError):
+            from_pem(_pem(_with_public_key(v0, other_pk)), policy=permissive)
 
 
 # --- SHAKE output-length limit ----------------------------------------------------------

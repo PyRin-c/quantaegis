@@ -15,7 +15,9 @@
 //!     validated by recomputing `KeyGen_internal(seed)` and checking byte-for-byte equality
 //!     in constant time.
 //! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
-//!   `version` 1 with an optional `[1] publicKey`, which must belong to the private key.
+//!   `version` 1 with an optional `[1] publicKey`. For `seed` and `both` it must equal the key
+//!   derived from the seed. For `expandedKey` it must match the `rho` and `tr` stored in the
+//!   private key (an expanded key carries no seed to re-derive `t1` from).
 //!   Optional `[0] attributes` are accepted and ignored. Encoders emit `version` 0 without a
 //!   public key.
 //! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
@@ -195,6 +197,10 @@ fn with_keypair_from_seed<T>(
 /// (FIPS 204 Algorithm 24: `sk = rho (32) || K (32) || tr (64) || s1 || s2 || t0`).
 const SK_TR_RANGE: core::ops::Range<usize> = 64..128;
 
+/// Byte range of the public seed `rho` at the start of both an expanded ML-DSA signing key and a
+/// verifying key (FIPS 204 Algorithm 22: `pk = rho (32) || t1`).
+const RHO_RANGE: core::ops::Range<usize> = 0..32;
+
 /// Checks an RFC 5958 `publicKey` against a verifying key derived from the seed.
 fn check_derived_public_key(derived: &[u8], public_key: Option<&[u8]>) -> Result<()> {
     match public_key {
@@ -207,9 +213,13 @@ fn check_derived_public_key(derived: &[u8], public_key: Option<&[u8]>) -> Result
 /// to re-derive the verifying key from.
 ///
 /// It compares `tr = SHAKE256(public_key, 64)` with the `tr` that FIPS 204 stores in the expanded
-/// key. By SHAKE256 collision resistance this binds `public_key` to the key's `tr`.
-/// Recomputing `t1` from `s1` and `s2` instead would need a public key-derivation API in
-/// `quantaegis-ml-dsa`.
+/// key, and the `rho` of both. By SHAKE256 collision resistance this binds `public_key` to the
+/// key's `tr`.
+///
+/// This does **not** prove that `s1`, `s2` and `t0` belong to `public_key`: recomputing `t1`
+/// from them would need a public key-derivation API in `quantaegis-ml-dsa`. The same limit
+/// applies to an `expandedKey` imported without a `publicKey`, whose internal consistency is
+/// not checked either. Only the `seed` and `both` forms are fully re-derived.
 fn check_expanded_public_key(
     alg: SignatureAlgorithm,
     sk: &AgileSigningKey,
@@ -230,11 +240,11 @@ fn check_expanded_public_key(
             .tr(),
         _ => return Err(Error::InvalidSigningKey),
     };
-    let stored_tr = sk
-        .expose_raw_bytes()
-        .get(SK_TR_RANGE)
-        .ok_or(Error::InvalidSigningKey)?;
-    if ct_eq_slice(&tr, stored_tr).into_bool() {
+    let raw = sk.expose_raw_bytes();
+    let stored_tr = raw.get(SK_TR_RANGE).ok_or(Error::InvalidSigningKey)?;
+    let stored_rho = raw.get(RHO_RANGE).ok_or(Error::InvalidSigningKey)?;
+    let public_rho = public_key.get(RHO_RANGE).ok_or(Error::InvalidSigningKey)?;
+    if (ct_eq_slice(&tr, stored_tr) & ct_eq_slice(public_rho, stored_rho)).into_bool() {
         Ok(())
     } else {
         Err(Error::InvalidSigningKey)
@@ -247,7 +257,8 @@ fn check_expanded_public_key(
 /// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
 /// `[1] publicKey` is present (only allowed with `version` 1), it must belong to the private
 /// key, otherwise the key is rejected. For `seed` and `both` it must equal the verifying key
-/// derived from the seed. For `expandedKey` its hash must equal the stored `tr`.
+/// derived from the seed. For `expandedKey` its hash must equal the stored `tr` and its `rho`
+/// the stored `rho`; the secret vectors of an `expandedKey` are not checked against it.
 /// `[0] attributes` are accepted and ignored. See `crate::codec::pkcs8::parse` for the exact
 /// rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
@@ -498,6 +509,26 @@ mod tests {
                     .unwrap_or_else(|| unreachable!());
                 assert_eq!(
                     decode_pkcs8_pem(policy, &bad_pem).err(),
+                    Some(Error::InvalidSigningKey)
+                );
+            }
+
+            // `expandedKey` + `publicKey`: a key whose `tr` was replaced by another key's `tr` is
+            // rejected together with that other public key, because its `rho` differs. So is the
+            // honest pair once the private key's `rho` is damaged.
+            let mut spliced = expected.to_vec();
+            spliced[SK_TR_RANGE].copy_from_slice(&other.signing.expose_raw_bytes()[SK_TR_RANGE]);
+            let mut bad_rho = expected.to_vec();
+            bad_rho[5] ^= 0x01;
+            for (raw, with_pk) in [(&spliced, other_pk), (&bad_rho, pk)] {
+                let sk = AgileSigningKey::from_raw(policy, alg, raw)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                let der = encode_pkcs8_expanded_der(&sk)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(
+                    decode_pkcs8_der(policy, &v2_with_public_key(&der, with_pk)).err(),
                     Some(Error::InvalidSigningKey)
                 );
             }

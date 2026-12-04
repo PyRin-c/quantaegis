@@ -381,6 +381,19 @@ fn is_pem_whitespace(c: u8) -> u8 {
         | base64::ct_eq_byte(c, b'\r')
 }
 
+/// Returns the offset of the first occurrence of `boundary` (which starts with `-`) in `text`,
+/// like `str::find`, but comparing it only at positions that hold a `-`.
+///
+/// The work done therefore depends only on where `-` occurs in `text`. Base64 text never
+/// contains `-`, so a secret body is skipped without any step depending on its value.
+fn find_boundary(text: &[u8], boundary: &[u8]) -> Option<usize> {
+    debug_assert!(boundary.first() == Some(&b'-'));
+    text.iter()
+        .enumerate()
+        .find(|&(i, &c)| c == b'-' && text[i..].starts_with(boundary))
+        .map(|(i, _)| i)
+}
+
 /// Decodes the first PEM block labelled `expected_label` in `pem` into a zeroize-on-drop buffer.
 ///
 /// # Side channels
@@ -390,8 +403,11 @@ fn is_pem_whitespace(c: u8) -> u8 {
 /// Such a step can only reveal where non-alphabet characters (line breaks, the closing boundary)
 /// are, i.e. the PEM layout, which is not secret:
 ///
-/// - The opening boundary is found with `str::find`. The search stops at the first match, so
-///   it reads only the explanatory text in front of the body.
+/// - The opening boundary is compared only at positions that hold a `-`. `-` is not a base64
+///   character, so the scan skips every body character of an earlier block (for example a
+///   private key placed in front of the wanted block) with the same comparison outcome, and the
+///   boundary text is compared only against boundary lines. A substring search such as
+///   `str::find` is avoided for the same reason as for the closing boundary below.
 /// - The body ends at the first `-` after the opening boundary. `-` is not a base64 character,
 ///   so the byte-by-byte comparison is false for every secret character and stops only at
 ///   the closing boundary, which is then compared in full. A substring search for
@@ -408,7 +424,9 @@ pub(crate) fn decode_pem(expected_label: &str, pem: &str) -> Result<SecretVec> {
     let begin = format!("-----BEGIN {expected_label}-----");
     let end = format!("-----END {expected_label}-----");
 
-    let start = pem.find(&begin).ok_or(Error::InvalidEncapsulationKey)? + begin.len();
+    let start = find_boundary(pem.as_bytes(), begin.as_bytes())
+        .ok_or(Error::InvalidEncapsulationKey)?
+        + begin.len();
     let after_begin = &pem.as_bytes()[start..];
     let body_len = after_begin
         .iter()
@@ -699,6 +717,27 @@ mod tests {
             ok("-----BEGIN PRIVATE KEY-----\nZg==\n-----END PRIVATE KEY-----"),
             Some(b"f".to_vec())
         );
+        // The wanted block may follow other blocks and text containing `-`. The opening boundary
+        // is found exactly where `str::find` would find it.
+        let bundle = concat!(
+            "key - bundle --\n",
+            "-----BEGIN PUBLIC KEY-----\nYmFy\n-----END PUBLIC KEY-----\n",
+            "------BEGIN PRIVATE KEY-----\nZm9v\n-----END PRIVATE KEY-----\n",
+        );
+        assert_eq!(ok(bundle), Some(b"foo".to_vec()));
+        assert_eq!(
+            decode_pem("PUBLIC KEY", bundle).ok().map(|v| v.to_vec()),
+            Some(b"bar".to_vec())
+        );
+        for text in [bundle, "", "-", "no boundary", "-----BEGIN PRIVATE KEY----"] {
+            for label in ["PRIVATE KEY", "PUBLIC KEY", "X"] {
+                let boundary = format!("-----BEGIN {label}-----");
+                assert_eq!(
+                    find_boundary(text.as_bytes(), boundary.as_bytes()),
+                    text.find(&boundary)
+                );
+            }
+        }
         // Rejected: non-canonical trailing bits, bad padding, invalid characters, empty body,
         // missing / mismatched closing boundary.
         for bad in [

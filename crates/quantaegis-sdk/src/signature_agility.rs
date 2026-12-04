@@ -17,6 +17,13 @@ use crate::OsRng;
 use crate::algorithm::SignatureAlgorithm;
 use crate::policy::SecurityPolicy;
 
+/// Maximum context length shared by every supported signature scheme (FIPS 204, FIPS 205 and the
+/// composite scheme all use 255).
+const MAX_CTX_LEN: usize = quantaegis_ml_dsa::MAX_CTX_LEN;
+const _: () = assert!(
+    quantaegis_slh_dsa::MAX_CTX_LEN == MAX_CTX_LEN && mldsa65_ed25519::MAX_CTX_LEN == MAX_CTX_LEN
+);
+
 const VERIFYING_KEY_MAGIC: [u8; 4] = *b"QAVK";
 const SIGNING_KEY_MAGIC: [u8; 4] = *b"QASG";
 const SIGNATURE_MAGIC: [u8; 4] = *b"QADS";
@@ -189,6 +196,10 @@ impl AgileVerifyingKey {
 
     /// Verifies `sig` against a keyring of trusted verifying keys for zero-downtime migration
     /// across signature algorithms (e.g., `ML-DSA-65`, `MLDSA65-Ed25519-SHA512`, `SLH-DSA-SHAKE-192f`).
+    ///
+    /// Returns [`Error::PolicyViolation`] if the signature's algorithm is not allowed,
+    /// [`Error::ContextTooLong`] if `ctx` exceeds 255 bytes, and [`Error::InvalidSignature`] if
+    /// no key of the signature's algorithm verifies it.
     pub fn verify_with_keyring(
         policy: SecurityPolicy,
         keyring: &[&Self],
@@ -198,6 +209,14 @@ impl AgileVerifyingKey {
     ) -> Result<SignatureAlgorithm> {
         let sig_alg = sig.algorithm();
         policy.validate_signature(sig_alg)?;
+        // Every supported scheme limits `ctx` to 255 bytes. Report the caller's argument error
+        // here, as `verify` does. The loop below would turn it into `InvalidSignature`.
+        if ctx.len() > MAX_CTX_LEN {
+            return Err(Error::ContextTooLong {
+                max: MAX_CTX_LEN,
+                actual: ctx.len(),
+            });
+        }
         for vk in keyring {
             if vk.algorithm() == sig_alg && vk.verify(policy, msg, ctx, sig).is_ok() {
                 return Ok(sig_alg);
@@ -820,6 +839,34 @@ mod tests {
             ),
             Ok(SignatureAlgorithm::SlhDsaShake192f)
         );
+    }
+
+    #[test]
+    fn keyring_verification_reports_an_over_long_context_as_such() {
+        let policy = SecurityPolicy::CryptrecCategory3Plus;
+        let kp = AgileSigningKeyPair::generate(policy, SignatureAlgorithm::MlDsa65)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig = kp
+            .signing
+            .sign(policy, b"msg", b"ctx")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let keyring = [&kp.verifying];
+        let verify = |ctx: &[u8]| {
+            AgileVerifyingKey::verify_with_keyring(policy, &keyring, b"msg", ctx, &sig)
+        };
+
+        assert_eq!(verify(b"ctx"), Ok(SignatureAlgorithm::MlDsa65));
+        // The caller's argument error, not a forged signature.
+        assert_eq!(
+            verify(&[0u8; 256]),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256
+            })
+        );
+        assert_eq!(verify(&[0u8; 255]), Err(Error::InvalidSignature));
     }
 
     #[test]
