@@ -76,15 +76,15 @@ const fn nonzero_mask(x: i16) -> i16 {
 /// Only the position inside the input (a function of the public length) selects between data
 /// characters and `=` padding.
 pub(crate) fn encode(src: &[u8], mut emit: impl FnMut(u8)) {
-    let mut chunks = src.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rem) = src.as_chunks::<3>();
+    for chunk in chunks {
         let (b0, b1, b2) = (chunk[0], chunk[1], chunk[2]);
         emit(encode_6bits(b0 >> 2));
         emit(encode_6bits(((b0 << 4) | (b1 >> 4)) & 0x3F));
         emit(encode_6bits(((b1 << 2) | (b2 >> 6)) & 0x3F));
         emit(encode_6bits(b2 & 0x3F));
     }
-    match *chunks.remainder() {
+    match *rem {
         [b0] => {
             emit(encode_6bits(b0 >> 2));
             emit(encode_6bits((b0 << 4) & 0x3F));
@@ -127,7 +127,7 @@ pub(crate) fn decode(src: &[u8]) -> Result<SecretVec> {
     // Negative as soon as any decoded value is -1 (invalid) or a canonicality check fails.
     let mut err: i16 = 0;
 
-    for chunk in src[..full_blocks * 4].chunks_exact(4) {
+    for chunk in src[..full_blocks * 4].as_chunks::<4>().0 {
         let c0 = decode_6bits(chunk[0]);
         let c1 = decode_6bits(chunk[1]);
         let c2 = decode_6bits(chunk[2]);

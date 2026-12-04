@@ -55,7 +55,7 @@ pub(crate) fn rej_ntt_poly(rho: &[u8; 32], col_s: u8, row_r: u8) -> Poly {
     let mut j = 0usize;
     while j < N {
         xof.squeeze(&mut block);
-        for chunk in block.chunks_exact(3) {
+        for chunk in block.as_chunks::<3>().0 {
             let z = u32::from(chunk[0])
                 | (u32::from(chunk[1]) << 8)
                 | (u32::from(chunk[2] & 0x7F) << 16);
