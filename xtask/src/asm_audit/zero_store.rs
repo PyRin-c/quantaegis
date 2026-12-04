@@ -449,11 +449,23 @@ mod arm {
         .is_some_and(|r| r == "sp")
     }
 
-    fn is_branch(stem: &str) -> bool {
-        matches!(stem, "b" | "bx" | "cbz" | "cbnz")
+    fn is_call(stem: &str) -> bool {
+        matches!(stem, "bl" | "blx")
+            || stem
+                .strip_prefix("blx")
+                .or_else(|| stem.strip_prefix("bl"))
+                .is_some_and(|cond| ARM_CONDITION_CODES.contains(&cond))
+    }
+
+    fn is_tail_branch(stem: &str) -> bool {
+        stem == "b"
             || stem
                 .strip_prefix('b')
                 .is_some_and(|cond| ARM_CONDITION_CODES.contains(&cond))
+    }
+
+    fn is_branch(stem: &str) -> bool {
+        is_tail_branch(stem) || matches!(stem, "bx" | "cbz" | "cbnz")
     }
 
     pub(super) fn step(insn: &Instruction, flavor: Flavor, zeroed: &mut BTreeSet<String>) -> bool {
@@ -461,12 +473,12 @@ mod arm {
         let stem = insn.mnemonic.split('.').next().unwrap_or_default();
         let ops = insn.operands.as_slice();
 
-        if matches!(stem, "bl" | "blx") {
+        if is_call(stem) {
             let fill = is_zero_fill_call(ops.first(), flavor, zeroed);
             zeroed.clear();
             return fill;
         }
-        if stem == "b" {
+        if is_tail_branch(stem) {
             return is_zero_fill_call(ops.first(), flavor, zeroed);
         }
 
@@ -1029,9 +1041,17 @@ mod tests {
         let neon = "\tvmov.i32\tq8, #0x0\n\tvst1.64\t{d16, d17}, [r0]!\n";
         assert!(zero_store_line(THUMB, neon).is_some());
         assert!(zero_store_line(THUMB, "\tbl\t__aeabi_memclr4\n").is_some());
+        assert!(
+            zero_store_line(
+                THUMB,
+                "\tcmp\tr1, #0\n\tittt\tne\n\tmovne\tr0, r4\n\tmovne\tr1, r5\n\tblne\t__aeabi_memclr\n"
+            )
+            .is_some()
+        );
+        assert!(zero_store_line(THUMB, "\tbne\t__aeabi_memclr8\n").is_some());
         assert!(zero_store_line(THUMB, "\tmovs\tr1, #0\n\tbl\tmemset\n").is_some());
-        // Rejected: spill to the stack and register moves.
-        let spill = "\tmovs\tr2, #0\n\tstr\tr2, [sp, #4]\n\tmov\tr1, r0\n\tpush\t{r4, lr}\n";
+        // Rejected: spill to the stack, register moves, and non-zero-fill conditional branches.
+        let spill = "\tmovs\tr2, #0\n\tstr\tr2, [sp, #4]\n\tmov\tr1, r0\n\tpush\t{r4, lr}\n\tblne\tother_fn\n\tbne\t.LBB0_1\n";
         assert_eq!(zero_store_line(THUMB, spill), None);
     }
 
