@@ -38,6 +38,7 @@ pub(crate) const fn decompress_d(y: u16, d: u32) -> u16 {
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn byte_encode_12(poly: &Poly, out: &mut [u8]) {
     debug_assert_eq!(out.len(), 384);
+    let out = &mut out[..384];
     for i in 0..128 {
         let c0 = poly.coeffs[2 * i];
         let c1 = poly.coeffs[2 * i + 1];
@@ -55,6 +56,7 @@ pub(crate) fn byte_encode_12(poly: &Poly, out: &mut [u8]) {
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn check_encoded_12_ct(bytes: &[u8]) -> Choice {
     debug_assert_eq!(bytes.len(), 384);
+    let bytes = &bytes[..384];
     let mut invalid: u16 = 0;
     for i in 0..128 {
         let b0 = u16::from(bytes[3 * i]);
@@ -74,6 +76,7 @@ pub(crate) fn check_encoded_12_ct(bytes: &[u8]) -> Choice {
 /// `ByteDecode_12(B)` reducing each 12-bit integer modulo `q = 3329` (FIPS 203, Algorithm 6, `d = 12`).
 pub(crate) fn byte_decode_12_mod(bytes: &[u8]) -> Poly {
     debug_assert_eq!(bytes.len(), 384);
+    let bytes = &bytes[..384];
     let mut poly = Poly::zero();
     for i in 0..128 {
         let b0 = u16::from(bytes[3 * i]);

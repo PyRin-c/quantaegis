@@ -12,15 +12,61 @@
 
 use crate::params::Q;
 
+/// `q` as a signed 32-bit integer (`8_380_417`).
+pub(crate) const Q_I32: i32 = Q as i32;
+
+/// Montgomery inverse `q^{-1} mod 2^32 = 58_728_449` (`q * QINV == 1 mod 2^32`).
+const QINV: i32 = 58_728_449;
+
+/// Montgomery factor `R = 2^32 mod q = 4_193_792`.
+pub(crate) const MONT_R: u32 = ((1u64 << 32) % (Q as u64)) as u32;
+
+/// Compile-time proof that `Q * QINV == 1 (mod 2^32)`.
+const _: () = {
+    assert!(Q_I32.wrapping_mul(QINV) == 1);
+};
+
 /// `(q - 1) / 2 = 4_190_208`.
 pub(crate) const HALF_Q: u32 = (Q - 1) / 2;
 
-/// Barrett reciprocal `M = floor(2^64 / q)` for division-free 64-bit reduction.
-///
-/// For every `x: u64`, letting `q_est = floor(x * M / 2^64)`, the residual
-/// `r = x - q_est * q` satisfies `0 <= r < 2q`, requiring only a single branchless
-/// conditional subtraction of `Q`.
+/// Barrett reciprocal `M = floor(2^64 / q)` for division-free 64-bit reduction over all `u64`.
+#[cfg(test)]
 const BARRETT_M64: u64 = ((1u128 << 64) / (Q as u128)) as u64;
+
+/// 64-bit Barrett reciprocal `M52 = floor(2^52 / q) = 537_395_648` for division-free,
+/// `u128`-free reduction of accumulated products `x <= 8 * (q - 1)^2`.
+///
+/// Proof that `0 <= x - q_est * q < 2 * q` for every `0 <= x <= 8 * (q - 1)^2`:
+/// Writing `x = 2^20 * h + l` (`l < 2^20`, `h <= 535_822_336`) and `2^52 = M52 * q + r_m`
+/// (`r_m < q`), `q_est = floor((h * M52) / 2^32) <= floor(x / q)` and
+/// `x - q_est * q < 2^20 + q + (h * r_m) / 2^32 < 1_048_576 + 8_380_417 + 1_045_510 = 10_474_503 < 2 * q`.
+const BARRETT_M52: u64 = (1u64 << 52) / (Q as u64);
+
+/// Branchless conditional addition of `Q`: maps signed `a` in `(-Q, Q)` into canonical `[0, Q - 1]`.
+#[inline]
+pub(crate) const fn cadd_q(a: i32) -> u32 {
+    a.wrapping_add((a >> 31) & Q_I32) as u32
+}
+
+/// Constant-time Montgomery reduction `a * 2^{-32} mod q` (FIPS 204 / Dilithium).
+///
+/// For any `|a| <= 2^31 * q`, returns `r` in `(-q, q)` congruent to `a * 2^{-32} (mod q)` with
+/// zero divisions and zero branches.
+#[inline]
+pub(crate) const fn montgomery_reduce(a: i64) -> i32 {
+    let t = (a as i32).wrapping_mul(QINV);
+    ((a - (t as i64) * (Q_I32 as i64)) >> 32) as i32
+}
+
+/// Constant-time signed reduction modulo `q` (Dilithium `reduce32`).
+///
+/// Maps any `a` in `[-2^31 + 2^22, 2^31 - 2^22]` to `r` in `(-q, q)` congruent to `a (mod q)`
+/// (for `|a| <= 16 * q`, strictly `|r| <= 4_325_360 < 0.52 * q`).
+#[inline]
+pub(crate) const fn reduce32(a: i32) -> i32 {
+    let t = (a + (1 << 22)) >> 23;
+    a - t * Q_I32
+}
 
 /// Branchless conditional subtraction: returns `x - Q` if `x >= Q`, else `x`.
 ///
@@ -52,7 +98,19 @@ pub(crate) const fn neg_mod(a: u32) -> u32 {
     sub_mod(0, a)
 }
 
+/// Division-free, `u128`-free constant-time Barrett reduction `x mod Q` for `x <= 8 * (Q - 1)^2`.
+///
+/// Covers single products (`a * b`) and up to 8-term row accumulations (`L <= 7` in ML-DSA-87)
+/// using only native 64-bit multiplication.
+#[inline]
+pub(crate) const fn reduce_u64_accum(x: u64) -> u32 {
+    let q_est = ((x >> 20).wrapping_mul(BARRETT_M52)) >> 32;
+    let rem = x.wrapping_sub(q_est.wrapping_mul(Q as u64)) as u32;
+    cond_sub_q(rem)
+}
+
 /// Division-free constant-time Barrett reduction `x mod Q` valid for ALL `x: u64`.
+#[cfg(test)]
 #[inline]
 pub(crate) const fn reduce_u64(x: u64) -> u32 {
     let q_est = (((x as u128) * (BARRETT_M64 as u128)) >> 64) as u64;
@@ -63,7 +121,7 @@ pub(crate) const fn reduce_u64(x: u64) -> u32 {
 /// Constant-time modular multiplication `(a * b) mod Q` for `a, b < Q`.
 #[inline]
 pub(crate) const fn mul_mod(a: u32, b: u32) -> u32 {
-    reduce_u64((a as u64) * (b as u64))
+    reduce_u64_accum((a as u64) * (b as u64))
 }
 
 /// Converts a small signed integer `v` in `(-Q, Q)` into canonical `[0, Q - 1]` without branching.
@@ -171,6 +229,53 @@ mod tests {
             assert!(c < Q);
             assert_eq!(centered(c), v);
             assert_eq!(abs_i32_ct(v), v.unsigned_abs());
+        }
+    }
+
+    #[test]
+    fn montgomery_reduce32_and_barrett52_boundaries() {
+        let q64 = u64::from(Q);
+        let max_acc = 8 * (q64 - 1) * (q64 - 1);
+        for &x in &[
+            0u64,
+            1,
+            q64 - 1,
+            q64,
+            q64 + 1,
+            (q64 - 1) * (q64 - 1),
+            5 * (q64 - 1) * (q64 - 1),
+            7 * (q64 - 1) * (q64 - 1),
+            max_acc - 1,
+            max_acc,
+        ] {
+            assert_eq!(reduce_u64_accum(x), (x % q64) as u32, "failed at x={x}");
+        }
+
+        for &a in &[
+            -16 * Q_I32,
+            -16 * Q_I32 + 1,
+            -Q_I32,
+            -Q_I32 + 1,
+            -1,
+            0,
+            1,
+            Q_I32 - 1,
+            Q_I32,
+            16 * Q_I32 - 1,
+            16 * Q_I32,
+        ] {
+            let r = reduce32(a);
+            assert!(r > -Q_I32 && r < Q_I32);
+            assert_eq!(cadd_q(r), a.rem_euclid(Q_I32) as u32);
+        }
+
+        for &a in &[0u32, 1, 1753, HALF_Q, Q - 2, Q - 1] {
+            for &b in &[0u32, 1, 1753, HALF_Q, Q - 2, Q - 1] {
+                let b_mont = centered(mul_mod(b, MONT_R));
+                let prod = montgomery_reduce(i64::from(a) * i64::from(b_mont));
+                assert!(prod > -Q_I32 && prod < Q_I32);
+                assert_eq!(cadd_q(prod), mul_mod(a, b));
+            }
         }
     }
 }

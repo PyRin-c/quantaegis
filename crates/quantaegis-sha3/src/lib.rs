@@ -21,13 +21,22 @@ mod sponge;
 
 use quantaegis_core::Zeroize;
 
-use crate::sponge::Sponge;
+use crate::sponge::{Sponge, XofReader, absorb_single_block_to_reader};
 
 /// Domain separation byte for SHA-3 fixed-output hashes (`01` suffix + `pad10*1` -> `0x06`).
 const SHA3_DOMAIN: u8 = 0x06;
 
 /// Domain separation byte for SHAKE XOFs (`1111` suffix + `pad10*1` -> `0x1F`).
 const SHAKE_DOMAIN: u8 = 0x1F;
+
+/// Returns `true` iff the sum of chunk lengths is strictly less than `RATE` (without overflowing).
+#[inline]
+fn fits_single_block<const RATE: usize>(chunks: &[&[u8]]) -> bool {
+    chunks
+        .iter()
+        .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+        .is_some_and(|total| total < RATE)
+}
 
 /// **SHA3-256** hash function (FIPS 202, Section 6.1).
 ///
@@ -55,17 +64,33 @@ impl Sha3_256 {
     /// Finalizes the hash and returns the 32-byte digest.
     ///
     /// Internal sponge state is zeroized when `self` is dropped.
-    pub fn finalize(mut self) -> [u8; Self::DIGEST_LEN] {
-        self.sponge.finalize_absorb();
+    pub fn finalize(self) -> [u8; Self::DIGEST_LEN] {
+        let mut reader = self.sponge.into_reader();
         let mut out = [0u8; Self::DIGEST_LEN];
-        self.sponge.squeeze(&mut out);
+        reader.squeeze(&mut out);
         out
     }
 
     /// Computes `SHA3-256(data)` in one shot.
     pub fn digest(data: &[u8]) -> [u8; Self::DIGEST_LEN] {
+        Self::digest_chunks(&[data])
+    }
+
+    /// Computes `SHA3-256(chunks[0] || chunks[1] || ...)` in one shot.
+    ///
+    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into the Keccak state
+    /// without allocating an intermediate byte buffer.
+    pub fn digest_chunks(chunks: &[&[u8]]) -> [u8; Self::DIGEST_LEN] {
+        if fits_single_block::<136>(chunks) {
+            let mut reader = absorb_single_block_to_reader::<136, SHA3_DOMAIN>(chunks);
+            let mut out = [0u8; Self::DIGEST_LEN];
+            reader.squeeze(&mut out);
+            return out;
+        }
         let mut hasher = Self::new();
-        hasher.update(data);
+        for &chunk in chunks {
+            hasher.update(chunk);
+        }
         hasher.finalize()
     }
 }
@@ -108,17 +133,33 @@ impl Sha3_512 {
     /// Finalizes the hash and returns the 64-byte digest.
     ///
     /// Internal sponge state is zeroized when `self` is dropped.
-    pub fn finalize(mut self) -> [u8; Self::DIGEST_LEN] {
-        self.sponge.finalize_absorb();
+    pub fn finalize(self) -> [u8; Self::DIGEST_LEN] {
+        let mut reader = self.sponge.into_reader();
         let mut out = [0u8; Self::DIGEST_LEN];
-        self.sponge.squeeze(&mut out);
+        reader.squeeze(&mut out);
         out
     }
 
     /// Computes `SHA3-512(data)` in one shot.
     pub fn digest(data: &[u8]) -> [u8; Self::DIGEST_LEN] {
+        Self::digest_chunks(&[data])
+    }
+
+    /// Computes `SHA3-512(chunks[0] || chunks[1] || ...)` in one shot.
+    ///
+    /// Inputs shorter than one rate block (`< 72` bytes) absorb directly into the Keccak state
+    /// without allocating an intermediate byte buffer.
+    pub fn digest_chunks(chunks: &[&[u8]]) -> [u8; Self::DIGEST_LEN] {
+        if fits_single_block::<72>(chunks) {
+            let mut reader = absorb_single_block_to_reader::<72, SHA3_DOMAIN>(chunks);
+            let mut out = [0u8; Self::DIGEST_LEN];
+            reader.squeeze(&mut out);
+            return out;
+        }
         let mut hasher = Self::new();
-        hasher.update(data);
+        for &chunk in chunks {
+            hasher.update(chunk);
+        }
         hasher.finalize()
     }
 }
@@ -156,18 +197,37 @@ impl Shake128 {
     }
 
     /// Finalizes absorption and transitions to a streaming [`Shake128Reader`].
-    pub fn finalize_xof(mut self) -> Shake128Reader {
-        self.sponge.finalize_absorb();
+    pub fn finalize_xof(self) -> Shake128Reader {
         Shake128Reader {
-            sponge: self.sponge,
+            reader: self.sponge.into_reader(),
         }
+    }
+
+    /// Absorbs `chunks` and returns a finalized [`Shake128Reader`].
+    ///
+    /// Inputs shorter than one rate block (`< 168` bytes) absorb directly into the Keccak state
+    /// without allocating an intermediate byte buffer.
+    pub fn xof_reader_from_chunks(chunks: &[&[u8]]) -> Shake128Reader {
+        if fits_single_block::<168>(chunks) {
+            return Shake128Reader {
+                reader: absorb_single_block_to_reader::<168, SHAKE_DOMAIN>(chunks),
+            };
+        }
+        let mut hasher = Self::new();
+        for &chunk in chunks {
+            hasher.update(chunk);
+        }
+        hasher.finalize_xof()
     }
 
     /// Computes `SHAKE128(data, out.len() * 8)` in one shot, writing into `out`.
     pub fn xof(data: &[u8], out: &mut [u8]) {
-        let mut hasher = Self::new();
-        hasher.update(data);
-        let mut reader = hasher.finalize_xof();
+        Self::xof_chunks(&[data], out);
+    }
+
+    /// Computes `SHAKE128(chunks[0] || chunks[1] || ..., out.len() * 8)` in one shot.
+    pub fn xof_chunks(chunks: &[&[u8]], out: &mut [u8]) {
+        let mut reader = Self::xof_reader_from_chunks(chunks);
         reader.squeeze(out);
     }
 }
@@ -186,22 +246,22 @@ impl Zeroize for Shake128 {
 
 /// Streaming output reader for [`Shake128`].
 ///
-/// Supports arbitrary chunk sizes (e.g., 3 bytes at a time for ML-KEM `SampleNTT`) and zeroizes
-/// its internal sponge state automatically on drop.
+/// Supports arbitrary chunk sizes (e.g., 168-byte rate blocks or 3-byte chunks) and zeroizes
+/// its internal Keccak state automatically on drop.
 pub struct Shake128Reader {
-    sponge: Sponge<168, SHAKE_DOMAIN>,
+    reader: XofReader<168>,
 }
 
 impl Shake128Reader {
     /// Squeezes the next `out.len()` bytes from the XOF stream.
     pub fn squeeze(&mut self, out: &mut [u8]) {
-        self.sponge.squeeze(out);
+        self.reader.squeeze(out);
     }
 }
 
 impl Zeroize for Shake128Reader {
     fn zeroize(&mut self) {
-        self.sponge.zeroize();
+        self.reader.zeroize();
     }
 }
 
@@ -226,18 +286,40 @@ impl Shake256 {
     }
 
     /// Finalizes absorption and transitions to a streaming [`Shake256Reader`].
-    pub fn finalize_xof(mut self) -> Shake256Reader {
-        self.sponge.finalize_absorb();
+    pub fn finalize_xof(self) -> Shake256Reader {
         Shake256Reader {
-            sponge: self.sponge,
+            reader: self.sponge.into_reader(),
         }
+    }
+
+    /// Absorbs `chunks` and returns a finalized [`Shake256Reader`].
+    ///
+    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into the Keccak state
+    /// without allocating an intermediate byte buffer.
+    pub fn xof_reader_from_chunks(chunks: &[&[u8]]) -> Shake256Reader {
+        if fits_single_block::<136>(chunks) {
+            return Shake256Reader {
+                reader: absorb_single_block_to_reader::<136, SHAKE_DOMAIN>(chunks),
+            };
+        }
+        let mut hasher = Self::new();
+        for &chunk in chunks {
+            hasher.update(chunk);
+        }
+        hasher.finalize_xof()
     }
 
     /// Computes `SHAKE256(data, out.len() * 8)` in one shot, writing into `out`.
     pub fn xof(data: &[u8], out: &mut [u8]) {
-        let mut hasher = Self::new();
-        hasher.update(data);
-        let mut reader = hasher.finalize_xof();
+        Self::xof_chunks(&[data], out);
+    }
+
+    /// Computes `SHAKE256(chunks[0] || chunks[1] || ..., out.len() * 8)` in one shot.
+    ///
+    /// Inputs shorter than one rate block (`< 136` bytes) absorb directly into the Keccak state
+    /// without allocating an intermediate byte buffer.
+    pub fn xof_chunks(chunks: &[&[u8]], out: &mut [u8]) {
+        let mut reader = Self::xof_reader_from_chunks(chunks);
         reader.squeeze(out);
     }
 }
@@ -256,21 +338,21 @@ impl Zeroize for Shake256 {
 
 /// Streaming output reader for [`Shake256`].
 ///
-/// Zeroizes its internal sponge state automatically on drop.
+/// Zeroizes its internal Keccak state automatically on drop.
 pub struct Shake256Reader {
-    sponge: Sponge<136, SHAKE_DOMAIN>,
+    reader: XofReader<136>,
 }
 
 impl Shake256Reader {
     /// Squeezes the next `out.len()` bytes from the XOF stream.
     pub fn squeeze(&mut self, out: &mut [u8]) {
-        self.sponge.squeeze(out);
+        self.reader.squeeze(out);
     }
 }
 
 impl Zeroize for Shake256Reader {
     fn zeroize(&mut self) {
-        self.sponge.zeroize();
+        self.reader.zeroize();
     }
 }
 
@@ -488,8 +570,13 @@ mod tests {
     #[test]
     fn exact_rate_boundary_padding_consistency() {
         // Test lengths rate-1, rate, rate+1 for SHA3-256 (rate=136), SHA3-512 (rate=72), SHAKE128 (rate=168)
-        for &len in &[71usize, 72, 73, 135, 136, 137, 167, 168, 169] {
-            let input = [0xA3u8; 200];
+        for &len in &[
+            0usize, 1, 7, 8, 33, 34, 64, 66, 71, 72, 73, 128, 135, 136, 137, 167, 168, 169,
+        ] {
+            let mut input = [0u8; 200];
+            for (i, b) in input.iter_mut().enumerate() {
+                *b = u8::try_from((i * 37 + 11) & 0xFF).unwrap_or(0);
+            }
             let slice = &input[..len];
 
             let mut h1 = Sha3_256::new();
@@ -504,17 +591,86 @@ mod tests {
             }
             assert_eq!(h2.finalize(), Sha3_512::digest(slice));
 
-            let mut one = [0u8; 200];
-            Shake128::xof(slice, &mut one);
-            let mut x = Shake128::new();
+            let mut one128 = [0u8; 200];
+            Shake128::xof(slice, &mut one128);
+            let mut x128 = Shake128::new();
             for byte in slice {
-                x.update(&[*byte]);
+                x128.update(&[*byte]);
             }
-            let mut r = x.finalize_xof();
-            let mut stream = [0u8; 200];
-            r.squeeze(&mut stream[..100]);
-            r.squeeze(&mut stream[100..]);
-            assert_eq!(stream, one);
+            let mut r128 = x128.finalize_xof();
+            let mut stream128 = [0u8; 200];
+            r128.squeeze(&mut stream128[..100]);
+            r128.squeeze(&mut stream128[100..]);
+            assert_eq!(stream128, one128);
+
+            let mut one256 = [0u8; 200];
+            Shake256::xof(slice, &mut one256);
+            let mut x256 = Shake256::new();
+            for byte in slice {
+                x256.update(&[*byte]);
+            }
+            let mut r256 = x256.finalize_xof();
+            let mut stream256 = [0u8; 200];
+            r256.squeeze(&mut stream256[..67]);
+            r256.squeeze(&mut stream256[67..]);
+            assert_eq!(stream256, one256);
+        }
+    }
+
+    #[test]
+    fn chunked_single_block_fast_path_matches_streaming_for_all_alignments() {
+        let mut buf = [0u8; 180];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = u8::try_from((i * 53 + 7) & 0xFF).unwrap_or(0);
+        }
+        // Exercise aligned (8/16/32B) and unaligned (1/3/5/7/13B) multi-chunk splits.
+        let splits: &[&[usize]] = &[
+            &[0, 0, 0],
+            &[16, 32, 16],       // SLH-DSA-128 PRF/F (64B, 8-byte aligned)
+            &[16, 32, 16, 16],   // SLH-DSA-128 H (80B, 8-byte aligned)
+            &[32, 32, 32, 32],   // SLH-DSA-256 H (128B, 8-byte aligned)
+            &[32, 2],            // ML-KEM / ML-DSA SampleNTT (34B)
+            &[64, 2],            // ML-DSA ExpandMask / RejBounded (66B)
+            &[32, 1],            // ML-KEM G(d || k) (33B)
+            &[1, 7, 3, 13, 5],   // Unaligned fragments
+            &[3, 16, 5, 32, 11], // Mixed unaligned + aligned
+            &[70, 70],           // Crosses SHAKE256 rate (140B >= 136)
+            &[90, 90],           // Crosses SHAKE128 rate (180B >= 168)
+        ];
+        for &lens in splits {
+            let mut chunks: [&[u8]; 5] = [&[]; 5];
+            let mut off = 0usize;
+            for (idx, &l) in lens.iter().enumerate() {
+                chunks[idx] = &buf[off..off + l];
+                off += l;
+            }
+            let slice_chunks = &chunks[..lens.len()];
+            let flat = &buf[..off];
+
+            assert_eq!(
+                Sha3_256::digest_chunks(slice_chunks),
+                Sha3_256::digest(flat)
+            );
+            assert_eq!(
+                Sha3_512::digest_chunks(slice_chunks),
+                Sha3_512::digest(flat)
+            );
+
+            let mut got128 = [0u8; 200];
+            let mut exp128 = [0u8; 200];
+            Shake128::xof_chunks(slice_chunks, &mut got128);
+            let mut s128 = Shake128::new();
+            s128.update(flat);
+            s128.finalize_xof().squeeze(&mut exp128);
+            assert_eq!(got128, exp128);
+
+            let mut got256 = [0u8; 200];
+            let mut exp256 = [0u8; 200];
+            Shake256::xof_chunks(slice_chunks, &mut got256);
+            let mut s256 = Shake256::new();
+            s256.update(flat);
+            s256.finalize_xof().squeeze(&mut exp256);
+            assert_eq!(got256, exp256);
         }
     }
 }

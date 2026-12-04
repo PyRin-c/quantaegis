@@ -5,7 +5,7 @@
 //! `X^256 + 1` factors completely into 256 linear factors over `Z_q`, so the
 //! NTT consists of 8 butterfly layers and polynomial multiplication in `T_q` is pointwise.
 
-use crate::field::{add_mod, mul_mod, neg_mod, sub_mod};
+use crate::field::{MONT_R, cadd_q, centered, montgomery_reduce, mul_mod, reduce32};
 use crate::params::{INV_N, N, ZETA};
 use crate::poly::Poly;
 
@@ -29,6 +29,7 @@ const fn pow_mod_const(mut base: u32, mut exp: u32) -> u32 {
 
 /// Generates the 256-entry FIPS 204 Appendix B twiddle factor table:
 /// `ZETAS[m] = 1753^{BitRev_8(m)} mod 8380417` for `m = 1..256` (`ZETAS[0] = 0`).
+#[cfg(test)]
 const fn generate_zetas() -> [u32; N] {
     let mut table = [0u32; N];
     let mut m = 1usize;
@@ -41,10 +42,37 @@ const fn generate_zetas() -> [u32; N] {
     table
 }
 
+/// Generates the centered Montgomery-domain twiddle factors:
+/// `ZETAS_MONT[m] = centered((zeta^{BitRev_8(m)} * 2^32) mod q)` in `[-(q-1)/2, (q-1)/2]`.
+const fn generate_zetas_mont() -> [i32; N] {
+    let mut table = [0i32; N];
+    let mut m = 1usize;
+    while m < N {
+        #[allow(clippy::cast_possible_truncation)]
+        let exp = bit_rev_8(m as u8) as u32;
+        let z = pow_mod_const(ZETA, exp);
+        table[m] = centered(mul_mod(z, MONT_R));
+        m += 1;
+    }
+    table
+}
+
 /// Precomputed FIPS 204 twiddle factors `ZETAS[m] = zeta^{BitRev_8(m)} mod q`.
+#[cfg(test)]
 pub(crate) const ZETAS: [u32; N] = generate_zetas();
 
-/// FIPS 204 Algorithm 41: Forward `NTT(w)` (in-place Cooley-Tukey).
+/// Precomputed centered Montgomery twiddle factors `ZETAS_MONT[m] = ZETAS[m] * 2^32 mod+- q`.
+const ZETAS_MONT: [i32; N] = generate_zetas_mont();
+
+/// Centered Montgomery form of `INV_N = 256^{-1} mod q`.
+const INV_N_MONT: i32 = centered(mul_mod(INV_N, MONT_R));
+
+/// FIPS 204 Algorithm 41: Forward `NTT(w)` (in-place Cooley-Tukey using signed Montgomery
+/// butterflies and lazy reduction, producing canonical coefficients in `[0, q - 1]`).
+///
+/// Works directly in-place on `w.coeffs` via zero-cost `u32`/`i32` two's-complement casts so
+/// no secret polynomial copy is allocated on the stack.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 pub(crate) fn ntt(w: &mut Poly) {
     let mut m = 0usize;
     let mut len = 128usize;
@@ -52,50 +80,75 @@ pub(crate) fn ntt(w: &mut Poly) {
         let mut start = 0usize;
         while start < N {
             m += 1;
-            let zeta = ZETAS[m];
+            let zeta = i64::from(ZETAS_MONT[m]);
             let end = start + len;
-            let mut j = start;
-            while j < end {
-                let t = mul_mod(zeta, w.coeffs[j + len]);
-                w.coeffs[j + len] = sub_mod(w.coeffs[j], t);
-                w.coeffs[j] = add_mod(w.coeffs[j], t);
-                j += 1;
+            let mut idx = start;
+            while idx < end {
+                let lhs = w.coeffs[idx] as i32;
+                let rhs = w.coeffs[idx + len] as i32;
+                let prod = montgomery_reduce(zeta * i64::from(rhs));
+                w.coeffs[idx + len] = lhs.wrapping_sub(prod) as u32;
+                w.coeffs[idx] = lhs.wrapping_add(prod) as u32;
+                idx += 1;
             }
             start += 2 * len;
         }
         len >>= 1;
     }
+    // After 8 layers, |w[j]| < 9 * Q << i32::MAX; reduce32 + cadd_q restores canonical [0, Q - 1].
+    for c in &mut w.coeffs {
+        *c = cadd_q(reduce32(*c as i32));
+    }
 }
 
-/// FIPS 204 Algorithm 42: Inverse `NTT^{-1}(w_hat)` (in-place Gentleman-Sande).
+/// FIPS 204 Algorithm 42: Inverse `NTT^{-1}(w_hat)` (in-place Gentleman-Sande using signed
+/// Montgomery butterflies and midpoint reduction, producing canonical coefficients in `[0, q - 1]`).
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 pub(crate) fn inv_ntt(w: &mut Poly) {
+    // Center input from [0, Q - 1] to [-(Q-1)/2, (Q-1)/2] so intermediate sums stay small.
+    for c in &mut w.coeffs {
+        *c = centered(*c) as u32;
+    }
+
     let mut m = N;
     let mut len = 1usize;
     while len < N {
         let mut start = 0usize;
         while start < N {
             m -= 1;
-            let zeta = neg_mod(ZETAS[m]);
+            let zeta = -i64::from(ZETAS_MONT[m]);
             let end = start + len;
-            let mut j = start;
-            while j < end {
-                let t = w.coeffs[j];
-                w.coeffs[j] = add_mod(t, w.coeffs[j + len]);
-                w.coeffs[j + len] = mul_mod(zeta, sub_mod(t, w.coeffs[j + len]));
-                j += 1;
+            let mut idx = start;
+            while idx < end {
+                let lhs = w.coeffs[idx] as i32;
+                let rhs = w.coeffs[idx + len] as i32;
+                w.coeffs[idx] = lhs.wrapping_add(rhs) as u32;
+                w.coeffs[idx + len] =
+                    montgomery_reduce(zeta * i64::from(lhs.wrapping_sub(rhs))) as u32;
+                idx += 1;
             }
             start += 2 * len;
         }
+        // Midpoint reduction after 4 layers caps |w[j]| <= 16 * Q (16x headroom under i32::MAX).
+        if len == 8 {
+            for c in &mut w.coeffs {
+                *c = reduce32(*c as i32) as u32;
+            }
+        }
         len <<= 1;
     }
+
+    let f = i64::from(INV_N_MONT);
     for c in &mut w.coeffs {
-        *c = mul_mod(*c, INV_N);
+        let scaled = montgomery_reduce(f * i64::from(*c as i32));
+        *c = cadd_q(scaled);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::{add_mod, sub_mod};
     use crate::params::Q;
 
     /// Schoolbook negacyclic multiplication modulo `X^256 + 1` over `Z_q`.
