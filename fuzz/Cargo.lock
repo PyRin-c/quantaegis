@@ -332,6 +332,7 @@ name = "quantaegis-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "quantaegis-core",
  "quantaegis-hybrid",
  "quantaegis-ml-dsa",
  "quantaegis-ml-kem",

@@ -16,18 +16,23 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
+use quantaegis_fuzz::{CTX, FixtureCoins, MSG, check_signature, check_signing_modes};
 use quantaegis_slh_dsa::{
     slh_dsa_shake_128f, slh_dsa_shake_128s, slh_dsa_shake_192f, slh_dsa_shake_192s,
     slh_dsa_shake_256f, slh_dsa_shake_256s,
 };
 
-const MSG: &[u8] = b"quantaegis fuzz message";
-const CTX: &[u8] = b"fuzz";
-
 macro_rules! slh_dsa_case {
     ($fn_name:ident, $m:ident, $seed:expr) => {
         fn $fn_name(xor_into_valid: bool, payload: &[u8]) {
-            // Key generation and signing are expensive for the `s` variants: once per process.
+            fn verify(vk: &$m::VerifyingKey, msg: &[u8], ctx: &[u8], data: &[u8]) -> bool {
+                let accepted = vk.verify_bytes(msg, ctx, data).is_ok();
+                let typed = $m::Signature::from_bytes(data)
+                    .is_ok_and(|sig| vk.verify(msg, ctx, &sig).is_ok());
+                assert_eq!(accepted, typed);
+                accepted
+            }
+
             static FIXTURE: LazyLock<($m::VerifyingKey, Vec<u8>)> = LazyLock::new(|| {
                 let (vk, sk) = $m::hazmat::keygen_internal(
                     &[$seed; $m::N],
@@ -37,16 +42,17 @@ macro_rules! slh_dsa_case {
                 let sig = sk
                     .sign_deterministic(MSG, CTX)
                     .expect("fixed-key signing failed");
+                let hedged = sk.sign(MSG, CTX, &mut FixtureCoins).expect("hedged signing");
+                check_signing_modes(sig.as_bytes(), hedged.as_bytes(), |msg, ctx, bytes| {
+                    verify(&vk, msg, ctx, bytes)
+                });
                 (vk, sig.as_bytes().to_vec())
             });
 
             if !xor_into_valid {
                 let _ = $m::VerifyingKey::from_bytes(payload);
-                if let Ok(sig) = $m::Signature::from_bytes(payload) {
-                    let _ = FIXTURE.0.verify(MSG, CTX, &sig);
-                }
-                // Slice-based verification path (length checked inside).
-                let _ = FIXTURE.0.verify_bytes(MSG, CTX, payload);
+                let (vk, valid_sig) = &*FIXTURE;
+                check_signature(valid_sig, payload, |msg, ctx, bytes| verify(vk, msg, ctx, bytes));
                 return;
             }
 
@@ -60,17 +66,7 @@ macro_rules! slh_dsa_case {
                 *byte ^= mask;
             }
 
-            let accepted = vk.verify_bytes(MSG, CTX, &candidate).is_ok();
-            // Every byte of an SLH-DSA signature is bound to the public key through hashes: the
-            // original must verify, and any other byte string must be rejected.
-            assert_eq!(
-                accepted,
-                candidate == *valid_sig,
-                "signature acceptance does not match byte-equality with the valid signature"
-            );
-            if let Ok(sig) = $m::Signature::from_bytes(&candidate) {
-                assert_eq!(vk.verify(MSG, CTX, &sig).is_ok(), accepted);
-            }
+            check_signature(valid_sig, &candidate, |msg, ctx, bytes| verify(vk, msg, ctx, bytes));
         }
     };
 }

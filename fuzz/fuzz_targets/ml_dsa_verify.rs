@@ -13,19 +13,26 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
+use quantaegis_fuzz::{CTX, FixtureCoins, MSG, check_signature, check_signing_modes};
 use quantaegis_ml_dsa::{ml_dsa_44, ml_dsa_65, ml_dsa_87};
-
-const MSG: &[u8] = b"quantaegis fuzz message";
-const CTX: &[u8] = b"fuzz";
 
 macro_rules! ml_dsa_case {
     ($fn_name:ident, $m:ident, $seed:expr) => {
         fn $fn_name(xor_into_valid: bool, payload: &[u8]) {
+            fn verify(vk: &$m::VerifyingKey, msg: &[u8], ctx: &[u8], data: &[u8]) -> bool {
+                $m::Signature::from_bytes(data)
+                    .is_ok_and(|sig| vk.verify(msg, ctx, &sig).is_ok())
+            }
+
             static FIXTURE: LazyLock<($m::VerifyingKey, Vec<u8>)> = LazyLock::new(|| {
                 let (vk, sk) = $m::hazmat::keygen_internal(&[$seed; 32]);
                 let sig = sk
                     .sign_deterministic(MSG, CTX)
                     .expect("fixed-key signing failed");
+                let hedged = sk.sign(MSG, CTX, &mut FixtureCoins).expect("hedged signing");
+                check_signing_modes(sig.as_bytes(), hedged.as_bytes(), |msg, ctx, bytes| {
+                    verify(&vk, msg, ctx, bytes)
+                });
                 (vk, sig.as_bytes().to_vec())
             });
             let (vk, valid_sig) = &*FIXTURE;
@@ -47,16 +54,7 @@ macro_rules! ml_dsa_case {
                 payload.to_vec()
             };
 
-            if let Ok(sig) = $m::Signature::from_bytes(&candidate) {
-                let accepted = vk.verify(MSG, CTX, &sig).is_ok();
-                // Deterministic signing yields exactly one valid encoding for this message: the
-                // original must verify and any other byte string must be rejected (no malleability).
-                assert_eq!(
-                    accepted,
-                    candidate == *valid_sig,
-                    "signature acceptance does not match byte-equality with the valid signature"
-                );
-            }
+            check_signature(valid_sig, &candidate, |msg, ctx, bytes| verify(vk, msg, ctx, bytes));
         }
     };
 }

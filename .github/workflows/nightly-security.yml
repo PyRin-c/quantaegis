@@ -80,6 +80,10 @@ jobs:
             ml_dsa_verify \
             slh_dsa_verify \
             composite_verify; do
+            corpus=()
+            if [[ "$bin" == envelope_inspect_open ]]; then
+              corpus=("$(mktemp -d)" crates/quantaegis-sdk/tests/fixtures/envelope_v1/corpus)
+            fi
             echo "=== Extended fuzz (-max_total_time=${FUZZ_SECONDS}s): $bin ==="
-            "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" "-max_total_time=${FUZZ_SECONDS}"
+            "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" "-max_total_time=${FUZZ_SECONDS}" "${corpus[@]}"
           done

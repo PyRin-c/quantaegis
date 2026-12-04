@@ -1,9 +1,11 @@
 """End-to-end verification of the compiled C ABI shared library (`quantaegis-ffi`) and `include/quantaegis.h`.
 
-Uses `cffi` to parse the declarations directly from `crates/quantaegis-ffi/include/quantaegis.h` and invoke every
-exported C symbol in the built shared runtime library, including cross-interop with PyO3 `quantaegis`.
+Uses `cffi` to parse the declarations directly from `crates/quantaegis-ffi/include/quantaegis.h` and invoke
+exported C functions in the built shared runtime library, including cross-interop with PyO3 `quantaegis`.
 """
 
+from base64 import b64decode
+from collections import Counter
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import sys
 import pytest
 
 import quantaegis
+from vector_files import vector_blocks
 
 _REQUIRE_C_ABI = os.environ.get("QUANTAEGIS_REQUIRE_C_ABI", "").strip().lower() in {
     "1",
@@ -489,3 +492,28 @@ def test_c_abi_mldsa65_ed25519_and_slh_dsa_interop(c_runtime) -> None:
     )
     slh_sig[0] ^= 0x01
     assert lib.quantaegis_slh_dsa_shake_128f_verify(slh_pk, 32, msg, len(msg), ctx, len(ctx), slh_sig, 17088) == -9
+
+
+def test_c_abi_slh_dsa_all_external_acvp_verification_vectors(c_runtime) -> None:
+    _, lib = c_runtime
+    sig_lengths = {
+        "128f": 17088, "128s": 7856, "192f": 35664, "192s": 16224,
+        "256f": 49856, "256s": 29792,
+    }
+    counts = Counter()
+    for family in ("fast", "small"):
+        for case in vector_blocks(f"acvp_fips205_slhdsa_sigver_{family}.txt"):
+            if case["iface"] != "external":
+                continue
+            variant = case["param"].removeprefix("SLH-DSA-SHAKE-")
+            verify = getattr(lib, f"quantaegis_slh_dsa_shake_{variant}_verify")
+            pk, msg, ctx, sig = (b64decode(case[k], validate=True) for k in ("pk", "msg", "ctx", "sig"))
+            expected = 0 if case["passed"] == "1" else -9
+            if len(sig) != sig_lengths[variant]:
+                assert case["passed"] == "0"
+                expected = QUANTAEGIS_ERR_INVALID_LENGTH
+            status = verify(pk, len(pk), msg, len(msg), ctx, len(ctx), sig, len(sig))
+            assert status == expected, (case["param"], case["tc"])
+            counts[variant, status] += 1
+    for variant in sig_lengths:
+        assert (counts[variant, 0], counts[variant, -9], counts[variant, -2]) == (2, 8, 4)
