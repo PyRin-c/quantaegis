@@ -5,10 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,9 +24,10 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -30,17 +35,34 @@ jobs:
     name: Clippy (Rust + C ABI + PyO3 + WASM)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy -p xtask --all-targets -- -D warnings
-      - run: cargo clippy -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
-      - run: cargo clippy -p quantaegis-wasm --all-targets -- -D warnings
-      - run: cargo clippy -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p xtask --all-targets -- -D warnings
+      - run: cargo clippy --locked -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
+      - run: cargo clippy --locked -p quantaegis-wasm --all-targets -- -D warnings
+      - run: cargo clippy --locked -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
+
+  msrv:
+    name: MSRV Check (Rust 1.88.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: msrv-1.88
+      - run: cargo check --workspace --all-targets --locked
 
   test:
     name: Rust & C ABI Test (${{ matrix.os }})
@@ -50,12 +72,15 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-targets
-      - run: cargo test --doc
-      - run: cargo test --release -- --ignored
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --doc
+      - run: cargo test --locked -p xtask
+      - run: cargo test --locked --release -- --ignored
 
   c-abi-smoke:
     name: C11 Smoke Test (${{ matrix.os }})
@@ -65,10 +90,12 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p quantaegis-ffi --release
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked -p quantaegis-ffi --release
       - name: Compile and run C11 smoke test against libquantaegis_ffi
         run: |
           cc -std=c11 -Wall -Wextra -Werror \
@@ -105,27 +132,34 @@ jobs:
             python: "3.14t"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install maturin and pytest
-        run: python -m pip install --upgrade pip maturin pytest
-      - name: Install cffi and mypy on CPython targets
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install pinned maturin and pytest
+        run: python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0
+      - name: Install pinned cffi and mypy on CPython targets
         if: "!startsWith(matrix.python, 'pypy')"
-        run: python -m pip install cffi mypy
+        run: python -m pip install cffi==2.1.1 mypy==2.4.1
       - name: Build C ABI shared library for cross-binding tests
-        run: cargo build -p quantaegis-ffi --release
+        run: cargo build --locked -p quantaegis-ffi --release
       - name: Build and install PyO3 wheel via maturin
         shell: bash
         run: |
-          maturin build --release --out dist -i python
+          maturin build --release --locked --out dist -i python
           python -m pip install --force-reinstall dist/*.whl
-      - name: Run Python + C ABI pytest suite
-        run: python -m pytest -v
+      - name: Run full Python + C ABI pytest suite (C ABI mandatory)
+        env:
+          QUANTAEGIS_REQUIRE_C_ABI: "1"
+        run: |
+          python -c "import cffi; print('cffi', cffi.__version__)"
+          python -m pytest -v python/tests/test_c_abi.py
+          python -m pytest -v
       - name: Verify PEP 561 type stubs with mypy --strict & stubtest
         if: "!startsWith(matrix.python, 'pypy')"
         run: |
@@ -136,57 +170,104 @@ jobs:
     name: WebAssembly (wasm32 + Node.js)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build standalone quantaegis_wasm.wasm binary
-        run: cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release
+        run: cargo build --locked -p quantaegis-wasm --target wasm32-unknown-unknown --release
       - name: Run Node.js WebAssembly test suite
         run: node --test wasm/test/quantaegis.test.mjs
 
   hardening:
-    name: Pre-Audit Hardening, Interop & SBOM
+    name: Hardening, Interop & SBOM
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          go-version: "stable"
-      - uses: Swatinem/rust-cache@v2
-      - name: Release assembly audit (Layer 1 zero division & zeroize DSE check)
-        run: cargo run --release -p xtask -- asm-audit
-      - name: Live bidirectional interop against Go stdlib (crypto/mlkem & crypto/mldsa)
-        run: cargo run --release -p xtask -- interop
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu,wasm32-unknown-unknown,thumbv7em-none-eabihf
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Release assembly audit across x86_64, aarch64, wasm32 and thumbv7em
+        run: |
+          cargo run --locked --release -p xtask -- asm-audit
+          cargo run --locked --release -p xtask -- asm-audit --target aarch64-unknown-linux-gnu
+          cargo run --locked --release -p xtask -- asm-audit --target wasm32-unknown-unknown
+          cargo run --locked --release -p xtask -- asm-audit --target thumbv7em-none-eabihf
+      - name: Live bidirectional interop against Go stdlib (strict mode)
+        run: cargo run --locked --release -p xtask -- interop --strict
       - name: Supply-chain gate, CycloneDX 1.5 SBOM & THIRD_PARTY_NOTICES check
         run: |
-          cargo run --release -p xtask -- sbom
+          cargo run --locked --release -p xtask -- sbom
           git diff --exit-code THIRD_PARTY_NOTICES.txt
-      - name: Enforce deny.toml supply-chain policy (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Enforce deny.toml supply-chain policy on workspace (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          arguments: --all-features --locked
+      - name: Enforce deny.toml supply-chain policy on fuzz/Cargo.lock (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ./fuzz/Cargo.toml
+          arguments: --all-features --locked --config ./deny.toml
+
+  fuzz-smoke:
+    name: Fuzz Targets Build & Smoke (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "fuzz -> target"
+          prefix-key: fuzz-nightly
+      - name: Build all six libFuzzer targets (--locked) and execute smoke runs
+        env:
+          RUSTFLAGS: "--cfg fuzzing -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares"
+        run: |
+          cargo build --manifest-path fuzz/Cargo.toml --bins --locked --release --target x86_64-unknown-linux-gnu
+          for bin in \
+            ml_kem_parse_decaps \
+            sdk_der_pem_decode \
+            envelope_inspect_open \
+            ml_dsa_verify \
+            slh_dsa_verify \
+            composite_verify; do
+            echo "=== Fuzz smoke (-runs=200): $bin ==="
+            "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -runs=200
+          done
 
   no-std:
     name: no_std Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           targets: thumbv7em-none-eabihf,wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo check -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
 
   doc:
     name: Rustdoc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --no-deps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo doc --locked --no-deps

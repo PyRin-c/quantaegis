@@ -487,7 +487,7 @@ struct PkgInfo {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run() -> Result<(), String> {
-    println!("=== [Phase 5] Supply-Chain Verification & CycloneDX 1.5 SBOM ===");
+    println!("=== [Supply Chain] Verification & CycloneDX 1.5 SBOM ===");
 
     let output = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--locked"])

@@ -286,7 +286,7 @@ pub(crate) fn run() -> Result<(), String> {
     const DECAPS_BATCH: usize = 8;
     const CT_BATCH: usize = 512;
 
-    println!("=== [Phase 2] Statistical Constant-Time Timing Check (dudect Welch t-test) ===");
+    println!("=== [CT Check] Statistical Constant-Time Timing Check (dudect Welch t-test) ===");
     let samples = samples_per_class()?;
     println!("  [INFO] {samples} samples per class (override with {SAMPLES_ENV}=<n>)");
 

@@ -120,7 +120,7 @@ pub(crate) fn run(strict_flag: bool) -> Result<(), String> {
     const ROUNDS: usize = 50;
     let strict = strict_mode(strict_flag)?;
     println!(
-        "=== [Phase 2] Bidirectional Interop: Rust quantaegis-ml-kem <-> Go stdlib crypto/mlkem ==="
+        "=== [Interop] Bidirectional Interop: Rust quantaegis-ml-kem <-> Go stdlib crypto/mlkem ==="
     );
     if strict {
         println!("  [INFO] strict mode: every SKIP is treated as a failure");
@@ -414,7 +414,7 @@ fn run_mldsa_interop(rng: &mut OsRng, strict: bool) -> Result<(), String> {
     }
 
     println!(
-        "=== [Phase 4] Bidirectional Interop: Rust quantaegis-ml-dsa <-> Go stdlib crypto/mldsa ==="
+        "=== [Interop] Bidirectional Interop: Rust quantaegis-ml-dsa <-> Go stdlib crypto/mldsa ==="
     );
     let mut child = Command::new("go")
         .args(["run", "tests/interop/go_mldsa_interop.go"])

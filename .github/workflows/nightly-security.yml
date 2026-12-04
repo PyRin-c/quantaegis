@@ -1,0 +1,66 @@
+name: Scheduled Security Checks (dudect ct-check & Fuzzing)
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      ct_samples:
+        description: "Samples per class for xtask ct-check (default 100000)"
+        type: string
+        default: "100000"
+      fuzz_seconds:
+        description: "Seconds per fuzz target (default 30)"
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ct-check:
+    name: Constant-Time Timing Check (dudect Welch t-test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run xtask ct-check
+        env:
+          QUANTAEGIS_CT_SAMPLES: ${{ inputs.ct_samples || '100000' }}
+        run: cargo run --locked --release -p xtask -- ct-check
+
+  fuzz-extended:
+    name: Extended libFuzzer Run (all 6 targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "fuzz -> target"
+          prefix-key: fuzz-nightly
+      - name: Build and fuzz all six targets
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '30' }}
+          RUSTFLAGS: "--cfg fuzzing -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares"
+        run: |
+          cargo build --manifest-path fuzz/Cargo.toml --bins --locked --release --target x86_64-unknown-linux-gnu
+          for bin in \
+            ml_kem_parse_decaps \
+            sdk_der_pem_decode \
+            envelope_inspect_open \
+            ml_dsa_verify \
+            slh_dsa_verify \
+            composite_verify; do
+            echo "=== Extended fuzz (-max_total_time=${FUZZ_SECONDS}s): $bin ==="
+            "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" "-max_total_time=${FUZZ_SECONDS}"
+          done

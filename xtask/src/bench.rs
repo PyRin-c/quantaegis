@@ -49,7 +49,7 @@ fn measure_us<F: FnMut()>(name: &str, iters: usize, mut f: F) {
 pub(crate) fn run() -> Result<(), String> {
     const ITERS: usize = 2_000;
     const DSA_ITERS: usize = 300;
-    println!("=== [Phase 2] Performance Benchmarks (Rust pure-scalar #![forbid(unsafe_code)]) ===");
+    println!("=== [Bench] Performance Benchmarks (Rust pure-scalar #![forbid(unsafe_code)]) ===");
     let mut rng = OsRng;
 
     // ML-KEM-512

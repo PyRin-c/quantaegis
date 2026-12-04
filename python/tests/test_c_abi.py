@@ -5,6 +5,7 @@ exported C symbol in the built shared runtime library, including cross-interop w
 """
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import sys
@@ -13,9 +14,19 @@ import pytest
 
 import quantaegis
 
+_REQUIRE_C_ABI = os.environ.get("QUANTAEGIS_REQUIRE_C_ABI", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
 # `cffi` is a dev-only dependency. Skip this module instead of failing collection when it is
 # absent, so `pytest -k "not test_c_abi"` still works in wheel/sdist smoke-test environments.
-FFI = pytest.importorskip("cffi").FFI
+# In CI (`QUANTAEGIS_REQUIRE_C_ABI=1`), missing `cffi` or shared library is a hard failure.
+if _REQUIRE_C_ABI:
+    from cffi import FFI
+else:
+    FFI = pytest.importorskip("cffi").FFI
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,7 +47,10 @@ def _find_shared_lib() -> Path:
         candidate = REPO_ROOT / "target" / profile / lib_name
         if candidate.exists():
             return candidate
-    pytest.skip(f"Compiled C ABI runtime `{lib_name}` not found in target/{{release,debug}}")
+    msg = f"Compiled C ABI runtime `{lib_name}` not found in target/{{release,debug}}"
+    if _REQUIRE_C_ABI:
+        pytest.fail(msg)
+    pytest.skip(msg)
 
 
 def _header_to_cdef(header_text: str) -> str:

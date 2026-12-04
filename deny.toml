@@ -28,6 +28,10 @@ allow = [
     "BSD-3-Clause",
     "Unicode-3.0",
 ]
+exceptions = [
+    # Only used by fuzz/ (`publish = false`, excluded from main workspace).
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
 
 [bans]
 multiple-versions = "warn"

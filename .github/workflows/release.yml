@@ -23,10 +23,20 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # 0. Mandatory CI Quality Gate (H-2): no release builds or publishes if CI fails
+  # ---------------------------------------------------------------------------
+  ci-gate:
+    name: CI Quality Gate
+    uses: ./.github/workflows/ci.yml
+
+  # ---------------------------------------------------------------------------
   # 1. Linux manylinux (x86_64 + aarch64): cp310-abi3 + 3.14t + 3.15t abi3t + PyPy 3.11
+  #    sccache intentionally disabled for clean, uncached release provenance (H-3).
+  #    All built wheels are smoke-tested inside the manylinux2014 container (H-2).
   # ---------------------------------------------------------------------------
   linux-manylinux:
     name: Linux manylinux (${{ matrix.target }})
+    needs: [ci-gate]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -37,46 +47,72 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build manylinux cp310-abi3 wheel (CPython 3.10+)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
-          sccache: "true"
+          args: --release --locked --out dist --find-interpreter
           manylinux: auto
       - name: Build manylinux cp314t wheel (Python 3.14t free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.14t
-          sccache: "true"
+          args: --release --locked --out dist -i python3.14t
           manylinux: auto
       - name: Build manylinux abi3t-py315 wheel (Python 3.15t+ free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.15t --no-default-features --features extension-module,abi3t-py315
-          sccache: "true"
+          args: --release --locked --out dist -i python3.15t --no-default-features --features extension-module,abi3t-py315
           manylinux: auto
       - name: Build manylinux PyPy 3.11 wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i pypy3.11
-          sccache: "true"
+          args: --release --locked --out dist -i pypy3.11
           manylinux: auto
+      - name: Smoke-test all manylinux wheels inside manylinux2014 container
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work \
+            "quay.io/pypa/manylinux2014_${{ matrix.target }}:latest" \
+            bash -euxo pipefail -c '
+              for spec in \
+                "cp310-cp310:cp310-abi3:0" \
+                "cp312-cp312:cp310-abi3:0" \
+                "cp314-cp314t:cp314-cp314t:1" \
+                "cp315-cp315t:cp315-abi3.abi3t:1" \
+                "pp311-pypy311_pp73:pp311:0"; do
+                IFS=":" read -r pytag whltag expect_nogil <<< "$spec"
+                py="/opt/python/${pytag}/bin/python"
+                test -x "$py"
+                venv="/tmp/venv-${pytag}"
+                "$py" -m venv "$venv"
+                "$venv/bin/python" -VV
+                "$venv/bin/python" -m pip install --no-cache-dir pytest==9.2.0
+                whl=(dist/*-"${whltag}"-*.whl)
+                test "${#whl[@]}" -eq 1
+                "$venv/bin/python" -m pip install --no-cache-dir --force-reinstall "${whl[0]}"
+                if [ "$expect_nogil" = "1" ]; then
+                  "$venv/bin/python" -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
+                fi
+                "$venv/bin/python" -m pytest -v -k "not test_c_abi"
+                rm -rf "$venv"
+              done
+            '
       - name: Upload manylinux wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: wheels-manylinux-${{ matrix.target }}
           path: dist/*.whl
 
   # ---------------------------------------------------------------------------
   # 2. Linux musllinux / Alpine (x86_64 + aarch64): cp310-abi3 + 3.14t + 3.15t abi3t
+  #    All built wheels are smoke-tested inside the musllinux_1_2 Alpine container (H-2).
   # ---------------------------------------------------------------------------
   linux-musllinux:
     name: Linux musllinux (${{ matrix.target }})
+    needs: [ci-gate]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -87,40 +123,65 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build musllinux_1_2 cp310-abi3 wheel (Alpine CPython 3.10+)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
-          sccache: "true"
+          args: --release --locked --out dist --find-interpreter
           manylinux: musllinux_1_2
       - name: Build musllinux_1_2 cp314t wheel (Alpine Python 3.14t free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.14t
-          sccache: "true"
+          args: --release --locked --out dist -i python3.14t
           manylinux: musllinux_1_2
       - name: Build musllinux_1_2 abi3t-py315 wheel (Alpine Python 3.15t+ free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.15t --no-default-features --features extension-module,abi3t-py315
-          sccache: "true"
+          args: --release --locked --out dist -i python3.15t --no-default-features --features extension-module,abi3t-py315
           manylinux: musllinux_1_2
+      - name: Smoke-test all musllinux wheels inside musllinux_1_2 container
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work \
+            "quay.io/pypa/musllinux_1_2_${{ matrix.target }}:latest" \
+            bash -euxo pipefail -c '
+              for spec in \
+                "cp310-cp310:cp310-abi3:0" \
+                "cp312-cp312:cp310-abi3:0" \
+                "cp314-cp314t:cp314-cp314t:1" \
+                "cp315-cp315t:cp315-abi3.abi3t:1"; do
+                IFS=":" read -r pytag whltag expect_nogil <<< "$spec"
+                py="/opt/python/${pytag}/bin/python"
+                test -x "$py"
+                venv="/tmp/venv-${pytag}"
+                "$py" -m venv "$venv"
+                "$venv/bin/python" -VV
+                "$venv/bin/python" -m pip install --no-cache-dir pytest==9.2.0
+                whl=(dist/*-"${whltag}"-*.whl)
+                test "${#whl[@]}" -eq 1
+                "$venv/bin/python" -m pip install --no-cache-dir --force-reinstall "${whl[0]}"
+                if [ "$expect_nogil" = "1" ]; then
+                  "$venv/bin/python" -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
+                fi
+                "$venv/bin/python" -m pytest -v -k "not test_c_abi"
+                rm -rf "$venv"
+              done
+            '
       - name: Upload musllinux wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: wheels-musllinux-${{ matrix.target }}
           path: dist/*.whl
 
   # ---------------------------------------------------------------------------
   # 3. macOS (Apple Silicon arm64 + Intel x86_64): cp310-abi3, 3.14t, 3.15t abi3t, PyPy 3.11
-  #    Consolidated to 2 runners to stay well under GitHub macOS concurrency limits & share target/
+  #    Consolidated to 2 runners; sccache disabled for clean release provenance (H-3).
   # ---------------------------------------------------------------------------
   macos:
     name: macOS (${{ matrix.target }})
+    needs: [ci-gate]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -131,72 +192,72 @@ jobs:
           - os: macos-15-intel
             target: x86_64
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
       - name: Build macOS cp310-abi3 wheel (CPython 3.10+)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-312 -i python
-          sccache: "true"
+          args: --release --locked --out dist-312 -i python
       - name: Smoke-test macOS cp310-abi3 wheel
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           python -m pip install --force-reinstall dist-312/*.whl
           python -m pytest -v -k "not test_c_abi"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14t"
           allow-prereleases: true
       - name: Build macOS cp314t wheel (Python 3.14t free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-314t -i python
-          sccache: "true"
+          args: --release --locked --out dist-314t -i python
       - name: Smoke-test macOS cp314t wheel
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           python -m pip install --force-reinstall dist-314t/*.whl
+          python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
           python -m pytest -v -k "not test_c_abi"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.15t"
           allow-prereleases: true
       - name: Build macOS abi3t-py315 wheel (Python 3.15t+ free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-315t -i python --no-default-features --features extension-module,abi3t-py315
-          sccache: "true"
+          args: --release --locked --out dist-315t -i python --no-default-features --features extension-module,abi3t-py315
       - name: Smoke-test macOS abi3t-py315 wheel
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           python -m pip install --force-reinstall dist-315t/*.whl
+          python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
           python -m pytest -v -k "not test_c_abi"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "pypy-3.11"
       - name: Build macOS PyPy 3.11 wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-pypy311 -i python
-          sccache: "true"
+          args: --release --locked --out dist-pypy311 -i python
       - name: Smoke-test macOS PyPy 3.11 wheel
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           python -m pip install --force-reinstall dist-pypy311/*.whl
           python -m pytest -v -k "not test_c_abi"
 
@@ -206,17 +267,18 @@ jobs:
           cp dist-*/*.whl dist/
           ls -lh dist/
       - name: Upload macOS wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: wheels-macos-${{ matrix.target }}
           path: dist/*.whl
 
   # ---------------------------------------------------------------------------
   # 4. Windows (win_amd64 + win_arm64): cp310-abi3, 3.14t, 3.15t abi3t, PyPy 3.11 (x64)
-  #    Consolidated to 2 runners to share Cargo target/ and avoid VM startup overhead
+  #    Consolidated to 2 runners; sccache disabled for clean release provenance (H-3).
   # ---------------------------------------------------------------------------
   windows:
     name: Windows (${{ matrix.target }})
+    needs: [ci-gate]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -229,82 +291,82 @@ jobs:
             target: aarch64
             build_pypy: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
       - name: Build Windows cp310-abi3 wheel (CPython 3.10+)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-312 -i python
-          sccache: "true"
+          args: --release --locked --out dist-312 -i python
       - name: Smoke-test Windows cp310-abi3 wheel
         shell: pwsh
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           $whl = (Get-ChildItem dist-312\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -m pytest -v -k "not test_c_abi"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14t"
           allow-prereleases: true
       - name: Build Windows cp314t wheel (Python 3.14t free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-314t -i python
-          sccache: "true"
+          args: --release --locked --out dist-314t -i python
       - name: Smoke-test Windows cp314t wheel
         shell: pwsh
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           $whl = (Get-ChildItem dist-314t\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
+          python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
           python -m pytest -v -k "not test_c_abi"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.15t"
           allow-prereleases: true
       - name: Build Windows abi3t-py315 wheel (Python 3.15t+ free-threaded)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-315t -i python --no-default-features --features extension-module,abi3t-py315
-          sccache: "true"
+          args: --release --locked --out dist-315t -i python --no-default-features --features extension-module,abi3t-py315
       - name: Smoke-test Windows abi3t-py315 wheel
         shell: pwsh
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           $whl = (Get-ChildItem dist-315t\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
+          python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
           python -m pytest -v -k "not test_c_abi"
 
       - if: matrix.build_pypy
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "pypy-3.11"
       - name: Build Windows PyPy 3.11 wheel
         if: matrix.build_pypy
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist-pypy311 -i python
-          sccache: "true"
+          args: --release --locked --out dist-pypy311 -i python
       - name: Smoke-test Windows PyPy 3.11 wheel
         if: matrix.build_pypy
         shell: pwsh
         run: |
           python -VV
-          python -m pip install --upgrade pip pytest
+          python -m pip install pip==26.3 pytest==9.2.0
           $whl = (Get-ChildItem dist-pypy311\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -m pytest -v -k "not test_c_abi"
@@ -316,7 +378,7 @@ jobs:
           Get-ChildItem dist-*\*.whl | Copy-Item -Destination dist\
           Get-ChildItem dist\
       - name: Upload Windows wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: wheels-windows-${{ matrix.target }}
           path: dist/*.whl
@@ -326,30 +388,43 @@ jobs:
   # ---------------------------------------------------------------------------
   sdist-and-sbom:
     name: Build sdist, Verify Source Build & Generate SBOM
+    needs: [ci-gate]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Verify release tag matches pyproject.toml version (tag pushes only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          assert tag_ver == pkg_ver, f"Tag v{tag_ver} does not match pyproject.toml version {pkg_ver}"
+          print(f"Verified tag v{tag_ver} == pyproject.toml {pkg_ver}")
+          PY
       - name: Generate CycloneDX 1.5 SBOM & verify THIRD_PARTY_NOTICES.txt is synced
         run: |
-          cargo run --release -p xtask -- sbom
+          cargo run --locked --release -p xtask -- sbom
           git diff --exit-code THIRD_PARTY_NOTICES.txt
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: sdist
           args: --out dist
       - name: Verify sdist builds and passes pytest in clean venv
         run: |
-          python -m pip install --upgrade pip maturin pytest
+          python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0
           python -m pip install --no-binary quantaegis dist/*.tar.gz
           python -m pytest -v -k "not test_c_abi"
       - name: Upload sdist and SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: sdist-and-sbom
           path: |
@@ -362,10 +437,10 @@ jobs:
   # ---------------------------------------------------------------------------
   verify-distributions:
     name: Verify All Distributions (twine check + SHA-256)
-    needs: [linux-manylinux, linux-musllinux, macos, windows, sdist-and-sbom]
+    needs: [ci-gate, linux-manylinux, linux-musllinux, macos, windows, sdist-and-sbom]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: all-artifacts
       - name: Gather distributions and verify with twine check --strict
@@ -375,12 +450,12 @@ jobs:
           find all-artifacts -name 'quantaegis-workspace.cdx.json' -exec cp {} sbom/ \;
           find all-artifacts -name 'THIRD_PARTY_NOTICES.txt' -exec cp {} sbom/ \;
           ls -lh dist/ sbom/
-          python -m pip install --upgrade pip twine
+          python -m pip install pip==26.3 twine==7.0.0
           twine check --strict dist/*
           (cd dist && sha256sum * > ../sbom/SHA256SUMS.txt)
           cat sbom/SHA256SUMS.txt
       - name: Upload verified release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: verified-release-bundle
           path: |
@@ -401,24 +476,25 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: verified-release-bundle
           path: bundle
       - name: Publish to TestPyPI via Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
           packages-dir: bundle/dist/
 
   # ---------------------------------------------------------------------------
   # 7B. Publish to PyPI (OIDC Trusted Publishing + PEP 740 Attestations)
+  #     Guarded strictly on push of a v* tag OR explicit workflow_dispatch='pypi' (H-1).
   # ---------------------------------------------------------------------------
   publish-pypi:
     name: Publish to PyPI (OIDC + PEP 740)
     needs: [verify-distributions]
     if: >
-      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
     runs-on: ubuntu-latest
     environment:
@@ -427,32 +503,33 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: verified-release-bundle
           path: bundle
       - name: Publish to PyPI via Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: bundle/dist/
 
   # ---------------------------------------------------------------------------
   # 8. Attach SBOM, Third-Party Notices & SHA-256 Checksums to GitHub Release
+  #    Guarded strictly on push of a v* tag (never manual workflow_dispatch) (H-1).
   # ---------------------------------------------------------------------------
   github-release:
     name: Create GitHub Release with SBOM & Checksums
     needs: [publish-pypi]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: verified-release-bundle
           path: bundle
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') || contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
