@@ -1002,7 +1002,7 @@ _ZN4core3num7div_rem17h0123456789abcdefE:
             split_operands("{ v0.16b, v1.16b }, [x0, #16]"),
             ["{ v0.16b, v1.16b }", "[x0, #16]"]
         );
-        assert!(split_operands("").is_empty());
+        assert_eq!(split_operands(""), Vec::<&str>::new());
     }
 
     #[test]
