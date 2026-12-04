@@ -3,11 +3,11 @@
 //! Wraps `K-PKE` with the Fujisaki-Okamoto transform, mandatory FIPS 203 Section 7.2/7.3 key
 //! validation checks, and constant-time implicit rejection.
 
-use quantaegis_core::ct::{ct_eq_slice, ct_select_array};
+use quantaegis_core::ct::{Choice, ct_eq_slice, ct_select_array};
 use quantaegis_core::{Error, Result, SharedSecret, Zeroize};
 use quantaegis_sha3::{Sha3_256, Sha3_512, Shake256};
 
-use crate::encoding::byte_decode_12_checked;
+use crate::encoding::check_encoded_12_ct;
 use crate::kpke::{kpke_decrypt, kpke_encrypt, kpke_keygen};
 use crate::params::{POLY_BYTES, SEED_LEN, SHARED_SECRET_LEN};
 
@@ -25,9 +25,13 @@ pub(crate) fn validate_encapsulation_key<const K: usize, const EK_LEN: usize>(
         });
     }
 
+    let mut valid = Choice::TRUE;
     for i in 0..K {
         let off = i * POLY_BYTES;
-        let _ = byte_decode_12_checked(&bytes[off..off + POLY_BYTES])?;
+        valid = valid & check_encoded_12_ct(&bytes[off..off + POLY_BYTES]);
+    }
+    if !valid.into_bool() {
+        return Err(Error::InvalidEncapsulationKey);
     }
 
     let mut out = [0u8; EK_LEN];
@@ -59,20 +63,20 @@ pub(crate) fn validate_decapsulation_key<
     let ek_end = ek_start + EK_LEN;
     let h_end = ek_end + 32;
 
-    // Modulus check on dk_PKE and embedded ek
+    // Constant-time modulus check on dk_PKE and embedded ek, combined with the
+    // FIPS 203 Section 7.3 Hash check: H(ek) == stored h.
+    let mut valid = Choice::TRUE;
     for i in 0..K {
         let off = i * POLY_BYTES;
-        if byte_decode_12_checked(&bytes[off..off + POLY_BYTES]).is_err()
-            || byte_decode_12_checked(&bytes[ek_start + off..ek_start + off + POLY_BYTES]).is_err()
-        {
-            return Err(Error::InvalidDecapsulationKey);
-        }
+        valid = valid
+            & check_encoded_12_ct(&bytes[off..off + POLY_BYTES])
+            & check_encoded_12_ct(&bytes[ek_start + off..ek_start + off + POLY_BYTES]);
     }
 
-    // FIPS 203 Section 7.3 Hash check: H(ek) == stored h
     let computed_h = Sha3_256::digest(&bytes[ek_start..ek_end]);
     let stored_h = &bytes[ek_end..h_end];
-    if !ct_eq_slice(&computed_h, stored_h).into_bool() {
+    valid = valid & ct_eq_slice(&computed_h, stored_h);
+    if !valid.into_bool() {
         return Err(Error::InvalidDecapsulationKey);
     }
 

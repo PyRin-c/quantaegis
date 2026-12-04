@@ -1,7 +1,7 @@
 //! Constant-time compression, decompression, and byte serialization
 //! as specified in NIST FIPS 203, Section 4.2 (Algorithms 3–6).
 
-use quantaegis_core::{Error, Result};
+use quantaegis_core::ct::Choice;
 
 use crate::field::cond_sub_q;
 use crate::params::{N, Q, Q_U32};
@@ -47,18 +47,15 @@ pub(crate) fn byte_encode_12(poly: &Poly, out: &mut [u8]) {
     }
 }
 
-/// `ByteDecode_12(B)` with strict modulus check (`coeff < 3329` for all 256 coefficients).
+/// Constant-time modulus check for a 384-byte `ByteEncode_12` polynomial (`c < q = 3329`).
 ///
 /// Required by **FIPS 203, Section 7.2 (Encapsulation Key Check)** and Section 7.3.
-pub(crate) fn byte_decode_12_checked(bytes: &[u8]) -> Result<Poly> {
-    if bytes.len() != 384 {
-        return Err(Error::InvalidLength {
-            expected: 384,
-            actual: bytes.len(),
-        });
-    }
-
-    let mut poly = Poly::zero();
+/// Accumulates all 256 coefficient range checks without branching per coefficient or constructing
+/// a temporary [`Poly`] on the stack.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn check_encoded_12_ct(bytes: &[u8]) -> Choice {
+    debug_assert_eq!(bytes.len(), 384);
+    let mut invalid: u16 = 0;
     for i in 0..128 {
         let b0 = u16::from(bytes[3 * i]);
         let b1 = u16::from(bytes[3 * i + 1]);
@@ -67,15 +64,11 @@ pub(crate) fn byte_decode_12_checked(bytes: &[u8]) -> Result<Poly> {
         let c0 = b0 | ((b1 & 0x0F) << 8);
         let c1 = (b1 >> 4) | (b2 << 4);
 
-        if c0 >= Q || c1 >= Q {
-            return Err(Error::InvalidEncapsulationKey);
-        }
-
-        poly.coeffs[2 * i] = c0;
-        poly.coeffs[2 * i + 1] = c1;
+        // For 12-bit `c` in `0..=4095`, `(Q - 1).wrapping_sub(c)` has bit 15 set iff `c >= Q`.
+        invalid |= (Q - 1).wrapping_sub(c0) | (Q - 1).wrapping_sub(c1);
     }
 
-    Ok(poly)
+    !Choice::from_u8_nonzero((invalid >> 15) as u8)
 }
 
 /// `ByteDecode_12(B)` reducing each 12-bit integer modulo `q = 3329` (FIPS 203, Algorithm 6, `d = 12`).
@@ -312,17 +305,30 @@ mod tests {
         ref_byte_encode(&poly.coeffs, 12, &mut ref_buf);
         assert_eq!(buf, ref_buf);
 
-        let decoded = byte_decode_12_checked(&buf).ok();
-        assert_eq!(decoded, Some(poly));
+        assert!(check_encoded_12_ct(&buf).into_bool());
+        assert_eq!(byte_decode_12_mod(&buf), poly);
 
-        // Construct an invalid encoding containing coefficient == 3329 (0x0D01)
-        let mut invalid = buf;
-        invalid[0] = 0x01;
-        invalid[1] = (invalid[1] & 0xF0) | 0x0D;
-        assert_eq!(
-            byte_decode_12_checked(&invalid),
-            Err(Error::InvalidEncapsulationKey)
-        );
+        // Exhaustively verify every 12-bit value 0..4096 in both even (c0) and odd (c1) lanes.
+        for c in 0u16..4096 {
+            let expected = c < Q;
+            let mut even = [0u8; 384];
+            even[0] = (c & 0xFF) as u8;
+            even[1] = (c >> 8) as u8;
+            assert_eq!(
+                check_encoded_12_ct(&even).into_bool(),
+                expected,
+                "even lane mismatch at c={c}"
+            );
+
+            let mut odd = [0u8; 384];
+            odd[1] = ((c & 0x0F) as u8) << 4;
+            odd[2] = (c >> 4) as u8;
+            assert_eq!(
+                check_encoded_12_ct(&odd).into_bool(),
+                expected,
+                "odd lane mismatch at c={c}"
+            );
+        }
     }
 
     #[test]

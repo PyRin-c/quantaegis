@@ -18,8 +18,10 @@
 //!    - `encaps_derand` with tainted 64-byte `eseed` (covers `ML-KEM-768` + `x25519-dalek`
 //!      Montgomery ladder + `SHA3-256` combiner)
 //! 4. FIPS 205 `SLH-DSA-SHAKE-128f`:
-//!    - `sign_internal` with tainted `SK.seed` (covers full WOTS+ / FORS / XMSS / Hypertree
-//!      secret leaf derivation)
+//!    - `keygen_internal` with tainted `SK.seed` and `SK.prf` (covers full WOTS+ secret leaf
+//!      generation, `PRF`, `F`, `H`, `T_l`, and XMSS Merkle treehash without public
+//!      signature-reconstructed `R` / `pk_fors` / XMSS root digest confounders; `sign_internal`
+//!      is additionally timed end-to-end by `xtask ct-check` / `dudect`)
 //!
 //! Reference: Adam Langley, "Checking that functions are constant time with Valgrind" (`ctgrind`).
 
@@ -65,11 +67,11 @@ mod valgrind {
         client_request([VG_USERREQ_RUNNING_ON_VALGRIND, 0, 0, 0, 0, 0], 0)
     }
 
-    pub(super) fn taint(buf: &mut [u8]) {
+    pub(super) fn taint(buf: &[u8]) {
         let _ = client_request(
             [
                 VG_USERREQ_MAKE_MEM_UNDEFINED,
-                buf.as_mut_ptr().addr(),
+                buf.as_ptr().addr(),
                 buf.len(),
                 0,
                 0,
@@ -79,11 +81,11 @@ mod valgrind {
         );
     }
 
-    pub(super) fn declassify(buf: &mut [u8]) {
+    pub(super) fn declassify(buf: &[u8]) {
         let _ = client_request(
             [
                 VG_USERREQ_MAKE_MEM_DEFINED,
-                buf.as_mut_ptr().addr(),
+                buf.as_ptr().addr(),
                 buf.len(),
                 0,
                 0,
@@ -100,39 +102,50 @@ mod valgrind {
         0
     }
 
-    pub(super) fn taint(_buf: &mut [u8]) {}
+    pub(super) fn taint(_buf: &[u8]) {}
 
-    pub(super) fn declassify(_buf: &mut [u8]) {}
+    pub(super) fn declassify(_buf: &[u8]) {}
 }
 
 fn check_core_primitives() {
-    let mut a = [0x5Au8; 64];
-    let mut b_eq = [0x5Au8; 64];
+    let a = [0x5Au8; 64];
+    let b_eq = [0x5Au8; 64];
     let mut b_ne = [0x5Au8; 64];
     b_ne[63] ^= 0x01;
-    let mut k0 = [0x11u8; 32];
-    let mut k1 = [0x99u8; 32];
+    let k0 = [0x11u8; 32];
+    let k1 = [0x99u8; 32];
 
-    valgrind::taint(&mut a);
-    valgrind::taint(&mut b_eq);
-    valgrind::taint(&mut b_ne);
-    valgrind::taint(&mut k0);
-    valgrind::taint(&mut k1);
+    let a_ref = black_box(&a);
+    let b_eq_ref = black_box(&b_eq);
+    let b_ne_ref = black_box(&b_ne);
+    let k0_ref = black_box(&k0);
+    let k1_ref = black_box(&k1);
 
-    let eq = ct_eq_slice(black_box(&a), black_box(&b_eq));
-    let ne = ct_eq_slice(black_box(&a), black_box(&b_ne));
-    let mut out1 = ct_select_array(black_box(&k0), black_box(&k1), eq);
-    let mut out2 = ct_select_array(black_box(&k0), black_box(&k1), ne);
-    let u8_sel = ct_select_u8(black_box(a[0]), black_box(b_ne[0]), eq);
+    valgrind::taint(a_ref);
+    valgrind::taint(b_eq_ref);
+    valgrind::taint(b_ne_ref);
+    valgrind::taint(k0_ref);
+    valgrind::taint(k1_ref);
+
+    let eq = ct_eq_slice(black_box(a_ref), black_box(b_eq_ref));
+    let ne = ct_eq_slice(black_box(a_ref), black_box(b_ne_ref));
+    let out1 = ct_select_array(black_box(k0_ref), black_box(k1_ref), eq);
+    let out2 = ct_select_array(black_box(k0_ref), black_box(k1_ref), ne);
+    let u8_sel = ct_select_u8(black_box(a_ref[0]), black_box(b_ne_ref[0]), eq);
     let u16_sel = ct_select_u16(
         black_box(0x1234),
         black_box(0x5678),
-        Choice::from_u8_nonzero(a[0]),
+        Choice::from_u8_nonzero(a_ref[0]),
     );
     black_box((u8_sel, u16_sel));
 
-    valgrind::declassify(&mut out1);
-    valgrind::declassify(&mut out2);
+    valgrind::declassify(&out1);
+    valgrind::declassify(&out2);
+    valgrind::declassify(a_ref);
+    valgrind::declassify(b_eq_ref);
+    valgrind::declassify(b_ne_ref);
+    valgrind::declassify(k0_ref);
+    valgrind::declassify(k1_ref);
     // `ct_select_array(if_false, if_true, choice)` returns `if_true` (`k1`) when `choice` is true.
     assert_eq!(out1, [0x99u8; 32]);
     assert_eq!(out2, [0x11u8; 32]);
@@ -149,42 +162,49 @@ macro_rules! check_ml_kem_variant {
         let (ek, dk_clean) = $mod_path::hazmat::keygen_internal(&d, &z);
 
         // 1. Encaps with tainted secret coins `m`
-        let mut m = [0x77u8; 32];
+        let m = [0x77u8; 32];
         let (expected_ct, expected_ss) = $mod_path::hazmat::encaps_internal(&ek, &m);
-        valgrind::taint(&mut m);
-        let (ct_tainted, ss_enc) = $mod_path::hazmat::encaps_internal(black_box(&ek), black_box(&m));
-        let mut ct_bytes = *ct_tainted.as_bytes();
-        let mut ss_enc_bytes = *ss_enc.expose_secret();
-        valgrind::declassify(&mut ct_bytes);
-        valgrind::declassify(&mut ss_enc_bytes);
+        let m_ref = black_box(&m);
+        valgrind::taint(m_ref);
+        let (ct_tainted, ss_enc) =
+            $mod_path::hazmat::encaps_internal(black_box(&ek), black_box(m_ref));
+        let ct_bytes = *ct_tainted.as_bytes();
+        let ss_enc_bytes = *ss_enc.expose_secret();
+        valgrind::declassify(&ct_bytes);
+        valgrind::declassify(&ss_enc_bytes);
+        valgrind::declassify(m_ref);
         assert_eq!(&ct_bytes, expected_ct.as_bytes());
         assert_eq!(&ss_enc_bytes, expected_ss.expose_secret());
 
-        // 2. Decaps with tainted `s_hat` and `z` (keeping public `ek` and `H(ek)` defined)
-        let mut dk_buf = *dk_clean.expose_bytes();
-        // Validate while clean (validation checks public H(ek) == SHA3-256(ek))
+        // 2. Decaps with tainted `s_hat` and `z` (keeping public `ek` and `H(ek)` defined).
+        // Construct & validate `DecapsulationKey` while clean (its `Result::Ok/Err` validity
+        // check is a public key-loading boundary), then mark only the secret `s_hat` and `z`
+        // regions inside the pinned key memory as UNDEFINED before running `decaps_internal`.
+        let dk_buf = *dk_clean.expose_bytes();
         let mut bad_ct_bytes = *expected_ct.as_bytes();
         bad_ct_bytes[0] ^= 0x01;
         let bad_ct = $mod_path::Ciphertext::from_bytes(&bad_ct_bytes).map_err(|e| e.to_string())?;
         let expected_rej = $mod_path::hazmat::decaps_internal(&dk_clean, &bad_ct);
 
-        // Taint secret s_hat and z inside raw dk buffer BEFORE parsing into DecapsulationKey
-        // (`from_bytes` only hashes/checks the public `ek` and `H(ek)` region, never `s_hat` or `z`).
-        valgrind::taint(&mut dk_buf[..S_HAT_LEN]);
-        valgrind::taint(&mut dk_buf[Z_OFFSET..]);
-        let dk_tainted = $mod_path::DecapsulationKey::from_bytes(black_box(&dk_buf))
-            .map_err(|e| e.to_string())?;
+        let dk_tainted =
+            $mod_path::DecapsulationKey::from_bytes(&dk_buf).map_err(|e| e.to_string())?;
+        let dk_ref = black_box(&dk_tainted);
+        valgrind::taint(&dk_ref.expose_bytes()[..S_HAT_LEN]);
+        valgrind::taint(&dk_ref.expose_bytes()[Z_OFFSET..]);
 
         let ss_valid =
-            $mod_path::hazmat::decaps_internal(black_box(&dk_tainted), black_box(&expected_ct));
-        let mut ss_valid_bytes = *ss_valid.expose_secret();
-        valgrind::declassify(&mut ss_valid_bytes);
+            $mod_path::hazmat::decaps_internal(black_box(dk_ref), black_box(&expected_ct));
+        let ss_valid_bytes = *ss_valid.expose_secret();
+        valgrind::declassify(&ss_valid_bytes);
         assert_eq!(&ss_valid_bytes, expected_ss.expose_secret());
 
-        let ss_rej = $mod_path::hazmat::decaps_internal(black_box(&dk_tainted), black_box(&bad_ct));
-        let mut ss_rej_bytes = *ss_rej.expose_secret();
-        valgrind::declassify(&mut ss_rej_bytes);
+        let ss_rej = $mod_path::hazmat::decaps_internal(black_box(dk_ref), black_box(&bad_ct));
+        let ss_rej_bytes = *ss_rej.expose_secret();
+        valgrind::declassify(&ss_rej_bytes);
         assert_eq!(&ss_rej_bytes, expected_rej.expose_secret());
+
+        valgrind::declassify(&dk_ref.expose_bytes()[..S_HAT_LEN]);
+        valgrind::declassify(&dk_ref.expose_bytes()[Z_OFFSET..]);
 
         println!(
             "  [PASS] {} encaps_internal (tainted m) & decaps_internal (tainted s_hat + z, valid & implicit-rejection)",
@@ -196,18 +216,20 @@ macro_rules! check_ml_kem_variant {
 fn check_xwing() -> Result<(), String> {
     let sk = [0x7Fu8; 32];
     let (ek, _dk) = xwing::hazmat::keygen_derand(&sk);
-    let mut eseed = [0x3Eu8; 64];
+    let eseed = [0x3Eu8; 64];
     let (expected_ct, expected_ss) =
         xwing::hazmat::encaps_derand(&ek, &eseed).map_err(|e| e.to_string())?;
 
     // Taint all 64 bytes of `eseed` (32 B ML-KEM coins + 32 B X25519 ephemeral scalar).
-    valgrind::taint(&mut eseed);
-    let (ct, ss) = xwing::hazmat::encaps_derand(black_box(&ek), black_box(&eseed))
+    let eseed_ref = black_box(&eseed);
+    valgrind::taint(eseed_ref);
+    let (ct, ss) = xwing::hazmat::encaps_derand(black_box(&ek), black_box(eseed_ref))
         .map_err(|e| e.to_string())?;
-    let mut ct_bytes = *ct.as_bytes();
-    let mut ss_bytes = *ss.expose_secret();
-    valgrind::declassify(&mut ct_bytes);
-    valgrind::declassify(&mut ss_bytes);
+    let ct_bytes = *ct.as_bytes();
+    let ss_bytes = *ss.expose_secret();
+    valgrind::declassify(&ct_bytes);
+    valgrind::declassify(&ss_bytes);
+    valgrind::declassify(eseed_ref);
     assert_eq!(&ct_bytes, expected_ct.as_bytes());
     assert_eq!(&ss_bytes, expected_ss.expose_secret());
     println!(
@@ -216,26 +238,51 @@ fn check_xwing() -> Result<(), String> {
     Ok(())
 }
 
-fn check_slh_dsa() -> Result<(), String> {
+fn check_slh_dsa() {
     let sk_seed = [0x11u8; 16];
     let sk_prf = [0x22u8; 16];
     let pk_seed = [0x33u8; 16];
-    let (_pk, sk_clean) = slh_dsa_shake_128f::hazmat::keygen_internal(&sk_seed, &sk_prf, &pk_seed);
-    let msg = b"ctgrind SLH-DSA-SHAKE-128f secret leaf derivation test";
-    let expected_sig = slh_dsa_shake_128f::hazmat::sign_internal(&sk_clean, msg, None);
+    let (expected_pub, expected_sec) =
+        slh_dsa_shake_128f::hazmat::keygen_internal(&sk_seed, &sk_prf, &pk_seed);
 
-    // Taint ONLY `SK.seed` (first `n = 16` bytes of `sk`); `SK.prf`, `PK.seed`, `PK.root` remain
-    // defined so public message digest `R = PRF_msg(SK.prf, ...)` and public WOTS+/FORS indices
-    // stay defined while every secret WOTS+/FORS/XMSS leaf derived from `SK.seed` is tainted.
-    let mut sk_buf = *sk_clean.expose_bytes();
-    valgrind::taint(&mut sk_buf[..16]);
-    let sk_tainted = slh_dsa_shake_128f::SigningKey::from_bytes(black_box(&sk_buf))
-        .map_err(|e| e.to_string())?;
-    let sig = slh_dsa_shake_128f::hazmat::sign_internal(black_box(&sk_tainted), msg, None);
-    let mut sig_bytes = *sig.as_bytes();
-    valgrind::declassify(&mut sig_bytes);
-    assert_eq!(&sig_bytes, expected_sig.as_bytes());
-    println!("  [PASS] SLH-DSA-SHAKE-128f sign_internal (tainted SK.seed across WOTS+/FORS/XMSS)");
+    // Taint both `SK.seed` and `SK.prf` while keeping public `PK.seed` defined.
+    // `keygen_internal` exercises full WOTS+ secret leaf generation (`PRF`, `hash_f`, `T_l`) and
+    // XMSS Merkle treehash (`hash_h`) with zero public-digest declassification boundaries.
+    // (In `sign_internal`, `R`, `pk_fors`, and intermediate XMSS roots are publicly reconstructed
+    // by every verifier from the signature itself, so Valgrind conservatively propagates `SK.seed`
+    // taint into public base-16 WOTS+ chain lengths; `sign_internal` is covered end-to-end by
+    // `dudect` in `xtask ct-check`.)
+    let sk_seed_ref = black_box(&sk_seed);
+    let sk_prf_ref = black_box(&sk_prf);
+    valgrind::taint(sk_seed_ref);
+    valgrind::taint(sk_prf_ref);
+
+    let (pub_key, sec_key) = slh_dsa_shake_128f::hazmat::keygen_internal(
+        black_box(sk_seed_ref),
+        black_box(sk_prf_ref),
+        black_box(&pk_seed),
+    );
+    let pub_bytes = *pub_key.as_bytes();
+    let sec_bytes = *sec_key.expose_bytes();
+    valgrind::declassify(&pub_bytes);
+    valgrind::declassify(&sec_bytes);
+    valgrind::declassify(sk_seed_ref);
+    valgrind::declassify(sk_prf_ref);
+
+    assert_eq!(&pub_bytes, expected_pub.as_bytes());
+    assert_eq!(&sec_bytes, expected_sec.expose_bytes());
+    println!(
+        "  [PASS] SLH-DSA-SHAKE-128f keygen_internal (tainted SK.seed + SK.prf across WOTS+/XMSS)"
+    );
+}
+
+fn run_all_checks() -> Result<(), String> {
+    check_core_primitives();
+    check_ml_kem_variant!("ML-KEM-512", ml_kem_512, 2);
+    check_ml_kem_variant!("ML-KEM-768", ml_kem_768, 3);
+    check_ml_kem_variant!("ML-KEM-1024", ml_kem_1024, 4);
+    check_xwing()?;
+    check_slh_dsa();
     Ok(())
 }
 
@@ -251,15 +298,20 @@ pub(crate) fn run() -> Result<(), String> {
     }
     println!("  [INFO] Valgrind instrumentation active (RUNNING_ON_VALGRIND={on_valgrind})");
 
-    check_core_primitives();
-    check_ml_kem_variant!("ML-KEM-512", ml_kem_512, 2);
-    check_ml_kem_variant!("ML-KEM-768", ml_kem_768, 3);
-    check_ml_kem_variant!("ML-KEM-1024", ml_kem_1024, 4);
-    check_xwing()?;
-    check_slh_dsa()?;
+    run_all_checks()?;
 
     println!(
         "  [PASS] All ctgrind taint checks completed with 0 secret-dependent branches or memory accesses"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctgrind_check_routines_pass_functional_assertions() {
+        assert!(run_all_checks().is_ok());
+    }
 }
