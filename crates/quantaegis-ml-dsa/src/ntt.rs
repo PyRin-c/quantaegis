@@ -142,7 +142,7 @@ mod tests {
             b.coeffs[i] = ((i as u32) * 65_521 + 987_654) % Q;
         }
 
-        let mut rt = a;
+        let mut rt = a.clone();
         ntt(&mut rt);
         inv_ntt(&mut rt);
         assert_eq!(rt, a);

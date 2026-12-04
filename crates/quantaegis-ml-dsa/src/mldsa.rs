@@ -2,11 +2,15 @@
 //!
 //! Parameterized over compile-time FIPS 204 parameter constants so all buffers live on the stack
 //! with zero heap allocation (`#![no_std]`, no `alloc`) and zero external dependencies.
+//!
+//! Matrix `A_hat` is generated on the fly row-by-row across keygen, signing, and verification so
+//! stack usage remains well below the 128 KiB default worker-thread stack limit on musl/Alpine
+//! Linux and embedded targets, even for ML-DSA-87.
 
 use quantaegis_core::{Error, Result, Zeroize, ct::ct_eq_slice};
 use quantaegis_sha3::Shake256;
 
-use crate::field::abs_i32_ct;
+use crate::field::{abs_i32_ct, add_mod, neg_mod};
 use crate::ntt::{inv_ntt, ntt};
 use crate::packing::{
     eta_poly_len, hint_bit_pack, hint_bit_unpack, pack_eta, pack_t0, pack_t1, pack_w1, pack_z,
@@ -17,79 +21,31 @@ use crate::poly::Poly;
 use crate::rounding::{high_bits, low_bits, make_hint, power2round, use_hint};
 use crate::sampling::{expand_mask_poly, rej_bounded_poly, rej_ntt_poly, sample_in_ball};
 
-/// Encodes `pk = rho || pack_t1(t1)` (FIPS 204 Algorithm 22 `pkEncode`).
-fn pk_encode<const K: usize, const PK_LEN: usize>(rho: &[u8; 32], t1: &[Poly; K]) -> [u8; PK_LEN] {
-    let mut pk = [0u8; PK_LEN];
-    pk[..32].copy_from_slice(rho);
-    for (i, poly) in t1.iter().enumerate() {
-        let start = 32 + i * T1_POLY_LEN;
-        pack_t1(poly, &mut pk[start..start + T1_POLY_LEN]);
-    }
-    pk
-}
-
-/// Decodes `pk -> (rho, t1)` (FIPS 204 Algorithm 23 `pkDecode`).
-fn pk_decode<const K: usize, const PK_LEN: usize>(pk: &[u8; PK_LEN]) -> ([u8; 32], [Poly; K]) {
-    let mut rho = [0u8; 32];
-    rho.copy_from_slice(&pk[..32]);
-    let t1 = core::array::from_fn(|i| {
-        let start = 32 + i * T1_POLY_LEN;
-        unpack_t1(&pk[start..start + T1_POLY_LEN])
-    });
-    (rho, t1)
-}
-
-/// Encodes `sk = rho || K || tr || pack_eta(s1) || pack_eta(s2) || pack_t0(t0)`
-/// (FIPS 204 Algorithm 24 `skEncode`).
-fn sk_encode<const K: usize, const L: usize, const ETA: u32, const SK_LEN: usize>(
-    rho: &[u8; 32],
-    key_k: &[u8; 32],
-    tr: &[u8; TR_LEN],
-    s1: &[Poly; L],
-    s2: &[Poly; K],
-    t0: &[[i32; N]; K],
-) -> [u8; SK_LEN] {
-    let mut sk = [0u8; SK_LEN];
-    let mut off = 0usize;
-    sk[off..off + 32].copy_from_slice(rho);
-    off += 32;
-    sk[off..off + 32].copy_from_slice(key_k);
-    off += 32;
-    sk[off..off + TR_LEN].copy_from_slice(tr);
-    off += TR_LEN;
-
-    let eta_len = eta_poly_len::<ETA>();
-    for poly in s1 {
-        pack_eta::<ETA>(poly, &mut sk[off..off + eta_len]);
-        off += eta_len;
-    }
-    for poly in s2 {
-        pack_eta::<ETA>(poly, &mut sk[off..off + eta_len]);
-        off += eta_len;
-    }
-    for t0_poly in t0 {
-        pack_t0(t0_poly, &mut sk[off..off + T0_POLY_LEN]);
-        off += T0_POLY_LEN;
-    }
-    debug_assert_eq!(off, SK_LEN);
-    sk
-}
-
 /// Decoded secret key components (zeroized on drop).
 struct DecodedSk<const K: usize, const L: usize> {
     rho: [u8; 32],
     key_k: [u8; 32],
-    tr: [u8; TR_LEN],
     s1: [Poly; L],
     s2: [Poly; K],
     t0: [Poly; K],
+}
+
+impl<const K: usize, const L: usize> DecodedSk<K, L> {
+    const fn zero() -> Self {
+        Self {
+            rho: [0u8; 32],
+            key_k: [0u8; 32],
+            s1: [const { Poly::zero() }; L],
+            s2: [const { Poly::zero() }; K],
+            t0: [const { Poly::zero() }; K],
+        }
+    }
 }
 
 impl<const K: usize, const L: usize> Drop for DecodedSk<K, L> {
     fn drop(&mut self) {
         self.rho.zeroize();
         self.key_k.zeroize();
-        self.tr.zeroize();
         for p in &mut self.s1 {
             p.zeroize();
         }
@@ -102,34 +58,31 @@ impl<const K: usize, const L: usize> Drop for DecodedSk<K, L> {
     }
 }
 
-/// Decodes and validates `sk` (FIPS 204 Algorithm 25 `skDecode`).
-fn sk_decode<const K: usize, const L: usize, const ETA: u32, const SK_LEN: usize>(
+/// Decodes and validates `sk` directly into `out` (FIPS 204 Algorithm 25 `skDecode`).
+///
+/// Using an out-parameter avoids constructing a second `DecodedSk` copy on the stack.
+fn sk_decode_into<const K: usize, const L: usize, const ETA: u32, const SK_LEN: usize>(
     sk: &[u8; SK_LEN],
-) -> Result<DecodedSk<K, L>> {
+    out: &mut DecodedSk<K, L>,
+) -> Result<()> {
     let mut off = 0usize;
-    let mut rho = [0u8; 32];
-    rho.copy_from_slice(&sk[off..off + 32]);
+    out.rho.copy_from_slice(&sk[off..off + 32]);
     off += 32;
-    let mut key_k = [0u8; 32];
-    key_k.copy_from_slice(&sk[off..off + 32]);
+    out.key_k.copy_from_slice(&sk[off..off + 32]);
     off += 32;
-    let mut tr = [0u8; TR_LEN];
-    tr.copy_from_slice(&sk[off..off + TR_LEN]);
+    // Skip `tr` (already read directly via `sk_tr` when computing `mu`).
     off += TR_LEN;
 
     let eta_len = eta_poly_len::<ETA>();
-    let mut s1 = [Poly::zero(); L];
-    for poly in &mut s1 {
+    for poly in &mut out.s1 {
         *poly = unpack_eta::<ETA>(&sk[off..off + eta_len])?;
         off += eta_len;
     }
-    let mut s2 = [Poly::zero(); K];
-    for poly in &mut s2 {
+    for poly in &mut out.s2 {
         *poly = unpack_eta::<ETA>(&sk[off..off + eta_len])?;
         off += eta_len;
     }
-    let mut t0 = [Poly::zero(); K];
-    for poly in &mut t0 {
+    for poly in &mut out.t0 {
         let t0_bytes: &[u8; T0_POLY_LEN] = sk[off..off + T0_POLY_LEN]
             .try_into()
             .map_err(|_| Error::InvalidSigningKey)?;
@@ -137,22 +90,22 @@ fn sk_decode<const K: usize, const L: usize, const ETA: u32, const SK_LEN: usize
         off += T0_POLY_LEN;
     }
     debug_assert_eq!(off, SK_LEN);
-
-    Ok(DecodedSk {
-        rho,
-        key_k,
-        tr,
-        s1,
-        s2,
-        t0,
-    })
+    Ok(())
 }
 
-/// Validates an encoded signing key without performing signing (checks `s1` and `s2` bounds).
+/// Validates an encoded signing key without allocating a full `DecodedSk` on the stack
+/// (checks every `s1` and `s2` polynomial coefficient bound).
 pub(crate) fn validate_sk<const K: usize, const L: usize, const ETA: u32, const SK_LEN: usize>(
     sk: &[u8; SK_LEN],
 ) -> Result<()> {
-    let _decoded = sk_decode::<K, L, ETA, SK_LEN>(sk)?;
+    let eta_len = eta_poly_len::<ETA>();
+    let mut off = 32 + 32 + TR_LEN;
+    for _ in 0..(L + K) {
+        let mut poly = unpack_eta::<ETA>(&sk[off..off + eta_len])?;
+        poly.zeroize();
+        off += eta_len;
+    }
+    debug_assert_eq!(off + K * T0_POLY_LEN, SK_LEN);
     Ok(())
 }
 
@@ -198,6 +151,9 @@ pub(crate) fn keygen_internal<
 >(
     xi: &[u8; SEED_LEN],
 ) -> ([u8; PK_LEN], [u8; SK_LEN]) {
+    let mut pk = [0u8; PK_LEN];
+    let mut sk = [0u8; SK_LEN];
+
     // 1. (rho, rho', K) <- H(xi || IntegerToBytes(k, 1) || IntegerToBytes(l, 1), 128)
     let mut expanded = [0u8; 128];
     let mut h = Shake256::new();
@@ -209,76 +165,77 @@ pub(crate) fn keygen_internal<
 
     let mut rho = [0u8; 32];
     let mut rho_prime = [0u8; 64];
-    let mut key_k = [0u8; 32];
     rho.copy_from_slice(&expanded[0..32]);
     rho_prime.copy_from_slice(&expanded[32..96]);
-    key_k.copy_from_slice(&expanded[96..128]);
+
+    // Write `rho` into pk[0..32] and `rho || K` into sk[0..64].
+    pk[..32].copy_from_slice(&rho);
+    sk[0..32].copy_from_slice(&rho);
+    sk[32..64].copy_from_slice(&expanded[96..128]);
     expanded.zeroize();
 
-    // 2. (s1, s2) <- ExpandS(rho')
-    let mut s1: [Poly; L] = core::array::from_fn(|r| {
+    // 2. Sample s1, pack directly into sk, and transform s1 -> s1_hat in-place.
+    let eta_len = eta_poly_len::<ETA>();
+    let mut sk_off = 32 + 32 + TR_LEN;
+    let mut s1_hat: [Poly; L] = [const { Poly::zero() }; L];
+    for (r, poly) in s1_hat.iter_mut().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
-        rej_bounded_poly::<ETA>(&rho_prime, r as u16)
-    });
-    let mut s2: [Poly; K] = core::array::from_fn(|r| {
-        #[allow(clippy::cast_possible_truncation)]
-        rej_bounded_poly::<ETA>(&rho_prime, (r + L) as u16)
-    });
-    rho_prime.zeroize();
-
-    // 3. s1_hat <- NTT(s1)
-    let mut s1_hat = s1;
-    for p in &mut s1_hat {
-        ntt(p);
+        let nonce = r as u16;
+        *poly = rej_bounded_poly::<ETA>(&rho_prime, nonce);
+        pack_eta::<ETA>(poly, &mut sk[sk_off..sk_off + eta_len]);
+        sk_off += eta_len;
+        ntt(poly);
     }
 
-    // 4. Compute t = INTT(A_hat * s1_hat) + s2 row-by-row (saves ~56 KiB of stack!)
-    let mut t1 = [Poly::zero(); K];
-    let mut t0 = [[0i32; N]; K];
+    // 3. Stream s2, A_hat, t1, and t0 row-by-row directly into pk and sk (minimal stack RAM).
+    let t0_base = sk_off + K * eta_len;
+    let mut acc = Poly::zero();
+    let mut t1_row = Poly::zero();
+    let mut t0_row = [0i32; N];
     for r in 0..K {
-        let mut acc = Poly::zero();
+        #[allow(clippy::cast_possible_truncation)]
+        let mut s2_r = rej_bounded_poly::<ETA>(&rho_prime, (r + L) as u16);
+        pack_eta::<ETA>(&s2_r, &mut sk[sk_off..sk_off + eta_len]);
+        sk_off += eta_len;
+
+        acc.coeffs.fill(0);
         for (s, s1_s) in s1_hat.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let a_rs = rej_ntt_poly(&rho, s as u8, r as u8);
             acc.pointwise_mul_acc(&a_rs, s1_s);
         }
         inv_ntt(&mut acc);
-        acc.add_assign(&s2[r]);
+        acc.add_assign(&s2_r);
+        s2_r.zeroize();
 
-        // 5. (t1[r], t0[r]) <- Power2Round(t[r])
+        // (t1[r], t0[r]) <- Power2Round(t[r]) and pack immediately.
         for j in 0..N {
             let (hi, lo) = power2round(acc.coeffs[j]);
-            t1[r].coeffs[j] = hi;
-            t0[r][j] = lo;
+            t1_row.coeffs[j] = hi;
+            t0_row[j] = lo;
         }
-        acc.zeroize();
+        pack_t1(
+            &t1_row,
+            &mut pk[32 + r * T1_POLY_LEN..32 + (r + 1) * T1_POLY_LEN],
+        );
+        pack_t0(
+            &t0_row,
+            &mut sk[t0_base + r * T0_POLY_LEN..t0_base + (r + 1) * T0_POLY_LEN],
+        );
     }
+    debug_assert_eq!(t0_base + K * T0_POLY_LEN, SK_LEN);
 
-    // 6. pk <- pkEncode(rho, t1)
-    let pk = pk_encode::<K, PK_LEN>(&rho, &t1);
-
-    // 7. tr <- H(pk, 64)
-    let mut tr = [0u8; TR_LEN];
+    // 4. tr <- H(pk, 64) stored in sk[64..128]
     let mut h_tr = Shake256::new();
     h_tr.update(&pk);
-    h_tr.finalize_xof().squeeze(&mut tr);
-
-    // 8. sk <- skEncode(rho, K, tr, s1, s2, t0)
-    let sk = sk_encode::<K, L, ETA, SK_LEN>(&rho, &key_k, &tr, &s1, &s2, &t0);
+    h_tr.finalize_xof().squeeze(&mut sk[64..64 + TR_LEN]);
 
     // Zeroize all sensitive locals before returning.
-    key_k.zeroize();
-    for p in &mut s1 {
-        p.zeroize();
-    }
+    rho_prime.zeroize();
+    acc.zeroize();
+    t0_row.zeroize();
     for p in &mut s1_hat {
         p.zeroize();
-    }
-    for p in &mut s2 {
-        p.zeroize();
-    }
-    for row in &mut t0 {
-        row.zeroize();
     }
 
     (pk, sk)
@@ -287,6 +244,9 @@ pub(crate) fn keygen_internal<
 /// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`) operating on a precomputed 64-byte `mu`.
 ///
 /// Used by Pure ML-DSA (`Sign`), internal `Sign_internal`, and RFC 9881 `ExternalMu` signing.
+///
+/// Streams public matrix `A_hat` row-by-row and computes `s1_hat`/`s2_hat`/`t0_hat`, `z`,
+/// `w - cs2`, and `ct0` in-place so peak stack usage stays well under 64 KiB even for ML-DSA-87.
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
 pub(crate) fn sign_mu_internal<
     const K: usize,
@@ -306,28 +266,19 @@ pub(crate) fn sign_mu_internal<
     mu: &[u8; MU_LEN],
     rnd: &[u8; RND_LEN],
 ) -> Result<[u8; SIG_LEN]> {
-    let decoded = sk_decode::<K, L, ETA, SK_LEN>(sk)?;
+    let mut decoded = DecodedSk::<K, L>::zero();
+    sk_decode_into::<K, L, ETA, SK_LEN>(sk, &mut decoded)?;
 
-    let mut s1_hat = decoded.s1;
-    for p in &mut s1_hat {
+    // Transform s1, s2, t0 to NTT domain in-place (zeroized automatically on drop).
+    for p in &mut decoded.s1 {
         ntt(p);
     }
-    let mut s2_hat = decoded.s2;
-    for p in &mut s2_hat {
+    for p in &mut decoded.s2 {
         ntt(p);
     }
-    let mut t0_hat = decoded.t0;
-    for p in &mut t0_hat {
+    for p in &mut decoded.t0 {
         ntt(p);
     }
-
-    // Expand public matrix A_hat once (reused across rejection-sampling iterations).
-    let a_hat: [[Poly; L]; K] = core::array::from_fn(|r| {
-        core::array::from_fn(|s| {
-            #[allow(clippy::cast_possible_truncation)]
-            rej_ntt_poly(&decoded.rho, s as u8, r as u8)
-        })
-    });
 
     // rho'' <- H(K || rnd || mu, 64)
     let mut rho_pp = [0u8; 64];
@@ -342,23 +293,22 @@ pub(crate) fn sign_mu_internal<
     let z_step = z_poly_len::<GAMMA1>();
 
     let mut sig_out = [0u8; SIG_LEN];
-    let mut y = [Poly::zero(); L];
-    let mut y_hat = [Poly::zero(); L];
-    let mut w = [Poly::zero(); K];
-    let mut z = [Poly::zero(); L];
-    let mut cs1 = [Poly::zero(); L];
-    let mut cs2 = [Poly::zero(); K];
-    let mut ct0 = [Poly::zero(); K];
+    let mut y: [Poly; L] = [const { Poly::zero() }; L];
+    let mut y_hat: [Poly; L] = [const { Poly::zero() }; L];
+    let mut w: [Poly; K] = [const { Poly::zero() }; K];
     let mut w1_encoded = [0u8; W1_LEN];
     let mut c_tilde = [0u8; C_TILDE_LEN];
     let mut hints = [[0u8; N]; K];
+    let mut tmp = Poly::zero();
 
     let result = loop {
-        // 1. y <- ExpandMask(rho'', kappa)
-        for (r, y_r) in y.iter_mut().enumerate() {
+        // 1. y <- ExpandMask(rho'', kappa), and compute y_hat <- NTT(y).
+        for r in 0..L {
             #[allow(clippy::cast_possible_truncation)]
             let nonce = kappa.wrapping_add(r as u16);
-            *y_r = expand_mask_poly::<GAMMA1>(&rho_pp, nonce);
+            y[r] = expand_mask_poly::<GAMMA1>(&rho_pp, nonce);
+            y_hat[r].copy_from(&y[r]);
+            ntt(&mut y_hat[r]);
         }
         // FIPS 204 ExpandMask encodes `kappa + r` as a 2-byte integer, so `kappa` must stay below
         // 2^16. Each iteration is accepted with probability well above 1/10 for every parameter
@@ -373,18 +323,15 @@ pub(crate) fn sign_mu_internal<
         };
         kappa = next_kappa;
 
-        // 2. w <- INTT(A_hat * NTT(y))
-        y_hat = y;
-        for p in &mut y_hat {
-            ntt(p);
-        }
+        // 2. w <- INTT(A_hat * NTT(y)) row-by-row (avoids materializing the K*L matrix on stack).
         for r in 0..K {
-            let mut acc = Poly::zero();
+            w[r].coeffs.fill(0);
             for s in 0..L {
-                acc.pointwise_mul_acc(&a_hat[r][s], &y_hat[s]);
+                #[allow(clippy::cast_possible_truncation)]
+                let a_rs = rej_ntt_poly(&decoded.rho, s as u8, r as u8);
+                w[r].pointwise_mul_acc(&a_rs, &y_hat[s]);
             }
-            inv_ntt(&mut acc);
-            w[r] = acc;
+            inv_ntt(&mut w[r]);
 
             // Compute w1[r] = HighBits(w[r]) and pack immediately.
             let mut w1_row = [0u32; N];
@@ -404,23 +351,23 @@ pub(crate) fn sign_mu_internal<
         let mut c_hat = sample_in_ball::<TAU>(&c_tilde);
         ntt(&mut c_hat);
 
-        // 5. cs1 <- INTT(c_hat * s1_hat), z <- y + cs1
-        // 6. cs2 <- INTT(c_hat * s2_hat), r0 <- LowBits(w - cs2)
+        // 5. cs1 <- INTT(c_hat * s1_hat), z <- y + cs1 (computed in-place in `y`)
+        // 6. cs2 <- INTT(c_hat * s2_hat), w_minus_cs2 <- w - cs2 (computed in-place in `w`),
+        //    r0 <- LowBits(w - cs2)
         // Evaluate BOTH norm checks completely (no short-circuiting) to minimize rejection timing skew.
         let mut reject_first = 0u32;
         for i in 0..L {
-            cs1[i] = c_hat.pointwise_mul(&s1_hat[i]);
-            inv_ntt(&mut cs1[i]);
-            z[i] = y[i].add(&cs1[i]);
-            reject_first |= z[i].exceeds_norm(GAMMA1 - BETA);
+            tmp.pointwise_mul_into(&c_hat, &decoded.s1[i]);
+            inv_ntt(&mut tmp);
+            y[i].add_assign(&tmp);
+            reject_first |= y[i].exceeds_norm(GAMMA1 - BETA);
         }
-        let mut w_minus_cs2 = [Poly::zero(); K];
         for i in 0..K {
-            cs2[i] = c_hat.pointwise_mul(&s2_hat[i]);
-            inv_ntt(&mut cs2[i]);
-            w_minus_cs2[i] = w[i].sub(&cs2[i]);
+            tmp.pointwise_mul_into(&c_hat, &decoded.s2[i]);
+            inv_ntt(&mut tmp);
+            w[i].sub_assign(&tmp);
             for j in 0..N {
-                let r0 = low_bits::<GAMMA2>(w_minus_cs2[i].coeffs[j]);
+                let r0 = low_bits::<GAMMA2>(w[i].coeffs[j]);
                 let abs_r0 = abs_i32_ct(r0);
                 let (_, lt) = abs_r0.overflowing_sub(GAMMA2 - BETA);
                 reject_first |= u32::from(!lt);
@@ -430,20 +377,19 @@ pub(crate) fn sign_mu_internal<
             continue;
         }
 
-        // 7. ct0 <- INTT(c_hat * t0_hat)
-        // 8. h <- MakeHint(-ct0, w - cs2 + ct0)
+        // 7. ct0 <- INTT(c_hat * t0_hat) (per-row in `tmp`)
+        // 8. h <- MakeHint(-ct0, (w - cs2) + ct0)
         // Evaluate BOTH ||ct0||_inf >= gamma2 and weight(h) > omega without short-circuiting.
         let mut reject_second = 0u32;
         let mut hint_weight = 0usize;
         for i in 0..K {
-            ct0[i] = c_hat.pointwise_mul(&t0_hat[i]);
-            inv_ntt(&mut ct0[i]);
-            reject_second |= ct0[i].exceeds_norm(GAMMA2);
+            tmp.pointwise_mul_into(&c_hat, &decoded.t0[i]);
+            inv_ntt(&mut tmp);
+            reject_second |= tmp.exceeds_norm(GAMMA2);
 
-            let neg_ct0 = ct0[i].neg();
-            let r_arg = w_minus_cs2[i].add(&ct0[i]);
             for j in 0..N {
-                let bit = make_hint::<GAMMA2>(neg_ct0.coeffs[j], r_arg.coeffs[j]);
+                let c_j = tmp.coeffs[j];
+                let bit = make_hint::<GAMMA2>(neg_mod(c_j), add_mod(w[i].coeffs[j], c_j));
                 hints[i][j] = bit;
                 hint_weight += usize::from(bit);
             }
@@ -456,11 +402,11 @@ pub(crate) fn sign_mu_internal<
             continue;
         }
 
-        // 9. sigma <- sigEncode(c_tilde, z, h)
+        // 9. sigma <- sigEncode(c_tilde, z, h) (where `y` holds `z`)
         let mut off = 0usize;
         sig_out[off..off + C_TILDE_LEN].copy_from_slice(&c_tilde);
         off += C_TILDE_LEN;
-        for z_i in &z {
+        for z_i in &y {
             pack_z::<GAMMA1>(z_i, &mut sig_out[off..off + z_step]);
             off += z_step;
         }
@@ -470,17 +416,9 @@ pub(crate) fn sign_mu_internal<
         break Ok(sig_out);
     };
 
-    // Zeroize all sensitive signing state before returning.
+    // Zeroize all sensitive signing state before returning (`decoded` is zeroized on drop).
     rho_pp.zeroize();
-    for p in &mut s1_hat {
-        p.zeroize();
-    }
-    for p in &mut s2_hat {
-        p.zeroize();
-    }
-    for p in &mut t0_hat {
-        p.zeroize();
-    }
+    tmp.zeroize();
     for p in &mut y {
         p.zeroize();
     }
@@ -488,18 +426,6 @@ pub(crate) fn sign_mu_internal<
         p.zeroize();
     }
     for p in &mut w {
-        p.zeroize();
-    }
-    for p in &mut z {
-        p.zeroize();
-    }
-    for p in &mut cs1 {
-        p.zeroize();
-    }
-    for p in &mut cs2 {
-        p.zeroize();
-    }
-    for p in &mut ct0 {
         p.zeroize();
     }
 
@@ -541,8 +467,9 @@ pub(crate) fn verify_mu_internal<
     mu: &[u8; MU_LEN],
     sig: &[u8; SIG_LEN],
 ) -> Result<()> {
-    // 1. (rho, t1) <- pkDecode(pk)
-    let (rho, t1) = pk_decode::<K, PK_LEN>(pk);
+    // 1. Extract rho from pk[0..32]; t1 rows are unpacked on the fly below.
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&pk[..32]);
 
     // 2. (c_tilde, z, h) <- sigDecode(sig)
     let mut off = 0usize;
@@ -550,7 +477,7 @@ pub(crate) fn verify_mu_internal<
     off += C_TILDE_LEN;
 
     let z_step = z_poly_len::<GAMMA1>();
-    let mut z_hat = [Poly::zero(); L];
+    let mut z_hat: [Poly; L] = [const { Poly::zero() }; L];
     for z_i in &mut z_hat {
         let poly = unpack_z::<GAMMA1>(&sig[off..off + z_step]);
         off += z_step;
@@ -575,18 +502,22 @@ pub(crate) fn verify_mu_internal<
     //    and w'1 = UseHint(h, w'_approx)
     let w1_step = w1_poly_len::<GAMMA2>();
     let mut w1_encoded = [0u8; W1_LEN];
+    let mut acc = Poly::zero();
+    let mut ct1 = Poly::zero();
     for r in 0..K {
-        let mut acc = Poly::zero();
+        acc.coeffs.fill(0);
         for (s, z_s) in z_hat.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let a_rs = rej_ntt_poly(&rho, s as u8, r as u8);
             acc.pointwise_mul_acc(&a_rs, z_s);
         }
 
-        let mut t1_shifted = t1[r].shift_left_d();
+        let start = 32 + r * T1_POLY_LEN;
+        let mut t1_shifted = unpack_t1(&pk[start..start + T1_POLY_LEN]);
+        t1_shifted.shift_left_d_assign();
         ntt(&mut t1_shifted);
-        let ct1 = c_hat.pointwise_mul(&t1_shifted);
-        acc = acc.sub(&ct1);
+        ct1.pointwise_mul_into(&c_hat, &t1_shifted);
+        acc.sub_assign(&ct1);
         inv_ntt(&mut acc);
 
         let mut w1_row = [0u32; N];

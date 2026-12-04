@@ -7,7 +7,7 @@ import sysconfig
 import pytest
 
 import quantaegis
-from quantaegis import MlDsa65, MlKem512, MlKem768, MlKem1024, QuantAegisError, XWing
+from quantaegis import MlDsa65, MlDsa87, MlKem512, MlKem768, MlKem1024, QuantAegisError, XWing
 
 
 @pytest.mark.parametrize(
@@ -160,6 +160,12 @@ def test_multithreaded_gil_release_and_free_threading() -> None:
         msg = f"thread-worker-{idx}".encode()
         sig = MlDsa65.sign(sk, msg, ctx=b"mt")
         MlDsa65.verify(pk, msg, sig, ctx=b"mt")
+
+        # Also exercise the largest ML-DSA-87 parameter set on worker threads
+        # (guards against stack overflow on 128 KiB musl/Alpine thread stacks).
+        pk87, sk87 = MlDsa87.keygen()
+        sig87 = MlDsa87.sign(sk87, msg, ctx=b"mt87")
+        MlDsa87.verify(pk87, msg, sig87, ctx=b"mt87")
         return True
 
     with ThreadPoolExecutor(max_workers=8) as pool:

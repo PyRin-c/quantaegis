@@ -16,14 +16,9 @@ use crate::poly::Poly;
 ///
 /// Implements FIPS 204 Algorithm 16 `SimpleBitPack(t1, 2^{10} - 1)`.
 pub(crate) fn pack_t1(poly: &Poly, out: &mut [u8]) {
-    debug_assert_eq!(out.len(), 320);
-    for (chunk, out_chunk) in poly
-        .coeffs
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<5>().0)
-    {
+    assert_eq!(out.len(), 320);
+    for (k, chunk) in poly.coeffs.as_chunks::<4>().0.iter().enumerate() {
+        let out_chunk = &mut out[5 * k..5 * k + 5];
         let (w0, w1, w2, w3) = (chunk[0], chunk[1], chunk[2], chunk[3]);
         out_chunk[0] = w0 as u8;
         out_chunk[1] = ((w0 >> 8) | (w1 << 2)) as u8;
@@ -37,14 +32,10 @@ pub(crate) fn pack_t1(poly: &Poly, out: &mut [u8]) {
 ///
 /// Implements FIPS 204 Algorithm 18 `SimpleBitUnpack(v, 2^{10} - 1)`.
 pub(crate) fn unpack_t1(bytes: &[u8]) -> Poly {
-    debug_assert_eq!(bytes.len(), 320);
+    assert_eq!(bytes.len(), 320);
     let mut poly = Poly::zero();
-    for (chunk, dst) in bytes
-        .as_chunks::<5>()
-        .0
-        .iter()
-        .zip(poly.coeffs.as_chunks_mut::<4>().0)
-    {
+    for (k, dst) in poly.coeffs.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let chunk = &bytes[5 * k..5 * k + 5];
         let (b0, b1, b2, b3, b4) = (
             u32::from(chunk[0]),
             u32::from(chunk[1]),
@@ -64,13 +55,11 @@ pub(crate) fn unpack_t1(bytes: &[u8]) -> Poly {
 ///
 /// Implements FIPS 204 Algorithm 17 `BitPack(t0, 2^{12} - 1, 2^{12})` encoding `4096 - t0[i]`.
 pub(crate) fn pack_t0(t0: &[i32; N], out: &mut [u8]) {
-    debug_assert_eq!(out.len(), 416);
-    for (chunk, dst) in t0
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<13>().0)
-    {
+    assert_eq!(out.len(), 416);
+    // Index 13-byte groups explicitly rather than `out.as_chunks_mut::<13>()`: dividing an
+    // unknown slice length by 13 emits `i32.div_u` on wasm32 when `pack_t0` is not inlined.
+    for (k, chunk) in t0.as_chunks::<8>().0.iter().enumerate() {
+        let dst = &mut out[13 * k..13 * k + 13];
         let u = [
             (4096i32 - chunk[0]) as u32,
             (4096i32 - chunk[1]) as u32,
@@ -136,21 +125,16 @@ pub(crate) const fn eta_poly_len<const ETA: u32>() -> usize {
 /// Implements FIPS 204 Algorithm 17 `BitPack(s, eta, eta)` encoding `eta - s[i]`.
 pub(crate) fn pack_eta<const ETA: u32>(poly: &Poly, out: &mut [u8]) {
     if ETA == 2 {
-        debug_assert_eq!(out.len(), 96);
-        for (chunk, dst) in poly
-            .coeffs
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<3>().0)
-        {
+        assert_eq!(out.len(), 96);
+        for (k, chunk) in poly.coeffs.as_chunks::<8>().0.iter().enumerate() {
+            let dst = &mut out[3 * k..3 * k + 3];
             let u: [u8; 8] = core::array::from_fn(|i| sub_mod(2, chunk[i]) as u8);
             dst[0] = u[0] | (u[1] << 3) | (u[2] << 6);
             dst[1] = (u[2] >> 2) | (u[3] << 1) | (u[4] << 4) | (u[5] << 7);
             dst[2] = (u[5] >> 1) | (u[6] << 2) | (u[7] << 5);
         }
     } else {
-        debug_assert_eq!(out.len(), 128);
+        assert_eq!(out.len(), 128);
         for (chunk, dst) in poly.coeffs.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
             let u0 = sub_mod(4, chunk[0]) as u8;
             let u1 = sub_mod(4, chunk[1]) as u8;
@@ -166,13 +150,9 @@ pub(crate) fn unpack_eta<const ETA: u32>(bytes: &[u8]) -> Result<Poly> {
     let mut poly = Poly::zero();
     let mut invalid = 0u32;
     if ETA == 2 {
-        debug_assert_eq!(bytes.len(), 96);
-        for (c, dst) in bytes
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(poly.coeffs.as_chunks_mut::<8>().0)
-        {
+        assert_eq!(bytes.len(), 96);
+        for (k, dst) in poly.coeffs.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let c = &bytes[3 * k..3 * k + 3];
             let (b0, b1, b2) = (u32::from(c[0]), u32::from(c[1]), u32::from(c[2]));
             let u = [
                 b0 & 7,
@@ -191,7 +171,7 @@ pub(crate) fn unpack_eta<const ETA: u32>(bytes: &[u8]) -> Result<Poly> {
             }
         }
     } else {
-        debug_assert_eq!(bytes.len(), 128);
+        assert_eq!(bytes.len(), 128);
         for (&b, dst) in bytes.iter().zip(poly.coeffs.as_chunks_mut::<2>().0) {
             let u0 = u32::from(b & 0x0F);
             let u1 = u32::from(b >> 4);
@@ -219,14 +199,9 @@ pub(crate) const fn z_poly_len<const GAMMA1: u32>() -> usize {
 /// Implements FIPS 204 Algorithm 17 `BitPack(z, gamma1 - 1, gamma1)` encoding `gamma1 - z[i]`.
 pub(crate) fn pack_z<const GAMMA1: u32>(poly: &Poly, out: &mut [u8]) {
     if GAMMA1 == GAMMA1_44 {
-        debug_assert_eq!(out.len(), 576);
-        for (chunk, dst) in poly
-            .coeffs
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<9>().0)
-        {
+        assert_eq!(out.len(), 576);
+        for (k, chunk) in poly.coeffs.as_chunks::<4>().0.iter().enumerate() {
+            let dst = &mut out[9 * k..9 * k + 9];
             let u: [u32; 4] =
                 core::array::from_fn(|i| ((GAMMA1 as i32) - centered(chunk[i])) as u32);
             dst[0] = u[0] as u8;
@@ -240,14 +215,9 @@ pub(crate) fn pack_z<const GAMMA1: u32>(poly: &Poly, out: &mut [u8]) {
             dst[8] = (u[3] >> 10) as u8;
         }
     } else {
-        debug_assert_eq!(out.len(), 640);
-        for (chunk, dst) in poly
-            .coeffs
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<5>().0)
-        {
+        assert_eq!(out.len(), 640);
+        for (k, chunk) in poly.coeffs.as_chunks::<2>().0.iter().enumerate() {
+            let dst = &mut out[5 * k..5 * k + 5];
             let u0 = ((GAMMA1 as i32) - centered(chunk[0])) as u32;
             let u1 = ((GAMMA1 as i32) - centered(chunk[1])) as u32;
             dst[0] = u0 as u8;
@@ -266,13 +236,9 @@ pub(crate) fn pack_z<const GAMMA1: u32>(poly: &Poly, out: &mut [u8]) {
 pub(crate) fn unpack_z<const GAMMA1: u32>(bytes: &[u8]) -> Poly {
     let mut poly = Poly::zero();
     if GAMMA1 == GAMMA1_44 {
-        debug_assert_eq!(bytes.len(), 576);
-        for (c, dst) in bytes
-            .as_chunks::<9>()
-            .0
-            .iter()
-            .zip(poly.coeffs.as_chunks_mut::<4>().0)
-        {
+        assert_eq!(bytes.len(), 576);
+        for (k, dst) in poly.coeffs.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let c = &bytes[9 * k..9 * k + 9];
             let b: [u32; 9] = core::array::from_fn(|i| u32::from(c[i]));
             let u0 = (b[0] | (b[1] << 8) | (b[2] << 16)) & 0x3_FFFF;
             let u1 = ((b[2] >> 2) | (b[3] << 6) | (b[4] << 14)) & 0x3_FFFF;
@@ -284,13 +250,9 @@ pub(crate) fn unpack_z<const GAMMA1: u32>(bytes: &[u8]) -> Poly {
             dst[3] = sub_mod(GAMMA1, u3);
         }
     } else {
-        debug_assert_eq!(bytes.len(), 640);
-        for (c, dst) in bytes
-            .as_chunks::<5>()
-            .0
-            .iter()
-            .zip(poly.coeffs.as_chunks_mut::<2>().0)
-        {
+        assert_eq!(bytes.len(), 640);
+        for (k, dst) in poly.coeffs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let c = &bytes[5 * k..5 * k + 5];
             let b: [u32; 5] = core::array::from_fn(|i| u32::from(c[i]));
             let u0 = (b[0] | (b[1] << 8) | (b[2] << 16)) & 0xF_FFFF;
             let u1 = ((b[2] >> 4) | (b[3] << 4) | (b[4] << 12)) & 0xF_FFFF;
@@ -313,14 +275,15 @@ pub(crate) const fn w1_poly_len<const GAMMA2: u32>() -> usize {
 /// - ML-DSA-65 / 87 (`GAMMA2 = 261888`): 4 bits/coeff -> 128 bytes.
 pub(crate) fn pack_w1<const GAMMA2: u32>(w1: &[u32; N], out: &mut [u8]) {
     if GAMMA2 == GAMMA2_44 {
-        debug_assert_eq!(out.len(), 192);
-        for (c, dst) in w1.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+        assert_eq!(out.len(), 192);
+        for (k, c) in w1.as_chunks::<4>().0.iter().enumerate() {
+            let dst = &mut out[3 * k..3 * k + 3];
             dst[0] = (c[0] | (c[1] << 6)) as u8;
             dst[1] = ((c[1] >> 2) | (c[2] << 4)) as u8;
             dst[2] = ((c[2] >> 4) | (c[3] << 2)) as u8;
         }
     } else {
-        debug_assert_eq!(out.len(), 128);
+        assert_eq!(out.len(), 128);
         for (c, dst) in w1.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
             *dst = (c[0] | (c[1] << 4)) as u8;
         }
