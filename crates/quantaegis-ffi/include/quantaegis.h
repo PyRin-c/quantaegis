@@ -62,18 +62,26 @@ typedef int32_t quantaegis_status_t;
  * ========================================================================== */
 
 /* ============================================================================
- * Caller-Supplied Randomness (*_keygen_derand, *_encaps_derand,
- * *_keygen_from_seed, *_sign_deterministic)
+ * Caller-Supplied Randomness and Deterministic Signing (*_keygen_derand,
+ * *_encaps_derand, *_keygen_from_seed, *_sign_deterministic)
  *
- * These functions exist for known-answer tests and for re-deriving keys from
- * seeds the caller already stores securely. Their security rests entirely on
- * the caller: d / z / m / sk / eseed / seed MUST come from a CSPRNG, MUST be
- * kept secret, and MUST never be reused. Reusing m or eseed in
- * *_encaps_derand yields the same ciphertext and shared secret every time.
- * Prefer the randomized functions (keygen, encaps, sign) in production.
- * *_sign_deterministic is permitted by FIPS 204 / FIPS 205 but gives up the
- * per-signature randomness that hardens signing against fault and
- * side-channel attacks.
+ * *_keygen_derand, *_encaps_derand and *_keygen_from_seed take their randomness
+ * from the caller instead of the OS CSPRNG. They exist for known-answer tests
+ * and for re-deriving a key pair from a seed the caller already stores
+ * securely. Their security rests entirely on the caller:
+ *   - Every value (d, z, seed, the X-Wing sk seed, m, eseed) MUST come from a
+ *     CSPRNG and MUST be kept secret.
+ *   - A key seed (d and z, seed, the X-Wing sk seed) may be passed again only
+ *     to re-derive the same key pair. Never use it for anything else.
+ *   - Encapsulation randomness (m, eseed) MUST be fresh for every call: reusing
+ *     it yields the same ciphertext and shared secret every time.
+ * Prefer the randomized functions (keygen, encaps) in production.
+ *
+ * *_sign_deterministic takes no randomness: the same key, message and context
+ * always give the same signature. The ML-DSA and SLH-DSA variants are the
+ * deterministic modes of FIPS 204 / FIPS 205. All of them, including the
+ * MLDSA65-Ed25519 composite, give up the per-signature randomness that hardens
+ * signing against fault and side-channel attacks. Prefer sign in production.
  * ========================================================================== */
 
 /* ============================================================================

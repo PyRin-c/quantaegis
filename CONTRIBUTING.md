@@ -43,7 +43,7 @@ Once Rust workspace crates are active (Phase 1+), every PR must pass:
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace` (including NIST ACVP / KAT test vectors)
+- [ ] `cargo test --workspace` (including the known-answer test vectors; see SECURITY.md for their provenance)
 - [ ] `#![no_std]` compilation check for all Layer 1 primitive crates
 - [ ] Constant-time & zeroization review for any code touching secret data
 - [ ] Documentation updated (`docs/`, Rustdoc, or `README*.md`) when public APIs or architecture change

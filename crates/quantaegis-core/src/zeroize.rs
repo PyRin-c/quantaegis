@@ -1,11 +1,13 @@
 //! Memory zeroization utilities for clearing sensitive cryptographic material.
 //!
-//! This module implements dead-store-elimination-resistant zeroization in pure safe Rust using
-//! [`core::hint::black_box`] and a [`core::sync::atomic::compiler_fence`] (`SeqCst`).
+//! This module implements zeroization in pure safe Rust. It uses [`core::hint::black_box`] and a
+//! [`core::sync::atomic::compiler_fence`] (`SeqCst`) to keep the compiler from removing the
+//! stores as dead. Safe Rust has no volatile write, so this is a best-effort barrier rather than
+//! a language-level guarantee.
 //!
-//! In Phase 2 (Production Hardening), generated assembly will be audited and optional integration
-//! with volatile-write primitives (`zeroize` crate) will be evaluated if target toolchains require
-//! stricter codegen guarantees.
+//! `xtask asm-audit` checks that the release codegen of each `zeroize_*` routine stores zeros to
+//! memory. What that check covers and what it does not (inlined call sites) is tracked in
+//! [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage).
 
 use core::hint::black_box;
 use core::sync::atomic::{Ordering, compiler_fence};

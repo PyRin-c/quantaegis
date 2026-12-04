@@ -8,7 +8,7 @@
 </p>
 
 > [!CAUTION]
-> **NOT EXTERNALLY AUDITED / DO NOT USE IN PRODUCTION.** QuantAegis is pre-release (`0.1.0-alpha.0`) software that has not been independently audited. The current maturity stage, and exactly which checks are enforced in CI versus run manually, are tracked in one place: [SECURITY.md](SECURITY.md#maturity--production-readiness-status).
+> **NOT EXTERNALLY AUDITED / DO NOT USE IN PRODUCTION.** QuantAegis is pre-release (`0.1.0-alpha.0`) software that has not been independently audited. The current maturity stage, and exactly which checks are enforced in CI versus run manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 ## Vision
 
@@ -96,7 +96,7 @@ cargo run --release -p xtask -- sbom      # Supply-chain gates + CycloneDX 1.5 S
 cargo run --release -p xtask -- ct-check  # dudect timing check (manual; not part of CI)
 ```
 
-Signing keeps large working sets on the stack: ML-DSA expands the full public matrix `A` (56 KiB of polynomials for ML-DSA-87 alone, plus working vectors), and SLH-DSA `Signature` values are stored inline (up to 49,856 bytes for SHAKE-256f). Give threads that sign a generous stack (embedded targets, WebAssembly and worker threads in particular), and prefer SLH-DSA `sign_into` with a caller-provided buffer. Per-function stack figures have not been measured yet.
+Signing keeps large working sets on the stack: ML-DSA expands the full public matrix `A` (56 KiB of polynomials for ML-DSA-87) next to the decoded key and working vectors, roughly 160-170 KiB in total for ML-DSA-87 by counting the locals, and SLH-DSA `Signature` values are stored inline (up to 49,856 bytes for SHAKE-256f). Give threads that sign a generous stack (embedded targets, WebAssembly and worker threads in particular), and prefer SLH-DSA `sign_into` with a caller-provided buffer. Per-function stack figures have not been measured yet.
 
 ### C ABI Runtime (`crates/quantaegis-ffi`)
 Builds `quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib` and static library alongside [`crates/quantaegis-ffi/include/quantaegis.h`](crates/quantaegis-ffi/include/quantaegis.h):

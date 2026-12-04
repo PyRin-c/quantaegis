@@ -8,7 +8,7 @@
 </p>
 
 > [!CAUTION]
-> **外部監査未実施 / 本番環境での利用不可。** QuantAegis はプレリリース版（`0.1.0-alpha.0`）であり、第三者による独立した監査を受けていません。現在の成熟度ステージと、各検証が CI で強制されているか手動実行かの区別は、[SECURITY.md](SECURITY.md#maturity--production-readiness-status) の1か所で管理しています。
+> **外部監査未実施 / 本番環境での利用不可。** QuantAegis はプレリリース版（`0.1.0-alpha.0`）であり、第三者による独立した監査を受けていません。現在の成熟度ステージと、各検証が CI で強制されているか手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の1か所で管理しています。
 
 ## ビジョン
 
@@ -99,7 +99,7 @@ cargo run --release -p xtask -- sbom      # サプライチェーン検証 + Cyc
 cargo run --release -p xtask -- ct-check  # dudect タイミング検定（手動実行。CI には含まれない）
 ```
 
-署名処理はスタック上に大きな作業領域を使います。ML-DSA は公開行列 `A` をすべて展開し（ML-DSA-87 では多項式だけで 56 KiB、ほかに作業用ベクトル）、SLH-DSA の `Signature` は署名を値で保持します（SHAKE-256f で最大 49,856 バイト）。署名を行うスレッド（特に組込み環境、WebAssembly、ワーカースレッド）には十分なスタックを割り当て、SLH-DSA では呼び出し側のバッファに書き込む `sign_into` を優先してください。関数ごとのスタック使用量はまだ計測していません。
+署名処理はスタック上に大きな作業領域を使います。ML-DSA は公開行列 `A` をすべて展開し（ML-DSA-87 では行列だけで 56 KiB）、復号した鍵と作業用ベクトルもスタックに置きます。ローカル変数を数えると、ML-DSA-87 で合計 160〜170 KiB 程度になります、SLH-DSA の `Signature` は署名を値で保持します（SHAKE-256f で最大 49,856 バイト）。署名を行うスレッド（特に組込み環境、WebAssembly、ワーカースレッド）には十分なスタックを割り当て、SLH-DSA では呼び出し側のバッファに書き込む `sign_into` を優先してください。関数ごとのスタック使用量はまだ計測していません。
 
 ### C ABI ランタイム（`crates/quantaegis-ffi`）
 動的ライブラリ（`quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib`）および静的ライブラリをビルドし、C99/C11 ヘッダ [`crates/quantaegis-ffi/include/quantaegis.h`](crates/quantaegis-ffi/include/quantaegis.h) を提供します。

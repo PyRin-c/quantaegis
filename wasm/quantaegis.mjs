@@ -2,7 +2,9 @@
  * Zero-dependency WebAssembly ESM wrapper for `quantaegis-wasm` (Browser / Node.js / Cloudflare Workers).
  *
  * Uses standard WebCrypto (`globalThis.crypto.getRandomValues`) for CSPRNG entropy and
- * explicitly zeroizes every secret buffer in WASM linear memory before freeing.
+ * explicitly zeroizes every secret buffer this wrapper allocates in WASM linear memory before
+ * freeing it, on success and on every error path. Copies that the compiled Rust code leaves on
+ * its own stack (also inside linear memory) are outside this wrapper's control and are not wiped.
  */
 
 export class QuantAegisWasmError extends Error {

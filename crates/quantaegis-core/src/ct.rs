@@ -4,8 +4,8 @@
 //! secret-dependent memory accesses. Values pass through [`core::hint::black_box`] to inhibit
 //! LLVM optimizations that might otherwise reintroduce branches.
 //!
-//! In Phase 2 (Production Hardening), generated assembly and dynamic behavior of these primitives
-//! will be verified via `dudect` and Valgrind `ctgrind`.
+//! How far this is verified (release-assembly audit, `dudect` timing tests) is tracked in
+//! [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage).
 
 use core::hint::black_box;
 use core::ops::{BitAnd, BitOr, BitXor, Not};
