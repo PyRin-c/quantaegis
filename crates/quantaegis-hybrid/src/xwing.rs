@@ -1,5 +1,10 @@
 //! **X-Wing** general-purpose hybrid post-quantum KEM (`ML-KEM-768` + `X25519`)
-//! following `draft-connolly-cfrg-xwing-kem`.
+//! conforming to **`draft-connolly-cfrg-xwing-kem-11`** (IRTF CFRG Internet-Draft, revision `-11`).
+//!
+//! # Specification Notes (`draft-connolly-cfrg-xwing-kem-11`)
+//! - **Status**: Internet-Draft (not yet an RFC); wire format and combiner match revision `-11`
+//!   (`XWingLabel = 0x5c2e2f2f5e5c` appended at the end of the `SHA3-256` combiner input) and
+//!   are verified against all official test vectors in `spec/test-vectors.json`.
 //!
 //! # Wire Sizes
 //! - Encapsulation (public) key: **1,216 bytes** (`pk_M[1184] || pk_X[32]`)

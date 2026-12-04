@@ -1,8 +1,8 @@
-//! **IETF LAMPS Composite ML-DSA (`MLDSA65-Ed25519-SHA512`)** hybrid digital signature scheme.
+//! **IETF LAMPS Composite ML-DSA (`id-MLDSA65-Ed25519-SHA512`)** hybrid digital signature scheme.
 //!
-//! Combines **NIST FIPS 204 ML-DSA-65** (NIST Security Category 3) with **RFC 8032 Ed25519**
-//! using **SHA-512** pre-hashing and mandatory domain separation (`draft-ietf-lamps-pq-composite-sigs`
-//! / RFC 10073-series):
+//! Conforms to **RFC 10073** (`draft-ietf-lamps-pq-composite-sigs-19`, OID `1.3.6.1.5.5.7.6.48`),
+//! combining **NIST FIPS 204 ML-DSA-65** (NIST Security Category 3) with **RFC 8032 Ed25519**
+//! using **SHA-512** pre-hashing and mandatory domain separation:
 //!
 //! ```text
 //! Prefix = "CompositeAlgorithmSignatures2025"  (32 bytes)
@@ -10,6 +10,9 @@
 //! M'     = Prefix || Label || len(ctx) || ctx || SHA512(M)
 //! sig    = ML-DSA-65.Sign(sk_mldsa, M', ctx = Label) || Ed25519.Sign(sk_ed, M')
 //! ```
+//!
+//! Verified against the official `lamps-wg/draft-composite-sigs` (`RFC 10073` / `-19`)
+//! `id-MLDSA65-Ed25519-SHA512` test vectors (both empty and non-empty context).
 //!
 //! # Security Properties
 //! - **Hybrid AND-Gate**: Verification succeeds if and only if **both** ML-DSA-65 and Ed25519

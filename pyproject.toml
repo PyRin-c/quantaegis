@@ -70,6 +70,7 @@ include = [
     { path = "LICENSE", format = ["sdist", "wheel"] },
     { path = "THIRD_PARTY_NOTICES.txt", format = ["sdist", "wheel"] },
 ]
+exclude = ["tests/vectors/**"]
 strip = true
 
 [tool.pytest.ini_options]

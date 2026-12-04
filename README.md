@@ -15,7 +15,7 @@
 With global governments (U.S. NSA/CISA/ONCD, NIST IR 8547, Japan CRYPTREC) and major technology companies accelerating the migration away from RSA and Elliptic Curve Cryptography (ECC), **QuantAegis** provides a **pure-Rust Post-Quantum Cryptography toolkit** engineered from first principles:
 
 1. **From-Scratch, Specification-Faithful Core Implementation**: NIST PQC standards (FIPS 202, 203, 204, 205) implemented directly from their specifications with `#![no_std]`, `#![forbid(unsafe_code)]`, and **zero external runtime dependencies**.
-2. **Cryptographic Engineering Discipline**: Division-free arithmetic checked in release assembly (x86_64 in CI), automatic secret zeroization (with codegen checks that the `zeroize_*` helpers really store zeros), statistical timing checks (`dudect`, run manually), fuzzing targets, and interoperability tests against the Go standard library. See [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) for what each check does and does not cover.
+2. **Cryptographic Engineering Discipline**: 5,776 official NIST ACVP (FIPS 202/203/204/205), C2SP Wycheproof v1, X-Wing (`draft-11`), and `RFC 10073` test vectors, division-free arithmetic checked in release assembly across 4 architectures (`x86_64`, `aarch64`, `wasm32`, `thumbv7em` in CI), automatic secret zeroization (with codegen checks that the `zeroize_*` helpers really store zeros), weekly `dudect` timing checks, fuzzing targets, and strict interoperability tests against the Go standard library. See [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) for what each check does and does not cover.
 3. **Commercial Migration, Crypto-Agility & Multi-Language Delivery**: Cleanly separating Layer 1 primitives from Layer 2 hybrids (`X-Wing`, `MLDSA65-Ed25519-SHA512`) and crypto-agile SDK (policy enforcement, AEAD envelopes, RFC 9935/9881/9909 PEM/DER), exposed via Layer 3 runtimes (C ABI, Python PyO3, WebAssembly).
 
 ## Layered Architecture
@@ -67,11 +67,11 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **FIPS 202** | SHA3-256 / 512, SHAKE128 / 256 | Keccak sponge | Hash / XOF foundation | Implemented |
 | **FIPS 203** | **ML-KEM** (512 / 768 / 1024) | Module-Lattice (MLWE) | Key Encapsulation (KEM) | Implemented |
-| **CFRG Draft** | **X-Wing** (`ML-KEM-768` + `X25519`) | Classical ECDH + Lattice | Hybrid KEM | Implemented |
+| **CFRG Draft (`-11`)** | **X-Wing** (`ML-KEM-768` + `X25519`) | Classical ECDH + Lattice | Hybrid KEM | Implemented |
 | **FIPS 204** | **ML-DSA** (44 / 65 / 87) | Module-Lattice | Digital Signature | Implemented |
 | **FIPS 205** | **SLH-DSA** (`SHAKE-128/192/256 s/f`) | Stateless Hash-Based | Backup Digital Signature | Implemented |
-| **IETF LAMPS** | **`MLDSA65-Ed25519-SHA512`** | Lattice + Ed25519 | Composite Hybrid Signature | Implemented |
-| **RFC 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OIDs | Standard Key Interchange | Implemented |
+| **RFC 10073** | **`MLDSA65-Ed25519-SHA512`** | Lattice + Ed25519 | Composite Hybrid Signature | Implemented |
+| **RFC 5958 / 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OIDs | Standard Key Interchange | Implemented |
 | **FIPS 206 / HQC** | **FN-DSA**, **HQC** | NTRU-Lattice / Code-Based | Compact Sig / Backup KEM | Planned |
 
 All implemented components share a single maturity stage, tracked in [SECURITY.md](SECURITY.md#maturity--production-readiness-status).
@@ -83,17 +83,18 @@ All implemented components share a single maturity stage, tracked in [SECURITY.m
 | [SECURITY.md](SECURITY.md) | Maturity lifecycle, security posture, and vulnerability disclosure policy |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Engineering standards, constant-time guidelines, and pull request checklist |
 | [deny.toml](deny.toml) | Supply-chain license, advisory, and source-pinning policy |
+| [tests/vectors/PROVENANCE.md](tests/vectors/PROVENANCE.md) | Pinned upstream commits & SHA-256 inventory for all 5,776 official test vectors |
 
 ## Quick Start (Rust / C ABI / Python / WebAssembly)
 
 ### Rust Workspace & Verification Gates
 ```bash
 cargo test --all-targets
-cargo test --release -- --ignored         # 30,000-cycle FIPS 203 accumulated tests
+cargo test --release -- --ignored         # 30,000-cycle FIPS 203 accumulated + full 396 SLH-DSA ACVP vectors
 cargo run --release -p xtask -- asm-audit # Layer 1 release assembly audit (divisions + zeroize stores)
 cargo run --release -p xtask -- interop   # Live Go stdlib ML-KEM & ML-DSA interop
 cargo run --release -p xtask -- sbom      # Supply-chain gates + CycloneDX 1.5 SBOM
-cargo run --release -p xtask -- ct-check  # dudect timing check (manual; not part of CI)
+cargo run --release -p xtask -- ct-check  # dudect timing check (weekly in nightly-security.yml & manual)
 ```
 
 Layer 1 signing routines run entirely on the stack (`#![no_std]`, zero heap allocation). ML-DSA streams matrix `A` row-by-row across keygen, signing, and verification; measured `x86_64` release stack frames are ~34 / 42 / 56 KiB for ML-DSA-44 / 65 / 87 signing (`sign_mu_internal`), ~18 / 24 / 30 KiB for keygen, and ~12 / 14 / 18 KiB for verification (fitting safely inside the 128 KiB default worker-thread stack on musl/Alpine Linux). SLH-DSA `Signature` values are stored inline (up to 49,856 bytes for SHAKE-256f; measured `sign_deterministic` frames are ~17 / 35 / 49 KiB for 128f / 192f / 256f), so prefer SLH-DSA `sign_into` with a caller-provided buffer on stack-constrained embedded or WebAssembly targets.

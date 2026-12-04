@@ -17,7 +17,7 @@
 1. **0からの仕様準拠コア実装（Layer 1）**
    NIST 標準（FIPS 202 / 203 / 204 / 205）を外部暗号ライブラリに頼らずゼロから実装し、`#![no_std]`・`#![forbid(unsafe_code)]`・**外部ランタイム依存ゼロ**を貫徹します。
 2. **暗号実装としての検証規律**
-   リリースアセンブリの除算命令検査（CI では x86_64）、秘密値の自動ゼロ化（`zeroize_*` ヘルパーが実際にゼロを書き込むかのコード生成検査を含む）、`dudect` 定数時間統計検定（手動実行）、ファジング基盤、Go 標準ライブラリとの双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
+   公式テストベクタ 5,776 件（NIST ACVP FIPS 202/203/204/205・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（`zeroize_*` ヘルパーのコード生成検査を含む）、週次の `dudect` 定数時間統計検定、ファジング基盤、Go 標準ライブラリとの厳格な双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
 3. **商用移行 SDK と多言語エコシステム展開（Layer 2 / Layer 3）**
    ハイブリッド暗号（CFRG X-Wing、IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`）、ポリシー強制・AEAD エンベロープ・RFC 9935/9881/9909 PEM/DER 鍵交換を Layer 2 に集約し、C ABI・Python（`quantaegis`）・WebAssembly（`@quantaegis/wasm`）へ展開しています。
 
@@ -70,11 +70,11 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **FIPS 202** | SHA3-256 / 512, SHAKE128 / 256 | Keccak スポンジ構造 | ハッシュ / XOF 基盤 | 実装済み |
 | **FIPS 203** | **ML-KEM** (512 / 768 / 1024) | モジュール格子（MLWE） | 鍵カプセル化（KEM） | 実装済み |
-| **CFRG Draft** | **X-Wing** (`ML-KEM-768` + `X25519`) | 古典 ECDH + 格子暗号 | ハイブリッド KEM | 実装済み |
+| **CFRG Draft (`-11`)** | **X-Wing** (`ML-KEM-768` + `X25519`) | 古典 ECDH + 格子暗号 | ハイブリッド KEM | 実装済み |
 | **FIPS 204** | **ML-DSA** (44 / 65 / 87) | モジュール格子 | デジタル署名 | 実装済み |
 | **FIPS 205** | **SLH-DSA** (`SHAKE-128/192/256 s/f`) | ステートレス・ハッシュ | 非格子バックアップ署名 | 実装済み |
-| **IETF LAMPS** | **`MLDSA65-Ed25519-SHA512`** | 格子 + Ed25519 | 複合ハイブリッド署名 | 実装済み |
-| **RFC 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OID | 標準鍵フォーマット交換 | 実装済み |
+| **RFC 10073** | **`MLDSA65-Ed25519-SHA512`** | 格子 + Ed25519 | 複合ハイブリッド署名 | 実装済み |
+| **RFC 5958 / 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OID | 標準鍵フォーマット交換 | 実装済み |
 | **FIPS 206 / HQC** | **FN-DSA**, **HQC** | NTRU格子 / 符号ベース | 軽量署名 / 非格子 KEM | 将来拡張 |
 
 実装済みのコンポーネントはすべて同じ成熟度ステージにあり、[SECURITY.md](SECURITY.md#maturity--production-readiness-status) で管理しています。
@@ -86,20 +86,21 @@ flowchart TB
 | [SECURITY.md](SECURITY.md) | 成熟度ステージ定義、セキュリティ方針、脆弱性報告プロセス |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | コントリビューション指針、暗号実装規約、PRチェックリスト |
 | [deny.toml](deny.toml) | サプライチェーンのライセンス・アドバイザリ・ソース固定ポリシー |
+| [tests/vectors/PROVENANCE.md](tests/vectors/PROVENANCE.md) | 公式テストベクタ 5,776 件の固定コミット・SHA-256 来歴一覧 |
 
 ## クイックスタート（Rust / C ABI / Python / WebAssembly）
 
 ### Rust ワークスペース & 検証ゲート
 ```bash
 cargo test --all-targets
-cargo test --release -- --ignored         # 30,000サイクル FIPS 203 累積テスト
+cargo test --release -- --ignored         # 30,000サイクル FIPS 203 累積 + 全 396 件 SLH-DSA ACVP ベクタ
 cargo run --release -p xtask -- asm-audit # Layer 1 リリースアセンブリ監査（除算命令とゼロ化ストア）
 cargo run --release -p xtask -- interop   # Go 標準ライブラリ ML-KEM / ML-DSA 双方向検証
 cargo run --release -p xtask -- sbom      # サプライチェーン検証 + CycloneDX 1.5 SBOM 生成
-cargo run --release -p xtask -- ct-check  # dudect タイミング検定（手動実行。CI には含まれない）
+cargo run --release -p xtask -- ct-check  # dudect タイミング検定（nightly-security.yml 週次 & 手動実行）
 ```
 
-署名処理はスタック上に大きな作業領域を使います。ML-DSA は公開行列 `A` をすべて展開し（ML-DSA-87 では行列だけで 56 KiB）、復号した鍵と作業用ベクトルもスタックに置きます。ローカル変数を数えると、ML-DSA-87 で合計 160〜170 KiB 程度になります、SLH-DSA の `Signature` は署名を値で保持します（SHAKE-256f で最大 49,856 バイト）。署名を行うスレッド（特に組込み環境、WebAssembly、ワーカースレッド）には十分なスタックを割り当て、SLH-DSA では呼び出し側のバッファに書き込む `sign_into` を優先してください。関数ごとのスタック使用量はまだ計測していません。
+Layer 1 の署名処理はすべてスタック上で動作します（`#![no_std]`・ヒープ確保ゼロ）。ML-DSA は鍵生成・署名・検証の全経路で公開行列 `A` を行単位でストリーミング展開しており、`x86_64` リリースビルドの実測スタックフレームは ML-DSA-44 / 65 / 87 の署名（`sign_mu_internal`）で約 34 / 42 / 56 KiB、鍵生成で約 18 / 24 / 30 KiB、検証で約 12 / 14 / 18 KiB です（musl / Alpine Linux の既定 128 KiB ワーカースレッドスタック内に安全に収まります）。SLH-DSA の `Signature` は署名を値で保持します（SHAKE-256f で最大 49,856 バイト、`sign_deterministic` の実測フレームは 128f / 192f / 256f で約 17 / 35 / 49 KiB）ので、スタックに制約のある組込み環境や WebAssembly では呼び出し側のバッファに書き込む `sign_into` を優先してください。
 
 ### C ABI ランタイム（`crates/quantaegis-ffi`）
 動的ライブラリ（`quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib`）および静的ライブラリをビルドし、C99/C11 ヘッダ [`crates/quantaegis-ffi/include/quantaegis.h`](crates/quantaegis-ffi/include/quantaegis.h) を提供します。
