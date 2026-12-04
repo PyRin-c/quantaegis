@@ -12,6 +12,12 @@
 //!   - `seed` (`[0] IMPLICIT OCTET STRING`, tag `0x80`, 64 bytes `d || z`, RFC 9935 recommended)
 //!   - `expandedKey` (`OCTET STRING`, tag `0x04`, 1632 / 2400 / 3168 bytes)
 //!   - `both` (`SEQUENCE { OCTET STRING (64), OCTET STRING (expanded) }`, tag `0x30`)
+//! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
+//!   `version` 1 with an optional `[1] publicKey`, which must equal the encapsulation key
+//!   belonging to the private key. Optional `[0] attributes` are accepted and ignored.
+//!   Encoders emit `version` 0 without a public key.
+//! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
+//!   constant-time base64.
 
 use quantaegis_core::ct::ct_eq_slice;
 use quantaegis_core::{Error, Result, Zeroize};
@@ -19,6 +25,8 @@ use quantaegis_ml_kem::{ml_kem_512, ml_kem_768, ml_kem_1024};
 
 use crate::agility::{AgilePublicKey, AgileSecretKey};
 use crate::algorithm::KemAlgorithm;
+use crate::codec::pkcs8::{self, der_header, der_tlv_len, push_der_header};
+use crate::codec::{SecretVec, base64};
 use crate::policy::SecurityPolicy;
 
 /// DER-encoded OID `2.16.840.1.101.3.4.4.1` (ML-KEM-512) without outer tag/length.
@@ -56,26 +64,12 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<KemAlgorithm> {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
+/// Encodes a DER TLV for **public** data (secret encoders write into a
+/// [`SecretVec`] via [`crate::codec::pkcs8`] instead).
 pub(crate) fn encode_der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    let len = value.len();
-    let mut out = Vec::with_capacity(4 + len);
-    out.push(tag);
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xFF {
-        out.push(0x81);
-        out.push(len as u8);
-    } else if len <= 0xFFFF {
-        out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push((len & 0xFF) as u8);
-    } else {
-        out.push(0x83);
-        out.push((len >> 16) as u8);
-        out.push(((len >> 8) & 0xFF) as u8);
-        out.push((len & 0xFF) as u8);
-    }
+    let (header, header_len) = der_header(tag, value.len());
+    let mut out = Vec::with_capacity(header_len + value.len());
+    out.extend_from_slice(&header[..header_len]);
     out.extend_from_slice(value);
     out
 }
@@ -164,35 +158,36 @@ pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgilePublic
 }
 
 /// Encodes an ML-KEM 64-byte `(d || z)` seed into RFC 9935 **PKCS#8 DER** (`seed` CHOICE tag `0x80`).
+///
+/// The seed is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_seed_der(alg: KemAlgorithm, seed: &[u8; 64]) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidDecapsulationKey)?;
-    let version = encode_der_tlv(TAG_INTEGER, &[0x00]);
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
-    let mut inner_seed = encode_der_tlv(TAG_CONTEXT_0_PRIMITIVE, seed);
-    let private_key_octet = encode_der_tlv(TAG_OCTET_STRING, &inner_seed);
-    inner_seed.zeroize();
-
-    let mut body = Vec::with_capacity(version.len() + alg_id.len() + private_key_octet.len());
-    body.extend_from_slice(&version);
-    body.extend_from_slice(&alg_id);
-    body.extend_from_slice(&private_key_octet);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &body))
+    pkcs8::encode_v1(
+        oid,
+        der_tlv_len(seed.len()),
+        Error::InvalidDecapsulationKey,
+        |out| {
+            push_der_header(out, TAG_CONTEXT_0_PRIMITIVE, seed.len());
+            out.extend_from_slice(seed);
+        },
+    )
 }
 
 /// Encodes an expanded ML-KEM decapsulation key into RFC 9935 **PKCS#8 DER** (`expandedKey` CHOICE tag `0x04`).
+///
+/// The key is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_expanded_der(sk: &AgileSecretKey) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(sk.algorithm()).map_err(|_| Error::InvalidDecapsulationKey)?;
-    let version = encode_der_tlv(TAG_INTEGER, &[0x00]);
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
-    let mut inner_expanded = encode_der_tlv(TAG_OCTET_STRING, sk.expose_raw_bytes());
-    let private_key_octet = encode_der_tlv(TAG_OCTET_STRING, &inner_expanded);
-    inner_expanded.zeroize();
-
-    let mut body = Vec::with_capacity(version.len() + alg_id.len() + private_key_octet.len());
-    body.extend_from_slice(&version);
-    body.extend_from_slice(&alg_id);
-    body.extend_from_slice(&private_key_octet);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &body))
+    let dk = sk.expose_raw_bytes();
+    pkcs8::encode_v1(
+        oid,
+        der_tlv_len(dk.len()),
+        Error::InvalidDecapsulationKey,
+        |out| {
+            push_der_header(out, TAG_OCTET_STRING, dk.len());
+            out.extend_from_slice(dk);
+        },
+    )
 }
 
 fn expand_seed_to_secret(
@@ -229,47 +224,48 @@ fn expand_seed_to_secret(
     res
 }
 
+/// Returns the encapsulation key `ek` embedded in an ML-KEM decapsulation key.
+///
+/// FIPS 203 Algorithm 16 lays out `dk = dk_PKE || ek || H(ek) || z` with 32-byte `H(ek)` and `z`.
+/// `DecapsulationKey::from_bytes` has already verified `H(ek)` (FIPS 203 Section 7.3), and for a
+/// key expanded from a seed this is exactly the derived `ek`.
+fn embedded_encapsulation_key(sk: &AgileSecretKey) -> Result<&[u8]> {
+    let ek_len = match sk.algorithm() {
+        KemAlgorithm::MlKem512 => ml_kem_512::EK_LEN,
+        KemAlgorithm::MlKem768 => ml_kem_768::EK_LEN,
+        KemAlgorithm::MlKem1024 => ml_kem_1024::EK_LEN,
+        KemAlgorithm::XWing => return Err(Error::InvalidDecapsulationKey),
+    };
+    let dk = sk.expose_raw_bytes();
+    let end = dk
+        .len()
+        .checked_sub(64)
+        .ok_or(Error::InvalidDecapsulationKey)?;
+    let start = end
+        .checked_sub(ek_len)
+        .ok_or(Error::InvalidDecapsulationKey)?;
+    dk.get(start..end).ok_or(Error::InvalidDecapsulationKey)
+}
+
 /// Decodes an RFC 9935 **PKCS#8 DER** ML-KEM private key (supports all three `CHOICE` forms:
 /// `seed [0]`, `expandedKey`, and `both`), enforcing `policy` and consistency checks.
+///
+/// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
+/// `[1] publicKey` is present (only allowed with `version` 1), it must equal the encapsulation
+/// key belonging to the decoded private key; otherwise the key is rejected. `[0] attributes` are
+/// accepted and ignored. See `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSecretKey> {
-    let (seq_tag, pki_body, trailing) =
-        parse_der_tlv(der).map_err(|_| Error::InvalidDecapsulationKey)?;
-    if seq_tag != TAG_SEQUENCE || !trailing.is_empty() {
-        return Err(Error::InvalidDecapsulationKey);
-    }
-
-    let (ver_tag, ver_val, rest) =
-        parse_der_tlv(pki_body).map_err(|_| Error::InvalidDecapsulationKey)?;
-    if ver_tag != TAG_INTEGER || ver_val != [0x00] {
-        return Err(Error::InvalidDecapsulationKey);
-    }
-
-    let (alg_tag, alg_body, rest2) =
-        parse_der_tlv(rest).map_err(|_| Error::InvalidDecapsulationKey)?;
-    if alg_tag != TAG_SEQUENCE {
-        return Err(Error::InvalidDecapsulationKey);
-    }
-    let (oid_tag, oid_val, alg_extra) =
-        parse_der_tlv(alg_body).map_err(|_| Error::InvalidDecapsulationKey)?;
-    if oid_tag != TAG_OID || !alg_extra.is_empty() {
-        return Err(Error::InvalidDecapsulationKey);
-    }
-    let alg = alg_from_oid_bytes(oid_val).map_err(|_| Error::InvalidDecapsulationKey)?;
+    let key = pkcs8::parse(der, Error::InvalidDecapsulationKey)?;
+    let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidDecapsulationKey)?;
     policy.validate_kem(alg)?;
 
-    let (oct_tag, pk_inner, _optional_attrs) =
-        parse_der_tlv(rest2).map_err(|_| Error::InvalidDecapsulationKey)?;
-    if oct_tag != TAG_OCTET_STRING {
-        return Err(Error::InvalidDecapsulationKey);
-    }
-
     let (choice_tag, choice_val, choice_extra) =
-        parse_der_tlv(pk_inner).map_err(|_| Error::InvalidDecapsulationKey)?;
+        parse_der_tlv(key.private_key).map_err(|_| Error::InvalidDecapsulationKey)?;
     if !choice_extra.is_empty() {
         return Err(Error::InvalidDecapsulationKey);
     }
 
-    match choice_tag {
+    let sk = match choice_tag {
         TAG_CONTEXT_0_PRIMITIVE => expand_seed_to_secret(policy, alg, choice_val),
         TAG_OCTET_STRING => AgileSecretKey::from_raw(policy, alg, choice_val),
         TAG_SEQUENCE => {
@@ -287,13 +283,22 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSecre
             Ok(derived)
         }
         _ => Err(Error::InvalidDecapsulationKey),
+    }?;
+
+    // RFC 5958 v2: an included public key must belong to the private key.
+    if let Some(public_key) = key.public_key {
+        let derived = embedded_encapsulation_key(&sk)?;
+        if !ct_eq_slice(derived, public_key).into_bool() {
+            return Err(Error::InvalidDecapsulationKey);
+        }
     }
+    Ok(sk)
 }
 
 /// Encodes an ML-KEM public key into RFC 9935 **PEM** (`-----BEGIN PUBLIC KEY-----`).
 pub fn encode_spki_pem(pk: &AgilePublicKey) -> Result<String> {
     let der = encode_spki_der(pk)?;
-    Ok(encode_pem("PUBLIC KEY", &der))
+    encode_pem("PUBLIC KEY", &der)
 }
 
 /// Decodes an RFC 9935 **PEM** public key (`-----BEGIN PUBLIC KEY-----`).
@@ -304,123 +309,128 @@ pub fn decode_spki_pem(policy: SecurityPolicy, pem: &str) -> Result<AgilePublicK
 
 /// Encodes an ML-KEM 64-byte seed into RFC 9935 **PEM** (`-----BEGIN PRIVATE KEY-----`).
 pub fn encode_pkcs8_seed_pem(alg: KemAlgorithm, seed: &[u8; 64]) -> Result<String> {
-    let mut der = encode_pkcs8_seed_der(alg, seed)?;
-    let pem = encode_pem("PRIVATE KEY", &der);
-    der.zeroize();
-    Ok(pem)
+    // The intermediate DER is wiped on drop, on both the success and the error path.
+    let der = SecretVec::from_vec(encode_pkcs8_seed_der(alg, seed)?);
+    encode_pem("PRIVATE KEY", &der)
 }
 
 /// Decodes an RFC 9935 **PEM** private key (`-----BEGIN PRIVATE KEY-----`).
 pub fn decode_pkcs8_pem(policy: SecurityPolicy, pem: &str) -> Result<AgileSecretKey> {
-    let mut der = decode_pem("PRIVATE KEY", pem).map_err(|_| Error::InvalidDecapsulationKey)?;
-    let res = decode_pkcs8_der(policy, &der);
-    der.zeroize();
-    res
+    // The decoded DER is a `SecretVec`, wiped on drop on every path.
+    let der = decode_pem("PRIVATE KEY", pem).map_err(|_| Error::InvalidDecapsulationKey)?;
+    decode_pkcs8_der(policy, &der)
 }
 
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Line length of the base64 body in PEM output (RFC 7468 Section 2).
+const PEM_LINE_LEN: usize = 64;
 
-pub(crate) fn encode_pem(label: &str, der: &[u8]) -> String {
-    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
-    for chunk in der.chunks(3) {
-        let b0 = usize::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            usize::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            usize::from(chunk[2])
-        } else {
-            0
-        };
+/// Encodes `der` as an RFC 7468 PEM block labelled `label`, with 64-character base64 lines and
+/// `\n` line endings.
+///
+/// The text is written directly into one pre-sized zeroize-on-drop buffer that becomes the
+/// returned `String`, so no intermediate base64 copy is left behind. The base64 step is the
+/// constant-time encoder in [`crate::codec::base64`]. Line breaks depend only on the output
+/// position.
+pub(crate) fn encode_pem(label: &str, der: &[u8]) -> Result<String> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const END: &[u8] = b"-----END ";
+    const DASHES_NL: &[u8] = b"-----\n";
 
-        b64.push(char::from(B64_TABLE[b0 >> 2]));
-        b64.push(char::from(B64_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]));
-        if chunk.len() > 1 {
-            b64.push(char::from(B64_TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)]));
-        } else {
-            b64.push('=');
+    let b64_len = base64::encoded_len(der.len());
+    let total_len = BEGIN.len()
+        + END.len()
+        + 2 * (label.len() + DASHES_NL.len())
+        + b64_len
+        + b64_len.div_ceil(PEM_LINE_LEN);
+
+    let mut pem = SecretVec::with_capacity(total_len);
+    pem.extend_from_slice(BEGIN);
+    pem.extend_from_slice(label.as_bytes());
+    pem.extend_from_slice(DASHES_NL);
+    let mut column = 0usize;
+    base64::encode(der, |c| {
+        pem.push(c);
+        column += 1;
+        if column == PEM_LINE_LEN {
+            pem.push(b'\n');
+            column = 0;
         }
-        if chunk.len() > 2 {
-            b64.push(char::from(B64_TABLE[b2 & 0x3F]));
-        } else {
-            b64.push('=');
-        }
+    });
+    if column != 0 {
+        pem.push(b'\n');
     }
+    pem.extend_from_slice(END);
+    pem.extend_from_slice(label.as_bytes());
+    pem.extend_from_slice(DASHES_NL);
 
-    let mut pem = String::with_capacity(b64.len() + 64);
-    pem.push_str("-----BEGIN ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    for line in b64.as_bytes().chunks(64) {
-        if let Ok(s) = core::str::from_utf8(line) {
-            pem.push_str(s);
-            pem.push('\n');
-        }
-    }
-    pem.push_str("-----END ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    pem
+    // Always valid UTF-8 (`label` plus ASCII); on the impossible error path the bytes are wiped.
+    String::from_utf8(pem.into_vec()).map_err(|e| {
+        drop(SecretVec::from_vec(e.into_bytes()));
+        Error::InvalidEncapsulationKey
+    })
 }
 
-fn decode_b64_char(c: u8) -> Result<u8> {
-    match c {
-        b'A'..=b'Z' => Ok(c - b'A'),
-        b'a'..=b'z' => Ok(c - b'a' + 26),
-        b'0'..=b'9' => Ok(c - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(Error::InvalidEncapsulationKey),
-    }
+/// Returns `1` for the ASCII whitespace accepted inside a PEM body (`\t`, `\n`, `\x0C`, `\r`,
+/// space), else `0`, using constant-time comparisons only.
+#[inline]
+fn is_pem_whitespace(c: u8) -> u8 {
+    base64::ct_eq_byte(c, b' ')
+        | base64::ct_eq_byte(c, b'\t')
+        | base64::ct_eq_byte(c, b'\n')
+        | base64::ct_eq_byte(c, 0x0C)
+        | base64::ct_eq_byte(c, b'\r')
 }
 
-pub(crate) fn decode_pem(expected_label: &str, pem: &str) -> Result<Vec<u8>> {
+/// Decodes the first PEM block labelled `expected_label` in `pem` into a zeroize-on-drop buffer.
+///
+/// # Side channels
+///
+/// The base64 body may encode a private key. Each step that reads body characters either uses
+/// constant-time arithmetic, or its outcome is the same for every base64 alphabet character.
+/// Such a step can only reveal where non-alphabet characters (line breaks, the closing boundary)
+/// are, i.e. the PEM layout, which is not secret:
+///
+/// - The opening boundary is found with `str::find`. The search stops at the first match, so
+///   it reads only the explanatory text in front of the body.
+/// - The body ends at the first `-` after the opening boundary. `-` is not a base64 character,
+///   so the byte-by-byte comparison is false for every secret character and stops only at
+///   the closing boundary, which is then compared in full. A substring search for
+///   `-----END ...` over the body is deliberately avoided: its skip distances depend on whether
+///   body characters such as `E`, `N` or `D` occur in the needle.
+/// - Whitespace may appear anywhere in the body, as before. It is classified with
+///   constant-time comparisons and removed by storing every byte at a cursor that only
+///   advances on non-whitespace. The store addresses therefore depend only on where the
+///   whitespace is.
+/// - The remaining characters go to the constant-time strict decoder in
+///   [`crate::codec::base64`]. It accumulates errors instead of returning early and rejects
+///   invalid characters, malformed padding and non-canonical trailing bits.
+pub(crate) fn decode_pem(expected_label: &str, pem: &str) -> Result<SecretVec> {
     let begin = format!("-----BEGIN {expected_label}-----");
     let end = format!("-----END {expected_label}-----");
 
-    let start_idx = pem.find(&begin).ok_or(Error::InvalidEncapsulationKey)? + begin.len();
-    let end_idx = pem[start_idx..]
-        .find(&end)
-        .ok_or(Error::InvalidEncapsulationKey)?
-        + start_idx;
-
-    let clean: Vec<u8> = pem[start_idx..end_idx]
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    let start = pem.find(&begin).ok_or(Error::InvalidEncapsulationKey)? + begin.len();
+    let after_begin = &pem.as_bytes()[start..];
+    let body_len = after_begin
+        .iter()
+        .position(|&b| b == b'-')
+        .ok_or(Error::InvalidEncapsulationKey)?;
+    if !after_begin[body_len..].starts_with(end.as_bytes()) {
         return Err(Error::InvalidEncapsulationKey);
     }
+    let body = &after_begin[..body_len];
 
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
-        let is_last = (idx + 1) * 4 == clean.len();
-        let v0 = decode_b64_char(chunk[0])?;
-        let v1 = decode_b64_char(chunk[1])?;
-        out.push((v0 << 2) | (v1 >> 4));
-
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(Error::InvalidEncapsulationKey);
-            }
-            break;
-        }
-        let v2 = decode_b64_char(chunk[2])?;
-        out.push((v1 << 4) | (v2 >> 2));
-
-        if chunk[3] == b'=' {
-            if !is_last {
-                return Err(Error::InvalidEncapsulationKey);
-            }
-            break;
-        }
-        let v3 = decode_b64_char(chunk[3])?;
-        out.push((v2 << 6) | v3);
+    let mut clean = SecretVec::zeroed(body.len());
+    let mut kept = 0usize;
+    for &c in body {
+        // `kept` never exceeds the index of `c`, so this store is always in bounds.
+        clean[kept] = c;
+        kept += usize::from(1 - is_pem_whitespace(c));
     }
-
-    Ok(out)
+    clean.truncate(kept);
+    if clean.is_empty() {
+        return Err(Error::InvalidEncapsulationKey);
+    }
+    base64::decode(&clean)
 }
 
 #[cfg(test)]
@@ -492,5 +502,219 @@ mod tests {
             decode_spki_der(SecurityPolicy::CryptrecCategory3Plus, &spki512),
             Err(Error::PolicyViolation)
         );
+    }
+
+    /// Independently derives `ek` from a `(d || z)` seed via FIPS 203 `KeyGen_internal`.
+    fn ek_from_seed(alg: KemAlgorithm, seed: &[u8; 64]) -> Vec<u8> {
+        let mut d = [0u8; 32];
+        let mut z = [0u8; 32];
+        d.copy_from_slice(&seed[..32]);
+        z.copy_from_slice(&seed[32..]);
+        match alg {
+            KemAlgorithm::MlKem512 => ml_kem_512::hazmat::keygen_internal(&d, &z)
+                .0
+                .as_bytes()
+                .to_vec(),
+            KemAlgorithm::MlKem768 => ml_kem_768::hazmat::keygen_internal(&d, &z)
+                .0
+                .as_bytes()
+                .to_vec(),
+            KemAlgorithm::MlKem1024 => ml_kem_1024::hazmat::keygen_internal(&d, &z)
+                .0
+                .as_bytes()
+                .to_vec(),
+            KemAlgorithm::XWing => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn rfc9935_pkcs8_v1_and_v2_with_public_key_import_same_key() {
+        use crate::codec::pkcs8::test_util::{public_key_field, rebuild, v2_with_public_key};
+
+        let policy = SecurityPolicy::Permissive;
+        let seed = [0x42u8; 64];
+        let other_seed = [0x43u8; 64];
+        let attrs: &[u8] = &[
+            0xA0, 0x0C, 0x30, 0x0A, 0x06, 0x03, 0x55, 0x04, 0x03, 0x31, 0x03, 0x0C, 0x01, 0x41,
+        ];
+        let decode_raw = |der: &[u8]| {
+            decode_pkcs8_der(policy, der)
+                .map(|sk| sk.expose_raw_bytes().to_vec())
+                .ok()
+        };
+
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+        ] {
+            let ek = ek_from_seed(alg, &seed);
+            let other_ek = ek_from_seed(alg, &other_seed);
+
+            // seed form: v1 (no publicKey) and v2 (with publicKey) give the same private key.
+            let v1 = encode_pkcs8_seed_der(alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let v2 = v2_with_public_key(&v1, &ek);
+            let expected = decode_raw(&v1).unwrap_or_else(|| unreachable!());
+            assert_eq!(decode_raw(&v2).as_deref(), Some(&expected[..]));
+            // v2 without publicKey, and v2 with attributes + publicKey.
+            assert_eq!(
+                decode_raw(&rebuild(&v1, &[0x01], &[])).as_deref(),
+                Some(&expected[..])
+            );
+            assert_eq!(
+                decode_raw(&rebuild(
+                    &v1,
+                    &[0x01],
+                    &[attrs, &public_key_field(&ek)].concat()
+                ))
+                .as_deref(),
+                Some(&expected[..])
+            );
+
+            // PEM: both versions import to the same key.
+            let pem_v1 = encode_pkcs8_seed_pem(alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let pem_v2 = encode_pem("PRIVATE KEY", &v2)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            for pem in [&pem_v1, &pem_v2] {
+                let sk = decode_pkcs8_pem(policy, pem)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(sk.expose_raw_bytes(), &expected[..]);
+            }
+
+            // expandedKey form with publicKey.
+            let sk = decode_pkcs8_der(policy, &v1)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let exp_v1 = encode_pkcs8_expanded_der(&sk)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                decode_raw(&v2_with_public_key(&exp_v1, &ek)).as_deref(),
+                Some(&expected[..])
+            );
+
+            // Rejections: mismatched / truncated publicKey, v1 + publicKey, unknown versions.
+            let mut flipped = ek.clone();
+            flipped[0] ^= 0x01;
+            let rejected = [
+                v2_with_public_key(&v1, &flipped),
+                v2_with_public_key(&v1, &other_ek),
+                v2_with_public_key(&v1, &ek[..ek.len() - 1]),
+                v2_with_public_key(&v1, &[]),
+                v2_with_public_key(&exp_v1, &other_ek),
+                rebuild(&v1, &[0x00], &public_key_field(&ek)),
+                rebuild(&v1, &[0x02], &[]),
+                rebuild(&v1, &[0x02], &public_key_field(&ek)),
+                rebuild(
+                    &v1,
+                    &[0x01],
+                    &[public_key_field(&ek), vec![0x05, 0x00]].concat(),
+                ),
+            ];
+            for der in &rejected {
+                assert_eq!(
+                    decode_pkcs8_der(policy, der).err(),
+                    Some(Error::InvalidDecapsulationKey)
+                );
+            }
+            let bad_pem = encode_pem("PRIVATE KEY", &rejected[1])
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                decode_pkcs8_pem(policy, &bad_pem).err(),
+                Some(Error::InvalidDecapsulationKey)
+            );
+        }
+
+        // Policy is still enforced for v2 keys.
+        let v1 = encode_pkcs8_seed_der(KemAlgorithm::MlKem512, &seed)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let v2 = v2_with_public_key(&v1, &ek_from_seed(KemAlgorithm::MlKem512, &seed));
+        assert_eq!(
+            decode_pkcs8_der(SecurityPolicy::CryptrecCategory3Plus, &v2).err(),
+            Some(Error::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn pem_layout_and_strict_body_decoding() {
+        // Line layout: 64-character lines, `\n` endings, and the exact pre-sized length.
+        for len in [0usize, 1, 2, 3, 47, 48, 49, 96, 1000] {
+            let der: Vec<u8> = (0u8..=255)
+                .cycle()
+                .take(len)
+                .map(|b| b.wrapping_mul(37))
+                .collect();
+            let pem = encode_pem("PRIVATE KEY", &der)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            // Pre-sizing is exact, so the buffer never had to grow (and copy) while encoding.
+            assert_eq!(pem.len(), pem.capacity());
+            let lines: Vec<&str> = pem.lines().collect();
+            assert_eq!(lines.first(), Some(&"-----BEGIN PRIVATE KEY-----"));
+            assert_eq!(lines.last(), Some(&"-----END PRIVATE KEY-----"));
+            let body = &lines[1..lines.len() - 1];
+            assert!(body.iter().all(|l| !l.is_empty() && l.len() <= 64));
+            assert!(
+                body[..body.len().saturating_sub(1)]
+                    .iter()
+                    .all(|l| l.len() == 64)
+            );
+            if len > 0 {
+                let decoded = decode_pem("PRIVATE KEY", &pem)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(&*decoded, &der[..]);
+            }
+        }
+
+        let ok = |pem: &str| decode_pem("PRIVATE KEY", pem).ok().map(|v| v.to_vec());
+        // Explanatory text, CRLF line endings, inner whitespace and a following block are fine.
+        assert_eq!(
+            ok(concat!(
+                "intro\r\n",
+                "-----BEGIN PRIVATE KEY-----\r\n",
+                "Zm9v\r\nYmFy\r\n",
+                "-----END PRIVATE KEY-----\r\n",
+            )),
+            Some(b"foobar".to_vec())
+        );
+        assert_eq!(
+            ok(concat!(
+                "-----BEGIN PRIVATE KEY-----\n",
+                " Zm9v\tYg==\x0C\n",
+                "-----END PRIVATE KEY-----\n",
+                "-----BEGIN X-----\n-----END X-----\n",
+            )),
+            Some(b"foob".to_vec())
+        );
+        assert_eq!(
+            ok("-----BEGIN PRIVATE KEY-----\nZg==\n-----END PRIVATE KEY-----"),
+            Some(b"f".to_vec())
+        );
+        // Rejected: non-canonical trailing bits, bad padding, invalid characters, empty body,
+        // missing / mismatched closing boundary.
+        for bad in [
+            "-----BEGIN PRIVATE KEY-----\nZh==\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZm9=\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZg=\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZg==Zg==\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZm9v*mFy\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZm9v_mFy\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\n \n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZm9v\n",
+            "-----BEGIN PRIVATE KEY-----\nZm9v\n-----END PUBLIC KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\nZm9v-YmFy\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PUBLIC KEY-----\nZm9v\n-----END PUBLIC KEY-----\n",
+        ] {
+            assert!(ok(bad).is_none(), "{bad:?}");
+        }
     }
 }

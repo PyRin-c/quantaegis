@@ -14,14 +14,23 @@
 //! - `SPKI` carries the raw `2n`-byte public key (`PK.seed || PK.root`) inside `BIT STRING`.
 //! - `PKCS#8` carries the raw `4n`-byte private key (`SK.seed || SK.prf || PK.seed || PK.root`)
 //!   inside `privateKey OCTET STRING`.
+//! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
+//!   `version` 1 with an optional `[1] publicKey`, which must equal the `PK.seed || PK.root`
+//!   embedded in the private key. Optional `[0] attributes` are accepted and ignored.
+//!   Encoders emit `version` 0 without a public key.
+//! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
+//!   constant-time base64.
 
-use quantaegis_core::{Error, Result, Zeroize};
+use quantaegis_core::ct::ct_eq_slice;
+use quantaegis_core::{Error, Result};
 
 use crate::algorithm::SignatureAlgorithm;
+use crate::codec::SecretVec;
+use crate::codec::pkcs8;
 use crate::policy::SecurityPolicy;
 use crate::rfc9935::{
-    TAG_BIT_STRING, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, decode_pem,
-    encode_der_tlv, encode_pem, parse_der_tlv,
+    TAG_BIT_STRING, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, decode_pem, encode_der_tlv,
+    encode_pem, parse_der_tlv,
 };
 use crate::signature_agility::{AgileSigningKey, AgileVerifyingKey};
 
@@ -107,67 +116,60 @@ pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileVerify
 }
 
 /// Encodes an SLH-DSA `4n`-byte private key into RFC 9909 **PKCS#8 DER**.
+///
+/// The key is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(sk.algorithm()).map_err(|_| Error::InvalidSigningKey)?;
-    let version = encode_der_tlv(TAG_INTEGER, &[0x00]);
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
-    let private_key_octet = encode_der_tlv(TAG_OCTET_STRING, sk.expose_raw_bytes());
-
-    let mut body = Vec::with_capacity(version.len() + alg_id.len() + private_key_octet.len());
-    body.extend_from_slice(&version);
-    body.extend_from_slice(&alg_id);
-    body.extend_from_slice(&private_key_octet);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &body))
+    let raw = sk.expose_raw_bytes();
+    pkcs8::encode_v1(oid, raw.len(), Error::InvalidSigningKey, |out| {
+        out.extend_from_slice(raw);
+    })
 }
 
 /// Decodes an RFC 9909 **PKCS#8 DER** private key while enforcing `policy`.
 ///
 /// Accepts both direct raw `4n`-byte `privateKey` content (RFC 9909 standard) and an inner
 /// `OCTET STRING`-wrapped `4n`-byte payload for interoperability with legacy encoders.
+///
+/// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
+/// `[1] publicKey` is present (only allowed with `version` 1), it must equal the public key
+/// `PK.seed || PK.root` that FIPS 205 stores in the second half of the private key; otherwise
+/// the key is rejected. (`PK.root` is compared, not recomputed from `SK.seed`, matching how
+/// the private key itself is imported.) `[0] attributes` are accepted and ignored. See
+/// `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
-    let (seq_tag, pki_body, trailing) = parse_der_tlv(der).map_err(|_| Error::InvalidSigningKey)?;
-    if seq_tag != TAG_SEQUENCE || !trailing.is_empty() {
-        return Err(Error::InvalidSigningKey);
-    }
-
-    let (ver_tag, ver_val, rest) = parse_der_tlv(pki_body).map_err(|_| Error::InvalidSigningKey)?;
-    if ver_tag != TAG_INTEGER || (ver_val != [0x00] && ver_val != [0x01]) {
-        return Err(Error::InvalidSigningKey);
-    }
-
-    let (alg_tag, alg_body, rest2) = parse_der_tlv(rest).map_err(|_| Error::InvalidSigningKey)?;
-    if alg_tag != TAG_SEQUENCE {
-        return Err(Error::InvalidSigningKey);
-    }
-    let (oid_tag, oid_val, alg_extra) =
-        parse_der_tlv(alg_body).map_err(|_| Error::InvalidSigningKey)?;
-    if oid_tag != TAG_OID || !alg_extra.is_empty() {
-        return Err(Error::InvalidSigningKey);
-    }
-    let alg = alg_from_oid_bytes(oid_val).map_err(|_| Error::InvalidSigningKey)?;
+    let key = pkcs8::parse(der, Error::InvalidSigningKey)?;
+    let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidSigningKey)?;
     policy.validate_signature(alg)?;
 
-    let (pk_tag, pk_octet, _attrs) = parse_der_tlv(rest2).map_err(|_| Error::InvalidSigningKey)?;
-    if pk_tag != TAG_OCTET_STRING {
-        return Err(Error::InvalidSigningKey);
-    }
-
     // Try raw RFC 9909 layout first; fallback to double-wrapped OCTET STRING if exact length matches.
-    if let Ok(sk) = AgileSigningKey::from_raw(policy, alg, pk_octet) {
-        return Ok(sk);
+    let sk = if let Ok(sk) = AgileSigningKey::from_raw(policy, alg, key.private_key) {
+        sk
+    } else {
+        let (inner_tag, inner_val, inner_extra) =
+            parse_der_tlv(key.private_key).map_err(|_| Error::InvalidSigningKey)?;
+        if inner_tag != TAG_OCTET_STRING || !inner_extra.is_empty() {
+            return Err(Error::InvalidSigningKey);
+        }
+        AgileSigningKey::from_raw(policy, alg, inner_val)?
+    };
+
+    // RFC 5958 v2: an included public key must belong to the private key. FIPS 205 Section 9.1:
+    // `SK = SK.seed || SK.prf || PK.seed || PK.root` and `PK = PK.seed || PK.root`.
+    if let Some(public_key) = key.public_key {
+        let raw = sk.expose_raw_bytes();
+        let embedded = &raw[raw.len() / 2..];
+        if !ct_eq_slice(embedded, public_key).into_bool() {
+            return Err(Error::InvalidSigningKey);
+        }
     }
-    let (inner_tag, inner_val, inner_extra) =
-        parse_der_tlv(pk_octet).map_err(|_| Error::InvalidSigningKey)?;
-    if inner_tag != TAG_OCTET_STRING || !inner_extra.is_empty() {
-        return Err(Error::InvalidSigningKey);
-    }
-    AgileSigningKey::from_raw(policy, alg, inner_val)
+    Ok(sk)
 }
 
 /// Encodes an SLH-DSA verifying key into RFC 9909 **PEM** (`-----BEGIN PUBLIC KEY-----`).
 pub fn encode_spki_pem(vk: &AgileVerifyingKey) -> Result<String> {
     let der = encode_spki_der(vk)?;
-    Ok(encode_pem("PUBLIC KEY", &der))
+    encode_pem("PUBLIC KEY", &der).map_err(|_| Error::InvalidVerifyingKey)
 }
 
 /// Decodes an RFC 9909 **PEM** verifying key (`-----BEGIN PUBLIC KEY-----`).
@@ -178,18 +180,16 @@ pub fn decode_spki_pem(policy: SecurityPolicy, pem: &str) -> Result<AgileVerifyi
 
 /// Encodes an SLH-DSA private key into RFC 9909 **PEM** (`-----BEGIN PRIVATE KEY-----`).
 pub fn encode_pkcs8_pem(sk: &AgileSigningKey) -> Result<String> {
-    let mut der = encode_pkcs8_der(sk)?;
-    let pem = encode_pem("PRIVATE KEY", &der);
-    der.zeroize();
-    Ok(pem)
+    // The intermediate DER is wiped on drop, on both the success and the error path.
+    let der = SecretVec::from_vec(encode_pkcs8_der(sk)?);
+    encode_pem("PRIVATE KEY", &der).map_err(|_| Error::InvalidSigningKey)
 }
 
 /// Decodes an RFC 9909 **PEM** private key (`-----BEGIN PRIVATE KEY-----`).
 pub fn decode_pkcs8_pem(policy: SecurityPolicy, pem: &str) -> Result<AgileSigningKey> {
-    let mut der = decode_pem("PRIVATE KEY", pem).map_err(|_| Error::InvalidSigningKey)?;
-    let res = decode_pkcs8_der(policy, &der);
-    der.zeroize();
-    res
+    // The decoded DER is a `SecretVec`, wiped on drop on every path.
+    let der = decode_pem("PRIVATE KEY", pem).map_err(|_| Error::InvalidSigningKey)?;
+    decode_pkcs8_der(policy, &der)
 }
 
 #[cfg(test)]
@@ -244,5 +244,74 @@ mod tests {
             decode_spki_pem(SecurityPolicy::CryptrecCategory3Plus, &pem128),
             Err(Error::PolicyViolation)
         );
+    }
+
+    #[test]
+    fn rfc9909_pkcs8_v1_and_v2_with_public_key_import_same_key() {
+        use crate::codec::pkcs8::test_util::{public_key_field, rebuild, v2_with_public_key};
+        use crate::codec::pkcs8::{der_tlv_len, push_der_header};
+
+        let policy = SecurityPolicy::Permissive;
+        for alg in [
+            SignatureAlgorithm::SlhDsaShake128f,
+            SignatureAlgorithm::SlhDsaShake192f,
+            SignatureAlgorithm::SlhDsaShake256f,
+        ] {
+            let kp = AgileSigningKeyPair::generate(policy, alg)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let other = AgileSigningKeyPair::generate(policy, alg)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let pk = kp.verifying.raw_bytes();
+            let expected = kp.signing.expose_raw_bytes();
+
+            let v1 = encode_pkcs8_der(&kp.signing)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            // Legacy double-wrapped privateKey layout.
+            let oid = oid_bytes_for(alg).ok().unwrap_or_else(|| unreachable!());
+            let wrapped_v1 = pkcs8::encode_v1(
+                oid,
+                der_tlv_len(expected.len()),
+                Error::InvalidSigningKey,
+                |out| {
+                    push_der_header(out, TAG_OCTET_STRING, expected.len());
+                    out.extend_from_slice(expected);
+                },
+            )
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+            for base in [&v1, &wrapped_v1] {
+                let v2 = v2_with_public_key(base, pk);
+                for der in [base.clone(), v2.clone(), rebuild(base, &[0x01], &[])] {
+                    let sk = decode_pkcs8_der(policy, &der)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    assert_eq!(sk.expose_raw_bytes(), expected);
+                }
+                let pem = encode_pem("PRIVATE KEY", &v2)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                let from_pem = decode_pkcs8_pem(policy, &pem)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(from_pem.expose_raw_bytes(), expected);
+
+                for der in [
+                    v2_with_public_key(base, other.verifying.raw_bytes()),
+                    v2_with_public_key(base, &pk[..pk.len() - 1]),
+                    rebuild(base, &[0x00], &public_key_field(pk)),
+                    rebuild(base, &[0x02], &[]),
+                    rebuild(base, &[0x02], &public_key_field(pk)),
+                ] {
+                    assert_eq!(
+                        decode_pkcs8_der(policy, &der).err(),
+                        Some(Error::InvalidSigningKey)
+                    );
+                }
+            }
+        }
     }
 }

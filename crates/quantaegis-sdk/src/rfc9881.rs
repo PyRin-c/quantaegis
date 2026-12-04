@@ -14,16 +14,24 @@
 //!   - `both` (`SEQUENCE { OCTET STRING (32), OCTET STRING (expanded) }`, tag `0x30`) —
 //!     validated by recomputing `KeyGen_internal(seed)` and checking byte-for-byte equality
 //!     in constant time.
+//! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
+//!   `version` 1 with an optional `[1] publicKey`, which must belong to the private key.
+//!   Optional `[0] attributes` are accepted and ignored. Encoders emit `version` 0 without a
+//!   public key.
+//! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
+//!   constant-time base64.
 
 use quantaegis_core::ct::ct_eq_slice;
-use quantaegis_core::{Error, Result, Zeroize};
-use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87};
+use quantaegis_core::{Error, Result, SecretBytes};
+use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 
 use crate::algorithm::SignatureAlgorithm;
+use crate::codec::SecretVec;
+use crate::codec::pkcs8::{self, der_tlv_len, push_der_header};
 use crate::policy::SecurityPolicy;
 use crate::rfc9935::{
-    TAG_BIT_STRING, TAG_CONTEXT_0_PRIMITIVE, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE,
-    decode_pem, encode_der_tlv, encode_pem, parse_der_tlv,
+    TAG_BIT_STRING, TAG_CONTEXT_0_PRIMITIVE, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, decode_pem,
+    encode_der_tlv, encode_pem, parse_der_tlv,
 };
 use crate::signature_agility::{AgileSigningKey, AgileVerifyingKey};
 
@@ -102,134 +110,175 @@ pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileVerify
 }
 
 /// Encodes an ML-DSA 32-byte seed `xi` into RFC 9881 **PKCS#8 DER** (`seed` CHOICE tag `0x80`).
+///
+/// The seed is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_seed_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidSigningKey)?;
-    let version = encode_der_tlv(TAG_INTEGER, &[0x00]);
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
-    let mut inner_seed = encode_der_tlv(TAG_CONTEXT_0_PRIMITIVE, seed);
-    let private_key_octet = encode_der_tlv(TAG_OCTET_STRING, &inner_seed);
-    inner_seed.zeroize();
-
-    let mut body = Vec::with_capacity(version.len() + alg_id.len() + private_key_octet.len());
-    body.extend_from_slice(&version);
-    body.extend_from_slice(&alg_id);
-    body.extend_from_slice(&private_key_octet);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &body))
+    pkcs8::encode_v1(
+        oid,
+        der_tlv_len(seed.len()),
+        Error::InvalidSigningKey,
+        |out| {
+            push_der_header(out, TAG_CONTEXT_0_PRIMITIVE, seed.len());
+            out.extend_from_slice(seed);
+        },
+    )
 }
 
 /// Encodes an expanded ML-DSA signing key into RFC 9881 **PKCS#8 DER** (`expandedKey` tag `0x04`).
+///
+/// The key is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_expanded_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(sk.algorithm()).map_err(|_| Error::InvalidSigningKey)?;
-    let version = encode_der_tlv(TAG_INTEGER, &[0x00]);
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
-    let mut inner_expanded = encode_der_tlv(TAG_OCTET_STRING, sk.expose_raw_bytes());
-    let private_key_octet = encode_der_tlv(TAG_OCTET_STRING, &inner_expanded);
-    inner_expanded.zeroize();
-
-    let mut body = Vec::with_capacity(version.len() + alg_id.len() + private_key_octet.len());
-    body.extend_from_slice(&version);
-    body.extend_from_slice(&alg_id);
-    body.extend_from_slice(&private_key_octet);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &body))
+    let expanded = sk.expose_raw_bytes();
+    pkcs8::encode_v1(
+        oid,
+        der_tlv_len(expanded.len()),
+        Error::InvalidSigningKey,
+        |out| {
+            push_der_header(out, TAG_OCTET_STRING, expanded.len());
+            out.extend_from_slice(expanded);
+        },
+    )
 }
 
 /// Encodes both the 32-byte seed `xi` and expanded key into RFC 9881 **PKCS#8 DER** (`both` tag `0x30`).
+///
+/// The seed and the freshly expanded key (borrowed from the typed key, which is wiped on drop)
+/// are written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_both_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<Vec<u8>> {
-    let (_, mut expanded) = expand_seed_raw(alg, seed)?;
     let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidSigningKey)?;
-    let version = encode_der_tlv(TAG_INTEGER, &[0x00]);
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
-
-    let mut seed_tlv = encode_der_tlv(TAG_OCTET_STRING, seed);
-    let mut exp_tlv = encode_der_tlv(TAG_OCTET_STRING, &expanded);
-    let mut seq_body = Vec::with_capacity(seed_tlv.len() + exp_tlv.len());
-    seq_body.extend_from_slice(&seed_tlv);
-    seq_body.extend_from_slice(&exp_tlv);
-    let mut inner_both = encode_der_tlv(TAG_SEQUENCE, &seq_body);
-    let private_key_octet = encode_der_tlv(TAG_OCTET_STRING, &inner_both);
-
-    expanded.zeroize();
-    seed_tlv.zeroize();
-    exp_tlv.zeroize();
-    seq_body.zeroize();
-    inner_both.zeroize();
-
-    let mut body = Vec::with_capacity(version.len() + alg_id.len() + private_key_octet.len());
-    body.extend_from_slice(&version);
-    body.extend_from_slice(&alg_id);
-    body.extend_from_slice(&private_key_octet);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &body))
+    with_keypair_from_seed(alg, seed, |_, expanded| {
+        let both_len = der_tlv_len(seed.len()) + der_tlv_len(expanded.len());
+        pkcs8::encode_v1(
+            oid,
+            der_tlv_len(both_len),
+            Error::InvalidSigningKey,
+            |out| {
+                push_der_header(out, TAG_SEQUENCE, both_len);
+                push_der_header(out, TAG_OCTET_STRING, seed.len());
+                out.extend_from_slice(seed);
+                push_der_header(out, TAG_OCTET_STRING, expanded.len());
+                out.extend_from_slice(expanded);
+            },
+        )
+    })
 }
 
-fn expand_seed_raw(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// Runs `f(verifying_key, expanded_signing_key)` on FIPS 204 `ML-DSA.KeyGen_internal(seed)`.
+///
+/// `f` borrows the typed keys in place, so the expanded signing key is never copied into an
+/// intermediate buffer. The typed signing key is wiped when it is dropped.
+fn with_keypair_from_seed<T>(
+    alg: SignatureAlgorithm,
+    seed: &[u8; 32],
+    f: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+) -> Result<T> {
     match alg {
         SignatureAlgorithm::MlDsa44 => {
             let (vk, sk) = MlDsa44::from_seed(seed);
-            Ok((vk.as_bytes().to_vec(), sk.expose_bytes().to_vec()))
+            f(vk.as_bytes(), sk.expose_bytes())
         }
         SignatureAlgorithm::MlDsa65 => {
             let (vk, sk) = MlDsa65::from_seed(seed);
-            Ok((vk.as_bytes().to_vec(), sk.expose_bytes().to_vec()))
+            f(vk.as_bytes(), sk.expose_bytes())
         }
         SignatureAlgorithm::MlDsa87 => {
             let (vk, sk) = MlDsa87::from_seed(seed);
-            Ok((vk.as_bytes().to_vec(), sk.expose_bytes().to_vec()))
+            f(vk.as_bytes(), sk.expose_bytes())
         }
         _ => Err(Error::InvalidSigningKey),
     }
 }
 
+/// Byte range of `tr = SHAKE256(pk, 64)` inside an expanded ML-DSA signing key
+/// (FIPS 204 Algorithm 24: `sk = rho (32) || K (32) || tr (64) || s1 || s2 || t0`).
+const SK_TR_RANGE: core::ops::Range<usize> = 64..128;
+
+/// Checks an RFC 5958 `publicKey` against a verifying key derived from the seed.
+fn check_derived_public_key(derived: &[u8], public_key: Option<&[u8]>) -> Result<()> {
+    match public_key {
+        Some(pk) if !ct_eq_slice(derived, pk).into_bool() => Err(Error::InvalidSigningKey),
+        _ => Ok(()),
+    }
+}
+
+/// Checks an RFC 5958 `publicKey` against an `expandedKey`-only signing key, which has no seed
+/// to re-derive the verifying key from.
+///
+/// It compares `tr = SHAKE256(public_key, 64)` with the `tr` that FIPS 204 stores in the expanded
+/// key. By SHAKE256 collision resistance this binds `public_key` to the key's `tr`.
+/// Recomputing `t1` from `s1` and `s2` instead would need a public key-derivation API in
+/// `quantaegis-ml-dsa`.
+fn check_expanded_public_key(
+    alg: SignatureAlgorithm,
+    sk: &AgileSigningKey,
+    public_key: Option<&[u8]>,
+) -> Result<()> {
+    let Some(public_key) = public_key else {
+        return Ok(());
+    };
+    let tr = match alg {
+        SignatureAlgorithm::MlDsa44 => ml_dsa_44::VerifyingKey::from_bytes(public_key)
+            .map_err(|_| Error::InvalidSigningKey)?
+            .tr(),
+        SignatureAlgorithm::MlDsa65 => ml_dsa_65::VerifyingKey::from_bytes(public_key)
+            .map_err(|_| Error::InvalidSigningKey)?
+            .tr(),
+        SignatureAlgorithm::MlDsa87 => ml_dsa_87::VerifyingKey::from_bytes(public_key)
+            .map_err(|_| Error::InvalidSigningKey)?
+            .tr(),
+        _ => return Err(Error::InvalidSigningKey),
+    };
+    let stored_tr = sk
+        .expose_raw_bytes()
+        .get(SK_TR_RANGE)
+        .ok_or(Error::InvalidSigningKey)?;
+    if ct_eq_slice(&tr, stored_tr).into_bool() {
+        Ok(())
+    } else {
+        Err(Error::InvalidSigningKey)
+    }
+}
+
 /// Decodes an RFC 9881 **PKCS#8 DER** private key supporting `seed` (`0x80`), `expandedKey`
 /// (`0x04`), and `both` (`0x30`, with mandatory constant-time seed consistency check).
+///
+/// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
+/// `[1] publicKey` is present (only allowed with `version` 1), it must belong to the private
+/// key, otherwise the key is rejected. For `seed` and `both` it must equal the verifying key
+/// derived from the seed. For `expandedKey` its hash must equal the stored `tr`.
+/// `[0] attributes` are accepted and ignored. See `crate::codec::pkcs8::parse` for the exact
+/// rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
-    let (seq_tag, pki_body, trailing) = parse_der_tlv(der).map_err(|_| Error::InvalidSigningKey)?;
-    if seq_tag != TAG_SEQUENCE || !trailing.is_empty() {
-        return Err(Error::InvalidSigningKey);
-    }
-
-    let (ver_tag, ver_val, rest) = parse_der_tlv(pki_body).map_err(|_| Error::InvalidSigningKey)?;
-    if ver_tag != TAG_INTEGER || (ver_val != [0x00] && ver_val != [0x01]) {
-        return Err(Error::InvalidSigningKey);
-    }
-
-    let (alg_tag, alg_body, rest2) = parse_der_tlv(rest).map_err(|_| Error::InvalidSigningKey)?;
-    if alg_tag != TAG_SEQUENCE {
-        return Err(Error::InvalidSigningKey);
-    }
-    let (oid_tag, oid_val, alg_extra) =
-        parse_der_tlv(alg_body).map_err(|_| Error::InvalidSigningKey)?;
-    if oid_tag != TAG_OID || !alg_extra.is_empty() {
-        return Err(Error::InvalidSigningKey);
-    }
-    let alg = alg_from_oid_bytes(oid_val).map_err(|_| Error::InvalidSigningKey)?;
+    let key = pkcs8::parse(der, Error::InvalidSigningKey)?;
+    let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidSigningKey)?;
     policy.validate_signature(alg)?;
 
-    let (pk_tag, pk_octet, _optional_attrs) =
-        parse_der_tlv(rest2).map_err(|_| Error::InvalidSigningKey)?;
-    if pk_tag != TAG_OCTET_STRING {
-        return Err(Error::InvalidSigningKey);
-    }
-
     let (choice_tag, choice_val, choice_extra) =
-        parse_der_tlv(pk_octet).map_err(|_| Error::InvalidSigningKey)?;
+        parse_der_tlv(key.private_key).map_err(|_| Error::InvalidSigningKey)?;
     if !choice_extra.is_empty() {
         return Err(Error::InvalidSigningKey);
     }
 
     match choice_tag {
         TAG_CONTEXT_0_PRIMITIVE => {
-            let mut seed = [0u8; 32];
             if choice_val.len() != 32 {
                 return Err(Error::InvalidSigningKey);
             }
-            seed.copy_from_slice(choice_val);
-            let (_, mut expanded) = expand_seed_raw(alg, &seed)?;
-            seed.zeroize();
-            let res = AgileSigningKey::from_raw(policy, alg, &expanded);
-            expanded.zeroize();
-            res
+            // Wiped on drop, including on early return.
+            let mut seed = SecretBytes::new([0u8; 32]);
+            seed.expose_secret_mut().copy_from_slice(choice_val);
+            with_keypair_from_seed(alg, seed.expose_secret(), |vk, expanded| {
+                check_derived_public_key(vk, key.public_key)?;
+                AgileSigningKey::from_raw(policy, alg, expanded)
+            })
         }
-        TAG_OCTET_STRING => AgileSigningKey::from_raw(policy, alg, choice_val),
+        TAG_OCTET_STRING => {
+            let sk = AgileSigningKey::from_raw(policy, alg, choice_val)?;
+            check_expanded_public_key(alg, &sk, key.public_key)?;
+            Ok(sk)
+        }
         TAG_SEQUENCE => {
             let (s_tag, s_val, rest_both) =
                 parse_der_tlv(choice_val).map_err(|_| Error::InvalidSigningKey)?;
@@ -242,18 +291,15 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigni
             {
                 return Err(Error::InvalidSigningKey);
             }
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(s_val);
-            let (_, mut recomputed) = expand_seed_raw(alg, &seed)?;
-            seed.zeroize();
-            let matches = ct_eq_slice(&recomputed, e_val).into_bool();
-            let res = if matches {
-                AgileSigningKey::from_raw(policy, alg, &recomputed)
-            } else {
-                Err(Error::InvalidSigningKey)
-            };
-            recomputed.zeroize();
-            res
+            let mut seed = SecretBytes::new([0u8; 32]);
+            seed.expose_secret_mut().copy_from_slice(s_val);
+            with_keypair_from_seed(alg, seed.expose_secret(), |vk, recomputed| {
+                if !ct_eq_slice(recomputed, e_val).into_bool() {
+                    return Err(Error::InvalidSigningKey);
+                }
+                check_derived_public_key(vk, key.public_key)?;
+                AgileSigningKey::from_raw(policy, alg, recomputed)
+            })
         }
         _ => Err(Error::InvalidSigningKey),
     }
@@ -262,7 +308,7 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigni
 /// Encodes an ML-DSA verifying key into RFC 9881 **PEM** (`-----BEGIN PUBLIC KEY-----`).
 pub fn encode_spki_pem(vk: &AgileVerifyingKey) -> Result<String> {
     let der = encode_spki_der(vk)?;
-    Ok(encode_pem("PUBLIC KEY", &der))
+    encode_pem("PUBLIC KEY", &der).map_err(|_| Error::InvalidVerifyingKey)
 }
 
 /// Decodes an RFC 9881 **PEM** verifying key (`-----BEGIN PUBLIC KEY-----`).
@@ -273,18 +319,16 @@ pub fn decode_spki_pem(policy: SecurityPolicy, pem: &str) -> Result<AgileVerifyi
 
 /// Encodes an ML-DSA 32-byte seed into RFC 9881 **PEM** (`-----BEGIN PRIVATE KEY-----`).
 pub fn encode_pkcs8_seed_pem(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<String> {
-    let mut der = encode_pkcs8_seed_der(alg, seed)?;
-    let pem = encode_pem("PRIVATE KEY", &der);
-    der.zeroize();
-    Ok(pem)
+    // The intermediate DER is wiped on drop, on both the success and the error path.
+    let der = SecretVec::from_vec(encode_pkcs8_seed_der(alg, seed)?);
+    encode_pem("PRIVATE KEY", &der).map_err(|_| Error::InvalidSigningKey)
 }
 
 /// Decodes an RFC 9881 **PEM** private key (`-----BEGIN PRIVATE KEY-----`).
 pub fn decode_pkcs8_pem(policy: SecurityPolicy, pem: &str) -> Result<AgileSigningKey> {
-    let mut der = decode_pem("PRIVATE KEY", pem).map_err(|_| Error::InvalidSigningKey)?;
-    let res = decode_pkcs8_der(policy, &der);
-    der.zeroize();
-    res
+    // The decoded DER is a `SecretVec`, wiped on drop on every path.
+    let der = decode_pem("PRIVATE KEY", pem).map_err(|_| Error::InvalidSigningKey)?;
+    decode_pkcs8_der(policy, &der)
 }
 
 #[cfg(test)]
@@ -377,5 +421,95 @@ mod tests {
             decode_spki_pem(SecurityPolicy::CryptrecCategory3Plus, &pem44),
             Err(Error::PolicyViolation)
         );
+    }
+
+    #[test]
+    fn rfc9881_pkcs8_v1_and_v2_with_public_key_import_same_key() {
+        use crate::codec::pkcs8::test_util::{public_key_field, rebuild, v2_with_public_key};
+
+        let policy = SecurityPolicy::Permissive;
+        let seed = [0x5Au8; 32];
+        let other_seed = [0x5Bu8; 32];
+        let decode_raw = |der: &[u8]| {
+            decode_pkcs8_der(policy, der)
+                .map(|sk| sk.expose_raw_bytes().to_vec())
+                .ok()
+        };
+
+        for alg in [
+            SignatureAlgorithm::MlDsa44,
+            SignatureAlgorithm::MlDsa65,
+            SignatureAlgorithm::MlDsa87,
+        ] {
+            let kp = AgileSigningKeyPair::from_seed(policy, alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let other = AgileSigningKeyPair::from_seed(policy, alg, &other_seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let pk = kp.verifying.raw_bytes();
+            let other_pk = other.verifying.raw_bytes();
+            let expected = kp.signing.expose_raw_bytes();
+
+            let seed_v1 = encode_pkcs8_seed_der(alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let exp_v1 = encode_pkcs8_expanded_der(&kp.signing)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let both_v1 = encode_pkcs8_both_der(alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+
+            for v1 in [&seed_v1, &exp_v1, &both_v1] {
+                // v1 (no publicKey), v2 + publicKey, v2 without publicKey: same private key.
+                let v2 = v2_with_public_key(v1, pk);
+                for der in [v1.clone(), v2.clone(), rebuild(v1, &[0x01], &[])] {
+                    assert_eq!(decode_raw(&der).as_deref(), Some(expected));
+                }
+                // PEM of the v2 encoding.
+                let pem = encode_pem("PRIVATE KEY", &v2)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                let from_pem = decode_pkcs8_pem(policy, &pem)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(from_pem.expose_raw_bytes(), expected);
+
+                // Rejections.
+                let mut flipped = pk.to_vec();
+                let last = flipped.len() - 1;
+                flipped[last] ^= 0x01;
+                for der in [
+                    v2_with_public_key(v1, other_pk),
+                    v2_with_public_key(v1, &flipped),
+                    v2_with_public_key(v1, &pk[..pk.len() - 1]),
+                    rebuild(v1, &[0x00], &public_key_field(pk)),
+                    rebuild(v1, &[0x02], &[]),
+                    rebuild(v1, &[0x02], &public_key_field(pk)),
+                ] {
+                    assert_eq!(
+                        decode_pkcs8_der(policy, &der).err(),
+                        Some(Error::InvalidSigningKey)
+                    );
+                }
+                let bad_pem = encode_pem("PRIVATE KEY", &v2_with_public_key(v1, other_pk))
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(
+                    decode_pkcs8_pem(policy, &bad_pem).err(),
+                    Some(Error::InvalidSigningKey)
+                );
+            }
+
+            // PEM of the encoder output still round-trips.
+            let seed_pem = encode_pkcs8_seed_pem(alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let from_seed_pem = decode_pkcs8_pem(policy, &seed_pem)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(from_seed_pem.expose_raw_bytes(), expected);
+        }
     }
 }

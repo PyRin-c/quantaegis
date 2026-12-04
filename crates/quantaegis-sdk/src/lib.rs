@@ -19,6 +19,7 @@
 
 pub mod agility;
 pub mod algorithm;
+mod codec;
 pub mod envelope;
 pub mod policy;
 pub mod rfc9881;

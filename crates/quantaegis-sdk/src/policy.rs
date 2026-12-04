@@ -9,7 +9,18 @@ use crate::algorithm::{KemAlgorithm, SignatureAlgorithm};
 pub enum SecurityPolicy {
     /// Allows all supported NIST PQC and hybrid KEMs (including Category 1 `ML-KEM-512`).
     Permissive,
-    /// Aligned with **NIST IR 8547 (Post-2030)**: requires NIST FIPS 203 or hybrid PQC KEMs.
+    /// Aligned with **NIST IR 8547 (Post-2030)**: requires NIST-standardized PQC
+    /// (FIPS 203 / 204 / 205) or a PQ/T hybrid built on it, and excludes quantum-vulnerable
+    /// classical-only algorithms.
+    ///
+    /// **Currently accepts exactly the same algorithms as [`Self::Permissive`].** This is
+    /// intentional. IR 8547 deprecates and then disallows only quantum-vulnerable algorithms
+    /// (RSA, ECDSA, `EdDSA`, (EC)DH, ...). It keeps every parameter set of ML-KEM, ML-DSA and
+    /// SLH-DSA, including Category 1 / 2 sets such as `ML-KEM-512`, and it allows hybrids. Every
+    /// algorithm this SDK implements is in that set: ML-KEM, ML-DSA, SLH-DSA, `X-Wing` and
+    /// `MLDSA65-Ed25519-SHA512`. Unlike [`Self::Permissive`], this policy states the compliance
+    /// intent explicitly, and it must reject any classical-only or non-NIST algorithm added in
+    /// the future. For a minimum security category, use [`Self::CryptrecCategory3Plus`].
     NistPost2030,
     /// Aligned with **Japan CRYPTREC PQC List (2026)** baseline: enforces **NIST Category 3+**
     /// (`ML-KEM-768`, `ML-KEM-1024`, or `X-Wing`); rejects `ML-KEM-512`.
@@ -26,6 +37,9 @@ impl SecurityPolicy {
     /// Returns [`Error::PolicyViolation`] if `alg` is disallowed.
     pub const fn validate_kem(self, alg: KemAlgorithm) -> Result<()> {
         let allowed = match self {
+            // `NistPost2030`: every supported KEM is FIPS 203 ML-KEM or the X-Wing hybrid over
+            // ML-KEM-768, all permitted by NIST IR 8547 (see the variant docs). A classical-only
+            // KEM added later must be rejected here.
             Self::Permissive | Self::NistPost2030 => true,
             Self::CryptrecCategory3Plus => alg.nist_category() >= 3,
             Self::HybridRequired => alg.is_hybrid(),
@@ -49,6 +63,9 @@ impl SecurityPolicy {
     /// Returns [`Error::PolicyViolation`] if `alg` is disallowed.
     pub const fn validate_signature(self, alg: SignatureAlgorithm) -> Result<()> {
         let allowed = match self {
+            // `NistPost2030`: every supported signature is FIPS 204 ML-DSA, FIPS 205 SLH-DSA or
+            // the ML-DSA-65 + Ed25519 composite, all permitted by NIST IR 8547 (see the variant
+            // docs). A classical-only signature added later must be rejected here.
             Self::Permissive | Self::NistPost2030 => true,
             Self::CryptrecCategory3Plus => alg.nist_category() >= 3,
             Self::HybridRequired => alg.is_hybrid(),
@@ -118,5 +135,36 @@ mod tests {
             SecurityPolicy::HybridRequired.validate_kem(KemAlgorithm::XWing),
             Ok(())
         );
+    }
+
+    /// Pins the documented intent: `NistPost2030` admits every currently supported algorithm
+    /// (all are NIST PQC or PQ/T hybrids permitted by NIST IR 8547), i.e. the same set as
+    /// `Permissive`. Adding a classical-only or non-NIST algorithm must update this test.
+    #[test]
+    fn nist_post_2030_admits_all_supported_pqc_and_hybrid_algorithms() {
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+            KemAlgorithm::XWing,
+        ] {
+            assert_eq!(SecurityPolicy::NistPost2030.validate_kem(alg), Ok(()));
+            assert_eq!(SecurityPolicy::Permissive.validate_kem(alg), Ok(()));
+        }
+        for alg in [
+            SignatureAlgorithm::MlDsa44,
+            SignatureAlgorithm::MlDsa65,
+            SignatureAlgorithm::MlDsa87,
+            SignatureAlgorithm::SlhDsaShake128s,
+            SignatureAlgorithm::SlhDsaShake128f,
+            SignatureAlgorithm::SlhDsaShake192s,
+            SignatureAlgorithm::SlhDsaShake192f,
+            SignatureAlgorithm::SlhDsaShake256s,
+            SignatureAlgorithm::SlhDsaShake256f,
+            SignatureAlgorithm::MlDsa65Ed25519,
+        ] {
+            assert_eq!(SecurityPolicy::NistPost2030.validate_signature(alg), Ok(()));
+            assert_eq!(SecurityPolicy::Permissive.validate_signature(alg), Ok(()));
+        }
     }
 }
