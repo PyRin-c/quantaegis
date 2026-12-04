@@ -59,6 +59,26 @@ def _reframe(wire: bytes, raw: bytes) -> bytes:
 # --- Mixed-algorithm keyrings ------------------------------------------------------------
 
 
+def test_rotation_keeps_both_wire_keys_of_the_same_algorithm() -> None:
+    _, new_sk = Envelope.generate_keypair("x-wing", policy=HYBRID)
+    old_pk, old_sk = Envelope.generate_keypair("x-wing", policy=HYBRID)
+    env = Envelope.seal(old_pk, b"archived", aad=AAD, policy=HYBRID)
+    for ring in ([new_sk, old_sk], [old_sk, new_sk]):
+        assert Envelope.open_with_keyring(ring, env, aad=AAD, policy=HYBRID) == b"archived"
+    with pytest.raises(DecryptionError):
+        Envelope.open_with_keyring([new_sk], env, aad=AAD, policy=HYBRID)
+
+    old_vk, signing = AgileSignature.generate_keypair("ml-dsa-65", CRYPTREC)
+    new_vk, _ = AgileSignature.generate_keypair("ml-dsa-65", CRYPTREC)
+    sig = AgileSignature.sign(signing, b"release", ctx=b"rotation", policy=CRYPTREC)
+    for ring in ([new_vk, old_vk], [old_vk, new_vk]):
+        assert AgileSignature.verify_with_keyring(
+            ring, b"release", sig, ctx=b"rotation", policy=CRYPTREC
+        ) == "ML-DSA-65"
+    with pytest.raises(VerificationError):
+        AgileSignature.verify_with_keyring([new_vk], b"release", sig, ctx=b"rotation", policy=CRYPTREC)
+
+
 def test_envelope_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
     legacy_pk, legacy_sk = Envelope.generate_keypair("ml-kem-768", policy=CRYPTREC)
     new_pk, new_sk = Envelope.generate_keypair("x-wing", policy=HYBRID)

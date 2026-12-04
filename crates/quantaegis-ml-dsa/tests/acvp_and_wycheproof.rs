@@ -1,6 +1,7 @@
 //! Official NIST ACVP FIPS 204 (480 non-preHash vectors) and C2SP Wycheproof v1 ML-DSA
 //! (1,138 vectors) compliance test suite covering ML-DSA-44, ML-DSA-65, and ML-DSA-87.
 //!
+//! The Python binding exercises the nine malformed seed lengths that the fixed-size Rust API excludes.
 //! Provenance: see `tests/vectors/PROVENANCE.md`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]
@@ -208,7 +209,7 @@ fn nist_acvp_fips204_all_480_non_prehash_vectors() {
 }
 
 #[test]
-fn wycheproof_v1_mldsa_all_1138_vectors() {
+fn wycheproof_v1_mldsa_fixed_size_seed_api() {
     let blocks = load_blocks("tests/vectors/wycheproof_mldsa.txt");
 
     let mut cur_suite = String::new();
@@ -218,6 +219,7 @@ fn wycheproof_v1_mldsa_all_1138_vectors() {
     let mut cur_seed = Vec::new();
     let mut cur_pk_sha3: Option<String> = None;
     let mut test_count = 0usize;
+    let mut binding_cases = 0;
 
     for blk in &blocks {
         if blk["kind"] == "group" {
@@ -266,7 +268,12 @@ fn wycheproof_v1_mldsa_all_1138_vectors() {
                         .map_or([0u8; 32], |s| b64_decode(s).try_into().expect("rnd len"));
                     let has_rnd = blk.contains_key("rnd");
 
-                    let sig_res: Result<dsa::Signature> = if cur_seed.len() == 32 {
+                    if cur_seed.len() != 32 {
+                        assert_eq!(result, "invalid");
+                        binding_cases += 1;
+                        continue; // Exercised in python/tests/test_wycheproof_seeds.py.
+                    }
+                    let sig_res = {
                         let seed_arr: [u8; 32] = cur_seed.as_slice().try_into().expect("seed");
                         let (pk, sk) = dsa::hazmat::keygen_internal(&seed_arr);
                         if let Some(ref exp_pk) = cur_pk_sha3 {
@@ -285,8 +292,6 @@ fn wycheproof_v1_mldsa_all_1138_vectors() {
                                 sk.sign_deterministic(&msg, &ctx)
                             }
                         }
-                    } else {
-                        Err(Error::InvalidSigningKey)
                     };
 
                     if result == "valid" {
@@ -347,8 +352,6 @@ fn wycheproof_v1_mldsa_all_1138_vectors() {
         test_count += 1;
     }
 
-    assert_eq!(
-        test_count, 1138,
-        "expected all 1,138 Wycheproof ML-DSA vectors"
-    );
+    assert_eq!(test_count, 1129);
+    assert_eq!(binding_cases, 9);
 }

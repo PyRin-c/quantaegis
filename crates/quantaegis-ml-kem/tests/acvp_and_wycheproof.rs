@@ -1,6 +1,7 @@
 //! Official NIST ACVP FIPS 203 (240 vectors) and C2SP Wycheproof v1 ML-KEM (1,725 vectors)
 //! compliance test suite covering ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
 //!
+//! The Python binding exercises the 60 malformed seed lengths that the fixed-size Rust API excludes.
 //! Provenance: see `tests/vectors/PROVENANCE.md`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]
@@ -168,9 +169,10 @@ fn nist_acvp_fips203_all_240_vectors() {
 }
 
 #[test]
-fn wycheproof_v1_mlkem_all_1725_vectors() {
+fn wycheproof_v1_mlkem_fixed_size_seed_api() {
     let blocks = load_blocks("tests/vectors/wycheproof_mlkem.txt");
     assert_eq!(blocks.len(), 1725);
+    let mut binding_cases = 0;
 
     for blk in &blocks {
         let suite = blk["suite"].as_str();
@@ -228,6 +230,11 @@ fn wycheproof_v1_mlkem_all_1725_vectors() {
                 }
                 "seed_decaps" => {
                     let seed = b64_decode(&blk["seed"]);
+                    if seed.len() != 64 {
+                        assert_eq!(result, "invalid");
+                        binding_cases += 1;
+                        continue; // Exercised in python/tests/test_wycheproof_seeds.py.
+                    }
                     let ct_bytes = b64_decode(&blk["c"]);
                     if result == "valid" {
                         assert_eq!(seed.len(), 64, "WP {param} seed_decaps tc={tc}");
@@ -242,10 +249,8 @@ fn wycheproof_v1_mlkem_all_1725_vectors() {
                         let k = kem::hazmat::decaps_internal(&dk, &ct);
                         assert_eq!(to_hex(k.expose_secret()), blk["k"], "WP {param} seed_decaps k tc={tc}");
                     } else {
-                        // Invalid cases have wrong seed length (!= 64) or wrong ciphertext length.
-                        let ok = seed.len() == 64 && kem::Ciphertext::from_bytes(&ct_bytes).is_ok();
                         assert!(
-                            !ok,
+                            kem::Ciphertext::from_bytes(&ct_bytes).is_err(),
                             "WP {param} seed_decaps invalid tc={tc} (flags={}) unexpectedly accepted",
                             blk["flags"]
                         );
@@ -255,4 +260,5 @@ fn wycheproof_v1_mlkem_all_1725_vectors() {
             }
         });
     }
+    assert_eq!(binding_cases, 60);
 }

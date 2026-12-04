@@ -9,10 +9,11 @@ use libfuzzer_sys::fuzz_target;
 use quantaegis_ml_kem::{ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{AgileSecretKey, Envelope, KemAlgorithm, SecurityPolicy};
 
+#[path = "../../crates/quantaegis-sdk/tests/fixtures/envelope_v1/mod.rs"]
+mod v1;
+
 /// `Permissive` admits every KEM, so the policy never rejects a header before parsing.
 const POLICY: SecurityPolicy = SecurityPolicy::Permissive;
-
-const AAD: &[u8] = b"quantaegis-fuzz-aad";
 
 /// One fixed, deterministic recipient key per supported KEM, so `open` reaches decapsulation,
 /// key derivation and AEAD verification for every header the fuzzer produces.
@@ -28,24 +29,37 @@ static KEYS: LazyLock<Vec<AgileSecretKey>> = LazyLock::new(|| {
             .expect("fixed ML-KEM-768 key"),
         AgileSecretKey::from_raw(POLICY, KemAlgorithm::MlKem1024, dk1024.expose_bytes())
             .expect("fixed ML-KEM-1024 key"),
-        AgileSecretKey::from_raw(POLICY, KemAlgorithm::XWing, &[0x33u8; 32])
+        AgileSecretKey::from_raw(POLICY, KemAlgorithm::XWing, v1::RECIPIENT)
             .expect("fixed X-Wing key"),
     ]
 });
 
 fuzz_target!(|data: &[u8]| {
     let header = Envelope::inspect(data);
+    let mut plaintext = None;
 
     // Every key, including those whose algorithm does not match the header (rejection path).
     for key in KEYS.iter() {
-        let opened = Envelope::open(POLICY, key, data, AAD);
-        if opened.is_ok() {
+        if let Ok(pt) = Envelope::open(POLICY, key, data, v1::AAD) {
             // Anything `open` accepts must also have a well-formed header for that key.
             let header = header.as_ref().expect("open succeeded but inspect failed");
             assert_eq!(header.kem, key.algorithm());
+            let mut tampered = data.to_vec();
+            *tampered.last_mut().expect("authenticated tag") ^= 1;
+            assert!(Envelope::open(POLICY, key, &tampered, v1::AAD).is_err());
+            assert!(
+                plaintext.replace(pt).is_none(),
+                "multiple recipient keys accepted"
+            );
         }
     }
 
     let keyring: Vec<&AgileSecretKey> = KEYS.iter().collect();
-    let _ = Envelope::open_with_keyring(POLICY, &keyring, data, AAD);
+    if data == v1::AES || data == v1::CHACHA {
+        assert_eq!(plaintext.as_deref(), Some(v1::PLAINTEXT));
+    }
+    assert_eq!(
+        Envelope::open_with_keyring(POLICY, &keyring, data, v1::AAD).ok(),
+        plaintext
+    );
 });

@@ -264,8 +264,12 @@ jobs:
             ml_dsa_verify \
             slh_dsa_verify \
             composite_verify; do
+            corpus=()
+            if [[ "$bin" == envelope_inspect_open ]]; then
+              corpus=("$(mktemp -d)" crates/quantaegis-sdk/tests/fixtures/envelope_v1/corpus)
+            fi
             echo "=== Fuzz smoke (-runs=200): $bin ==="
-            "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -runs=200
+            "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -runs=200 "${corpus[@]}"
           done
 
   no-std:
