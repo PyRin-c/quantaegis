@@ -385,6 +385,14 @@ def _der(tag: int, body: bytes) -> bytes:
     return bytes([tag, 0x80 | size]) + n.to_bytes(size, "big") + body
 
 
+def _with_version_only(pkcs8_v0: bytes, version: int) -> bytes:
+    """Rebuilds a version-0 PKCS#8 key with a modified version and no `[1] publicKey` field."""
+    header = 2 if pkcs8_v0[1] < 0x80 else 2 + (pkcs8_v0[1] & 0x7F)
+    body = pkcs8_v0[header:]
+    assert pkcs8_v0[0] == 0x30 and body[:3] == b"\x02\x01\x00"
+    return _der(0x30, bytes([0x02, 0x01, version]) + body[3:])
+
+
 def _with_public_key(pkcs8_v0: bytes, public_key: bytes, version: int = 1) -> bytes:
     """Rebuilds a version-0 PKCS#8 key as `OneAsymmetricKey` with a `[1] publicKey` field."""
     header = 2 if pkcs8_v0[1] < 0x80 else 2 + (pkcs8_v0[1] & 0x7F)
@@ -430,12 +438,13 @@ def test_pkcs8_version1_keys_with_public_key_are_imported() -> None:
         assert from_pem(_pem(v0), policy=permissive) == expected
         assert from_pem(_pem(v1), policy=permissive) == expected
 
-        # Rejected: a public key of another key pair, a public key under version 0, an
-        # unknown version, and data after the last field.
+        # Rejected: a public key of another key pair, a public key under version 0,
+        # strict RFC 5958 version 1 without publicKey, an unknown version, and trailing data.
         for bad in (
             _with_public_key(v0, other_pk),
             _with_public_key(v0, pk[:-1]),
             _with_public_key(v0, pk, version=0),
+            _with_version_only(v0, version=1),
             _with_public_key(v0, pk, version=2),
             v1 + b"\x00",
         ):

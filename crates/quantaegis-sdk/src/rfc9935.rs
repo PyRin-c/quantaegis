@@ -12,10 +12,10 @@
 //!   - `seed` (`[0] IMPLICIT OCTET STRING`, tag `0x80`, 64 bytes `d || z`, RFC 9935 recommended)
 //!   - `expandedKey` (`OCTET STRING`, tag `0x04`, 1632 / 2400 / 3168 bytes)
 //!   - `both` (`SEQUENCE { OCTET STRING (64), OCTET STRING (expanded) }`, tag `0x30`)
-//! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
-//!   `version` 1 with an optional `[1] publicKey`, which must equal the encapsulation key
-//!   belonging to the private key. Optional `[0] attributes` are accepted and ignored.
-//!   Encoders emit `version` 0 without a public key.
+//! - `PKCS#8` decoding strictly enforces RFC 5958 `OneAsymmetricKey`: `version` 0 MUST omit
+//!   `[1] publicKey`, and `version` 1 MUST include `[1] publicKey`, which must equal the
+//!   encapsulation key belonging to the private key. Well-formed `[0] attributes` are accepted
+//!   and ignored. Encoders emit `version` 0 without a public key.
 //! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
 //!   constant-time base64.
 
@@ -250,9 +250,9 @@ fn embedded_encapsulation_key(sk: &AgileSecretKey) -> Result<&[u8]> {
 /// Decodes an RFC 9935 **PKCS#8 DER** ML-KEM private key (supports all three `CHOICE` forms:
 /// `seed [0]`, `expandedKey`, and `both`), enforcing `policy` and consistency checks.
 ///
-/// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
-/// `[1] publicKey` is present (only allowed with `version` 1), it must equal the encapsulation
-/// key belonging to the decoded private key; otherwise the key is rejected. `[0] attributes` are
+/// Strictly enforces RFC 5958 `OneAsymmetricKey`: `version` 0 MUST omit `[1] publicKey`, and
+/// `version` 1 MUST include `[1] publicKey`, which must equal the encapsulation key belonging
+/// to the decoded private key; otherwise the key is rejected. Well-formed `[0] attributes` are
 /// accepted and ignored. See `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSecretKey> {
     let key = pkcs8::parse(der, Error::InvalidDecapsulationKey)?;
@@ -576,11 +576,7 @@ mod tests {
             let v2 = v2_with_public_key(&v1, &ek);
             let expected = decode_raw(&v1).unwrap_or_else(|| unreachable!());
             assert_eq!(decode_raw(&v2).as_deref(), Some(&expected[..]));
-            // v2 without publicKey, and v2 with attributes + publicKey.
-            assert_eq!(
-                decode_raw(&rebuild(&v1, &[0x01], &[])).as_deref(),
-                Some(&expected[..])
-            );
+            // v2 with attributes + publicKey is accepted.
             assert_eq!(
                 decode_raw(&rebuild(
                     &v1,
@@ -617,7 +613,7 @@ mod tests {
                 Some(&expected[..])
             );
 
-            // Rejections: mismatched / truncated publicKey, v1 + publicKey, unknown versions.
+            // Rejections: mismatched / truncated publicKey, v1 + publicKey, v2 without publicKey, unknown versions.
             let mut flipped = ek.clone();
             flipped[0] ^= 0x01;
             let rejected = [
@@ -627,6 +623,8 @@ mod tests {
                 v2_with_public_key(&v1, &[]),
                 v2_with_public_key(&exp_v1, &other_ek),
                 rebuild(&v1, &[0x00], &public_key_field(&ek)),
+                rebuild(&v1, &[0x01], &[]),
+                rebuild(&v1, &[0x01], attrs),
                 rebuild(&v1, &[0x02], &[]),
                 rebuild(&v1, &[0x02], &public_key_field(&ek)),
                 rebuild(

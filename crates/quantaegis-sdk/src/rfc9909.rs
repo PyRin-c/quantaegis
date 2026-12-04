@@ -14,10 +14,10 @@
 //! - `SPKI` carries the raw `2n`-byte public key (`PK.seed || PK.root`) inside `BIT STRING`.
 //! - `PKCS#8` carries the raw `4n`-byte private key (`SK.seed || SK.prf || PK.seed || PK.root`)
 //!   inside `privateKey OCTET STRING`.
-//! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
-//!   `version` 1 with an optional `[1] publicKey`, which must equal the `PK.seed || PK.root`
-//!   embedded in the private key. Optional `[0] attributes` are accepted and ignored.
-//!   Encoders emit `version` 0 without a public key.
+//! - `PKCS#8` decoding strictly enforces RFC 5958 `OneAsymmetricKey`: `version` 0 MUST omit
+//!   `[1] publicKey`, and `version` 1 MUST include `[1] publicKey`, which must equal the
+//!   `PK.seed || PK.root` embedded in the private key. Well-formed `[0] attributes` are accepted
+//!   and ignored. Encoders emit `version` 0 without a public key.
 //! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
 //!   constant-time base64.
 
@@ -131,11 +131,11 @@ pub fn encode_pkcs8_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
 /// Accepts both direct raw `4n`-byte `privateKey` content (RFC 9909 standard) and an inner
 /// `OCTET STRING`-wrapped `4n`-byte payload for interoperability with legacy encoders.
 ///
-/// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
-/// `[1] publicKey` is present (only allowed with `version` 1), it must equal the public key
-/// `PK.seed || PK.root` that FIPS 205 stores in the second half of the private key; otherwise
-/// the key is rejected. (`PK.root` is compared, not recomputed from `SK.seed`, matching how
-/// the private key itself is imported.) `[0] attributes` are accepted and ignored. See
+/// Strictly enforces RFC 5958 `OneAsymmetricKey`: `version` 0 MUST omit `[1] publicKey`, and
+/// `version` 1 MUST include `[1] publicKey`, which must equal the public key `PK.seed || PK.root`
+/// that FIPS 205 stores in the second half of the private key; otherwise the key is rejected.
+/// (`PK.root` is compared, not recomputed from `SK.seed`, matching how the private key itself is
+/// imported.) Well-formed `[0] attributes` are accepted and ignored. See
 /// `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
     let key = pkcs8::parse(der, Error::InvalidSigningKey)?;
@@ -285,7 +285,7 @@ mod tests {
 
             for base in [&v1, &wrapped_v1] {
                 let v2 = v2_with_public_key(base, pk);
-                for der in [base.clone(), v2.clone(), rebuild(base, &[0x01], &[])] {
+                for der in [base.clone(), v2.clone()] {
                     let sk = decode_pkcs8_der(policy, &der)
                         .ok()
                         .unwrap_or_else(|| unreachable!());
@@ -303,6 +303,7 @@ mod tests {
                     v2_with_public_key(base, other.verifying.raw_bytes()),
                     v2_with_public_key(base, &pk[..pk.len() - 1]),
                     rebuild(base, &[0x00], &public_key_field(pk)),
+                    rebuild(base, &[0x01], &[]),
                     rebuild(base, &[0x02], &[]),
                     rebuild(base, &[0x02], &public_key_field(pk)),
                 ] {

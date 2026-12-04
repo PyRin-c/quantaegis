@@ -14,11 +14,11 @@
 //!   - `both` (`SEQUENCE { OCTET STRING (32), OCTET STRING (expanded) }`, tag `0x30`) —
 //!     validated by recomputing `KeyGen_internal(seed)` and checking byte-for-byte equality
 //!     in constant time.
-//! - `PKCS#8` decoding follows RFC 5958 `OneAsymmetricKey`: `version` 0 (no public key) and
-//!   `version` 1 with an optional `[1] publicKey`. For `seed` and `both` it must equal the key
-//!   derived from the seed. For `expandedKey` it must match the `rho` and `tr` stored in the
-//!   private key (an expanded key carries no seed to re-derive `t1` from).
-//!   Optional `[0] attributes` are accepted and ignored. Encoders emit `version` 0 without a
+//! - `PKCS#8` decoding strictly enforces RFC 5958 `OneAsymmetricKey`: `version` 0 MUST omit
+//!   `[1] publicKey`, and `version` 1 MUST include `[1] publicKey`. For `seed` and `both` it must
+//!   equal the key derived from the seed. For `expandedKey` it must match the `rho` and `tr`
+//!   stored in the private key (an expanded key carries no seed to re-derive `t1` from).
+//!   Well-formed `[0] attributes` are accepted and ignored. Encoders emit `version` 0 without a
 //!   public key.
 //! - Secret intermediates are held in zeroize-on-drop buffers, and private-key PEM uses
 //!   constant-time base64.
@@ -254,13 +254,12 @@ fn check_expanded_public_key(
 /// Decodes an RFC 9881 **PKCS#8 DER** private key supporting `seed` (`0x80`), `expandedKey`
 /// (`0x04`), and `both` (`0x30`, with mandatory constant-time seed consistency check).
 ///
-/// Accepts RFC 5958 `OneAsymmetricKey` `version` 0 and `version` 1. If the optional
-/// `[1] publicKey` is present (only allowed with `version` 1), it must belong to the private
-/// key, otherwise the key is rejected. For `seed` and `both` it must equal the verifying key
-/// derived from the seed. For `expandedKey` its hash must equal the stored `tr` and its `rho`
-/// the stored `rho`; the secret vectors of an `expandedKey` are not checked against it.
-/// `[0] attributes` are accepted and ignored. See `crate::codec::pkcs8::parse` for the exact
-/// rules.
+/// Strictly enforces RFC 5958 `OneAsymmetricKey`: `version` 0 MUST omit `[1] publicKey`, and
+/// `version` 1 MUST include `[1] publicKey`, which must belong to the private key; otherwise the
+/// key is rejected. For `seed` and `both` it must equal the verifying key derived from the seed.
+/// For `expandedKey` its hash must equal the stored `tr` and its `rho` the stored `rho`; the
+/// secret vectors of an `expandedKey` are not checked against it. Well-formed `[0] attributes`
+/// are accepted and ignored. See `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
     let key = pkcs8::parse(der, Error::InvalidSigningKey)?;
     let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidSigningKey)?;
@@ -473,9 +472,9 @@ mod tests {
                 .unwrap_or_else(|| unreachable!());
 
             for v1 in [&seed_v1, &exp_v1, &both_v1] {
-                // v1 (no publicKey), v2 + publicKey, v2 without publicKey: same private key.
+                // v1 (no publicKey) and v2 + publicKey: same private key.
                 let v2 = v2_with_public_key(v1, pk);
-                for der in [v1.clone(), v2.clone(), rebuild(v1, &[0x01], &[])] {
+                for der in [v1.clone(), v2.clone()] {
                     assert_eq!(decode_raw(&der).as_deref(), Some(expected));
                 }
                 // PEM of the v2 encoding.
@@ -487,7 +486,7 @@ mod tests {
                     .unwrap_or_else(|| unreachable!());
                 assert_eq!(from_pem.expose_raw_bytes(), expected);
 
-                // Rejections.
+                // Rejections (including strict RFC 5958 v2 without publicKey).
                 let mut flipped = pk.to_vec();
                 let last = flipped.len() - 1;
                 flipped[last] ^= 0x01;
@@ -496,6 +495,7 @@ mod tests {
                     v2_with_public_key(v1, &flipped),
                     v2_with_public_key(v1, &pk[..pk.len() - 1]),
                     rebuild(v1, &[0x00], &public_key_field(pk)),
+                    rebuild(v1, &[0x01], &[]),
                     rebuild(v1, &[0x02], &[]),
                     rebuild(v1, &[0x02], &public_key_field(pk)),
                 ] {

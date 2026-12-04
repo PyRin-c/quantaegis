@@ -20,12 +20,14 @@ use crate::rfc9935::{TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, parse
 
 /// `attributes [0] IMPLICIT SET OF Attribute` (context-specific, constructed).
 const TAG_ATTRIBUTES: u8 = 0xA0;
+/// `SET` / `SET OF` (universal, constructed) for RFC 5958 `Attribute.attrValues`.
+const TAG_SET: u8 = 0x31;
 /// `publicKey [1] IMPLICIT BIT STRING` (context-specific, primitive).
 pub(crate) const TAG_PUBLIC_KEY: u8 = 0x81;
 
-/// DER contents of `Version` `v1` (0): `publicKey` absent.
+/// DER contents of `Version` `v1` (0): `publicKey` MUST be absent.
 const VERSION_V1: u8 = 0x00;
-/// DER contents of `Version` `v2` (1): `publicKey` may be present.
+/// DER contents of `Version` `v2` (1): `publicKey` MUST be present.
 const VERSION_V2: u8 = 0x01;
 
 /// Length in bytes of the DER tag + definite length header for `content_len` content bytes
@@ -123,15 +125,13 @@ pub(crate) struct OneAsymmetricKey<'a> {
 ///
 /// - `version` must be `v1` (0) or `v2` (1). Other values are rejected: their extension
 ///   fields are not defined.
-/// - `v1` forbids `publicKey`; with `v2` it is optional. (RFC 5958 says to emit `v2` only
-///   when `publicKey` is present, but `v2` without it is still valid ASN.1 and carries nothing
-///   to check, so it is accepted. The ML-DSA and SLH-DSA decoders have always accepted it; the
-///   ML-KEM decoder used to accept `v1` only and now follows the same rule.)
+/// - Strictly enforces RFC 5958 §2: `version = v1 (0)` MUST NOT include `[1] publicKey`, and
+///   `version = v2 (1)` MUST include `[1] publicKey` (`v2` without `publicKey` is rejected).
 /// - `privateKeyAlgorithm.parameters` must be absent (RFC 9935 / RFC 9881 / RFC 9909).
-/// - `attributes`, if present, must be well-formed (each element is a DER `SEQUENCE`) and is
-///   then **ignored**. Attributes are descriptive metadata such as a friendly name; they carry no
-///   key material, and nothing in this SDK consumes them. Rejecting them would break the import
-///   of otherwise valid keys exported by other tools.
+/// - `attributes`, if present, must be well-formed RFC 5958 `SET OF Attribute` where each
+///   `Attribute` is `SEQUENCE { attrType OBJECT IDENTIFIER, attrValues SET OF AttributeValue }`
+///   with valid DER TLVs, and is then **ignored** (attributes carry descriptive metadata, not
+///   key material).
 /// - `publicKey` must use the primitive `[1]` tag and have zero unused bits. Callers MUST check it
 ///   against the key derived from `privateKey` (this function only parses).
 /// - The fields must appear in the order above. Anything after the last field is rejected,
@@ -146,7 +146,7 @@ pub(crate) fn parse(der: &[u8], err: Error) -> Result<OneAsymmetricKey<'_>> {
     if ver_tag != TAG_INTEGER {
         return Err(err);
     }
-    let public_key_allowed = match ver_val {
+    let public_key_required = match ver_val {
         [VERSION_V1] => false,
         [VERSION_V2] => true,
         _ => return Err(err),
@@ -174,7 +174,7 @@ pub(crate) fn parse(der: &[u8], err: Error) -> Result<OneAsymmetricKey<'_>> {
 
     let mut public_key = None;
     if rest.first() == Some(&TAG_PUBLIC_KEY) {
-        if !public_key_allowed {
+        if !public_key_required {
             return Err(err);
         }
         let (_, bits, after) = parse_der_tlv(rest).map_err(|_| err)?;
@@ -184,6 +184,11 @@ pub(crate) fn parse(der: &[u8], err: Error) -> Result<OneAsymmetricKey<'_>> {
             _ => return Err(err),
         }
         rest = after;
+    }
+
+    // Strict RFC 5958 §2: version v2 (1) MUST carry `[1] publicKey`.
+    if public_key_required && public_key.is_none() {
+        return Err(err);
     }
 
     if !rest.is_empty() {
@@ -196,13 +201,26 @@ pub(crate) fn parse(der: &[u8], err: Error) -> Result<OneAsymmetricKey<'_>> {
     })
 }
 
-/// Checks that `attributes` (the contents of `[0] IMPLICIT SET OF Attribute`) is a sequence of
-/// well-formed DER `SEQUENCE` elements. Their contents are not interpreted.
+/// Checks that `attributes` (the contents of `[0] IMPLICIT SET OF Attribute`) consists strictly of
+/// well-formed RFC 5958 `Attribute ::= SEQUENCE { attrType OID, attrValues SET OF AttributeValue }`
+/// DER elements. Their values are not interpreted.
 fn check_attributes(mut attributes: &[u8], err: Error) -> Result<()> {
     while !attributes.is_empty() {
-        let (tag, _, rest) = parse_der_tlv(attributes).map_err(|_| err)?;
+        let (tag, attr_body, rest) = parse_der_tlv(attributes).map_err(|_| err)?;
         if tag != TAG_SEQUENCE {
             return Err(err);
+        }
+        let (oid_tag, oid_val, after_oid) = parse_der_tlv(attr_body).map_err(|_| err)?;
+        if oid_tag != TAG_OID || oid_val.is_empty() {
+            return Err(err);
+        }
+        let (set_tag, mut set_body, attr_extra) = parse_der_tlv(after_oid).map_err(|_| err)?;
+        if set_tag != TAG_SET || !attr_extra.is_empty() {
+            return Err(err);
+        }
+        while !set_body.is_empty() {
+            let (_, _, next) = parse_der_tlv(set_body).map_err(|_| err)?;
+            set_body = next;
         }
         attributes = rest;
     }
@@ -294,19 +312,15 @@ mod tests {
         assert_eq!(parsed.private_key, &private_key[..]);
         assert!(parsed.public_key.is_none());
 
-        // v2 without publicKey, with publicKey, and with attributes + publicKey.
+        // v2 with publicKey, and v2 with attributes + publicKey (strict RFC 5958 requires publicKey for v2).
         for trailing in [
-            Vec::new(),
             public_key_field(&public_key),
             [ATTRS, &public_key_field(&public_key)].concat(),
         ] {
             let v2 = rebuild(&v1, &[0x01], &trailing);
             let parsed = parse(&v2, ERR).ok().unwrap_or_else(|| unreachable!());
             assert_eq!(parsed.private_key, &private_key[..]);
-            assert_eq!(
-                parsed.public_key,
-                (!trailing.is_empty()).then_some(&public_key[..])
-            );
+            assert_eq!(parsed.public_key, Some(&public_key[..]));
         }
     }
 
@@ -320,10 +334,14 @@ mod tests {
         pk_constructed[0] = 0xA1;
         let empty_bits = encode_der_tlv(TAG_PUBLIC_KEY, &[]);
         let bad_attrs = [0xA0, 0x03, 0x04, 0x01, 0x00];
+        let bad_attr_shape = [0xA0, 0x04, 0x30, 0x02, 0x05, 0x00];
 
-        let cases: [(&[u8], Vec<u8>); 12] = [
+        let cases: [(&[u8], Vec<u8>); 15] = [
             // v1 MUST NOT carry publicKey.
             (&[0x00], pk.clone()),
+            // Strict RFC 5958 §2: v2 MUST carry publicKey (missing with or without attributes).
+            (&[0x01], Vec::new()),
+            (&[0x01], ATTRS.to_vec()),
             // Unknown versions.
             (&[0x02], Vec::new()),
             (&[0x02], pk.clone()),
@@ -337,8 +355,9 @@ mod tests {
             (&[0x01], pk_unused_bits),
             (&[0x01], pk_constructed),
             (&[0x01], empty_bits),
-            // Malformed attributes (element is not a SEQUENCE).
+            // Malformed attributes (element not a SEQUENCE or not SEQUENCE { OID, SET }).
             (&[0x01], bad_attrs.to_vec()),
+            (&[0x01], [bad_attr_shape.as_slice(), pk.as_slice()].concat()),
             // Trailing data after the last field.
             (&[0x01], [pk.as_slice(), &[0x05, 0x00]].concat()),
         ];
