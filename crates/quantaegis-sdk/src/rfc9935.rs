@@ -387,7 +387,7 @@ fn is_pem_whitespace(c: u8) -> u8 {
 /// The work done therefore depends only on where `-` occurs in `text`. Base64 text never
 /// contains `-`, so a secret body is skipped without any step depending on its value.
 fn find_boundary(text: &[u8], boundary: &[u8]) -> Option<usize> {
-    debug_assert!(boundary.first() == Some(&b'-'));
+    debug_assert_eq!(boundary.first(), Some(&b'-'));
     text.iter()
         .enumerate()
         .find(|&(i, &c)| c == b'-' && text[i..].starts_with(boundary))
