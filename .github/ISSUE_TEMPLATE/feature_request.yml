@@ -1,0 +1,38 @@
+name: Feature Request / Proposal
+description: Propose a new feature, algorithm, binding improvement, or performance optimization
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem / Motivation
+      description: What use case, standard, or workflow does this proposal address?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Target Layer
+      options:
+        - Layer 1 — Core Primitives (no_std, zero external runtime deps)
+        - Layer 2 — Hybrids & Migration SDK
+        - Layer 3 — C ABI / Python / WebAssembly Bindings
+        - Tooling / Verification / Packaging
+    validations:
+      required: true
+
+  - type: input
+    id: spec
+    attributes:
+      label: Relevant Standard / Specification (if applicable)
+      placeholder: e.g. NIST FIPS 203/204/205, RFC 9881, RFC 10073, draft-connolly-cfrg-xwing-kem
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Compatibility Considerations
+      description: Describe the desired API, constant-time/no_std impact, and any breaking-change implications.
+    validations:
+      required: true

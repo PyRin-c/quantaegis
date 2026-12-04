@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a non-security bug, build failure, or specification deviation
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security Notice**: If you suspect a security vulnerability (timing side-channel, key leakage, verification bypass, memory corruption), **do not submit a public issue**. Use [GitHub Private Vulnerability Reporting](https://github.com/PyRin-c/quantaegis/security/advisories/new) instead.
+
+  - type: checkboxes
+    id: security-confirm
+    attributes:
+      label: Confirm this is not an undisclosed security vulnerability
+      options:
+        - label: I confirm this report does not disclose an exploitable cryptographic or memory-safety vulnerability.
+          required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Crate / Binding
+      options:
+        - quantaegis-core / quantaegis-sha3
+        - quantaegis-ml-kem (FIPS 203)
+        - quantaegis-ml-dsa (FIPS 204)
+        - quantaegis-slh-dsa (FIPS 205)
+        - quantaegis-hybrid (X-Wing / Composite)
+        - quantaegis-sdk (Envelope / Policy / PKCS#8 / SPKI)
+        - quantaegis-ffi (C ABI)
+        - quantaegis-python (PyPI / PyO3)
+        - quantaegis-wasm (WebAssembly / JS)
+        - xtask / CI / Release
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: QuantAegis Version or Commit SHA
+      placeholder: e.g. 0.1.0a0 or a91d033
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (OS, Arch, Toolchain / Runtime)
+      placeholder: e.g. Ubuntu 24.04 x86_64, Rust 1.88.0, Python 3.12 / Node 22
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Provide a minimal reproducible snippet, command, or test vector.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Describe what you expected to happen and what happened instead (include full error output if applicable).
+    validations:
+      required: true

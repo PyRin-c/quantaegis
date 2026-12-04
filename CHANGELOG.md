@@ -14,6 +14,8 @@ as defined in [RELEASING.md](RELEASING.md).
 ### Added
 - Release and versioning policy in [RELEASING.md](RELEASING.md) and changelog tracking in `CHANGELOG.md`.
 - Automated lockstep version verification across `Cargo.toml`, `wasm/package.json`, `pyproject.toml`, and `v*` release tags.
+- Repository contribution governance in [CONTRIBUTING.md](CONTRIBUTING.md) (Trunk-Based branching, `<type>/<kebab-case>` naming, Conventional Commits 1.0.0, Squash-and-merge policy), `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/` (with private security advisory redirection), and `.github/CODEOWNERS`.
+- Brand assets: Goddess Athena & Aegis icon (`assets/icon.png`) and 1280×640 GitHub Social Preview (`assets/social-preview.png`).
 
 ---
 
