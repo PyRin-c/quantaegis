@@ -1,0 +1,117 @@
+# Release & Versioning Policy
+
+This document defines QuantAegis's versioning rules, multi-language synchronization policy, distribution roadmap, and release promotion gates.
+
+> [!NOTE]
+> QuantAegis is currently pre-`1.0.0` (`0.x`). An independent third-party cryptographic audit has not yet been completed — users should take this into account when evaluating or deploying pre-`1.0.0` releases. Verification evidence for each maturity stage is tracked in [SECURITY.md](SECURITY.md#maturity--production-readiness-status).
+
+---
+
+## 1. Versioning Strategy & Maturity Mapping
+
+QuantAegis follows **Semantic Versioning 2.0.0** (SemVer) for Rust / WebAssembly and **PEP 440** for Python, tied directly to the security maturity stages in [SECURITY.md](SECURITY.md#maturity--production-readiness-status):
+
+- **Pre-audit releases stay strictly below `1.0.0`** (`0.x.y`, including `a` / `b` / `rc` pre-releases). QuantAegis will **not** release `1.0.0` until an independent third-party cryptographic audit (Stage 4) is completed and all critical/high findings are resolved.
+- Pre-release tags (`a`, `b`, `rc`) act as an explicit opt-in boundary on PyPI (installed only when passing `pip install --pre` or pinning an exact pre-release version).
+
+| Maturity Stage | Rust / npm (SemVer) | Python / PyPI (PEP 440) | Git Tag | API & Compatibility Guarantee |
+| :--- | :--- | :--- | :--- | :--- |
+| **Stage 1–2** (`experimental` → `hardened`) | `0.1.0-alpha.N`, `0.x.0-alpha.N` | `0.1.0aN`, `0.x.0aN` | `v0.1.0aN` | Active iteration; breaking API changes possible between releases (documented in [CHANGELOG.md](CHANGELOG.md)). |
+| **Stage 2** (`hardened`, evaluation) | `0.x.0-beta.N`, `0.x.y` | `0.x.0bN`, `0.x.y` | `v0.x.0bN`, `v0.x.y` | Hardened pre-`1.0.0` releases; breaking changes only on `0.x` minor bumps with migration notes. |
+| **Stage 3** (`pre-audit`) | `0.x.0-rc.N` / `1.0.0-rc.N` | `0.x.0rcN` / `1.0.0rcN` | `v1.0.0rcN` | Public API frozen; undergoing external security audit; only audit/bug fixes accepted. |
+| **Stage 4** (`audited`) | `1.0.0`+ | `1.0.0`+ | `v1.0.0` | External cryptographic audit completed. Strict SemVer guarantees and security-patch backport policy begin. |
+
+---
+
+## 2. Multi-Language Lockstep Synchronization
+
+All language manifests share a **single lockstep version** per release so that every Rust crate, Python wheel/sdist, WebAssembly bundle, C ABI build, and CycloneDX 1.5 SBOM traces back to the exact same cryptographic core and test-vector suite:
+
+| Manifest | Format | Example (`alpha.0`) | Example (`beta.1`) | Example (`1.0.0`) |
+| :--- | :--- | :--- | :--- | :--- |
+| [`Cargo.toml`](Cargo.toml) (`[workspace.package].version`) | SemVer 2.0 | `0.1.0-alpha.0` | `0.2.0-beta.1` | `1.0.0` |
+| [`wasm/package.json`](wasm/package.json) (`version`) | SemVer 2.0 | `0.1.0-alpha.0` | `0.2.0-beta.1` | `1.0.0` |
+| [`pyproject.toml`](pyproject.toml) (`[project].version`) | PEP 440 | `0.1.0a0` | `0.2.0b1` | `1.0.0` |
+| Git release tag | `v` + PEP 440 | `v0.1.0a0` | `v0.2.0b1` | `v1.0.0` |
+
+### C ABI Version (`QUANTAEGIS_ABI_VERSION`)
+- [`QUANTAEGIS_ABI_VERSION`](crates/quantaegis-ffi/include/quantaegis.h) is an independent integer (`1u` initially) representing binary ABI compatibility of `libquantaegis_ffi`.
+- It remains `1u` prior to public C ABI stability and increments only when a breaking change is made to exported C structs, symbol signatures, or error-code semantics after a published release.
+
+### Automated Verification
+- Both [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically verify that:
+  1. `Cargo.toml` and `wasm/package.json` declare the exact same SemVer string (`X.Y.Z` or `X.Y.Z-{alpha,beta,rc}.N`).
+  2. `pyproject.toml` declares the exact PEP 440 equivalent (`X.Y.Z`, `X.Y.ZaN`, `X.Y.ZbN`, or `X.Y.ZrcN`).
+  3. On `v*` tag pushes, the tag version matches `pyproject.toml` verbatim.
+
+---
+
+## 3. Phased Distribution Roadmap
+
+Distribution channels expand incrementally as each ecosystem's packaging and verification pipeline matures:
+
+- **Phase A (Active)**:
+  - **PyPI / TestPyPI (`quantaegis`)**: Automated OIDC Trusted Publishing with PEP 740 attestations via [`.github/workflows/release.yml`](.github/workflows/release.yml) covering `manylinux` (`x86_64`, `aarch64`), `musllinux` (`x86_64`, `aarch64`), `macOS` (`x86_64`, `aarch64`), `Windows` (`x64`, `aarch64`), `cp310-abi3`, `3.14t`, `3.15t` (`abi3t`), `PyPy 3.11`, and source distribution (`sdist`).
+  - **GitHub Releases**: Publishes all verified wheels, `sdist`, per-artifact CycloneDX 1.5 SBOMs (`artifacts/*.cdx.json`), consolidated `quantaegis-release-artifacts.cdx.json`, workspace `quantaegis-workspace.cdx.json`, `THIRD_PARTY_NOTICES.txt`, `SHA256SUMS.txt`, and `SHA3-256SUMS.txt`.
+- **Phase B (Planned)**:
+  - **crates.io**: Publish Layer 1–2 Rust crates (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`, `quantaegis-hybrid`, `quantaegis-sdk`) in dependency order with `cargo-semver-checks`.
+- **Phase C (Planned)**:
+  - **npm (`@quantaegis/wasm`)**: Publish standalone WebAssembly package with npm provenance attestations.
+  - **Standalone C ABI archives**: Prebuilt `libquantaegis_ffi` + `quantaegis.h` tarballs/zips with SBOM and checksums.
+
+---
+
+## 4. Draft-Standard Compatibility Policy
+
+QuantAegis distinguishes finalized standards from evolving Internet-Drafts:
+
+- **Finalized standards**: NIST FIPS 202 / 203 / 204 / 205, RFC 5958, RFC 9881, RFC 9909, RFC 9935, RFC 10073 (`id-MLDSA65-Ed25519-SHA512`). Wire formats and KATs follow the published specifications strictly.
+- **Internet-Drafts**: `X-Wing` currently implements `draft-connolly-cfrg-xwing-kem-11`.
+  - If a future revision or final RFC introduces wire-format or combiner changes:
+    - During `0.x`: migrate on a minor version bump (`0.x.0`) with an explicit entry in [CHANGELOG.md](CHANGELOG.md) and updated rustdoc/vector provenance.
+    - At `>= 1.0.0`: preserve backward compatibility (e.g., introduce the updated wire format under a distinct identifier/module or ship on a major bump `2.0.0`).
+
+---
+
+## 5. Release Promotion Procedure (3-Stage Gate)
+
+Every release MUST pass through all three gates in order.
+
+> [!IMPORTANT]
+> **PyPI / TestPyPI Version Immutability**: Neither PyPI nor TestPyPI allows re-uploading a version string once published (even after deletion). If a post-upload issue occurs, bump to a new version (e.g., `0.1.0a1` or `0.1.0a0.post1`) before retrying.
+
+### Pre-Release Checklist
+1. Update versions in lockstep across `Cargo.toml`, `wasm/package.json`, and `pyproject.toml`.
+2. Update [CHANGELOG.md](CHANGELOG.md) (move items from `[Unreleased]` under the new version heading with release date).
+3. Regenerate and verify third-party notices & workspace SBOM:
+   ```bash
+   cargo run --locked --release -p xtask -- sbom
+   git diff --exit-code THIRD_PARTY_NOTICES.txt
+   ```
+4. Confirm the latest `CI` run and `Scheduled Security Checks` (`dudect`, Valgrind `ctgrind`, extended fuzzing) are 100% GREEN on `main`.
+
+### Gate 1 — Release Dry-Run (`publish_target=none`)
+Trigger **Release** (`release.yml`) via GitHub Actions `workflow_dispatch` on `main` with `publish_target = none`:
+- Passes the full 22-job `CI Quality Gate`.
+- Builds and smoke-tests all wheels (`manylinux`, `musllinux`, `macOS`, `Windows`) and `sdist`.
+- Passes `twine check --strict`, per-artifact CycloneDX 1.5 SBOM generation, and `SHA256SUMS.txt` / `SHA3-256SUMS.txt` verification.
+- Confirms all three publish jobs (`testpypi`, `pypi`, `github-release`) are skipped.
+
+### Gate 2 — TestPyPI Trial Publish (`publish_target=testpypi`)
+Trigger **Release** (`release.yml`) via `workflow_dispatch` on `main` with `publish_target = testpypi`:
+- Publishes all verified wheels + `sdist` to TestPyPI via OIDC (`testpypi` GitHub Environment).
+- Verify installation in a clean virtual environment:
+  ```bash
+  python -m venv .venv-testpypi && .venv-testpypi/bin/python -m pip install -i https://test.pypi.org/simple/ --pre "quantaegis==<version>"
+  .venv-testpypi/bin/python -c "import quantaegis as qa; ek, dk = qa.MlKem768.keygen(); ct, ss1 = qa.MlKem768.encaps(ek); ss2 = qa.MlKem768.decaps(dk, ct); assert ss1 == ss2; print('OK', qa.__version__)"
+  ```
+
+### Gate 3 — Production PyPI & GitHub Release
+Once Gate 2 is verified:
+1. Create and push an annotated tag matching `pyproject.toml`:
+   ```bash
+   git tag -a "v<pep440-version>" -m "Release v<pep440-version>"
+   git push origin "v<pep440-version>"
+   ```
+2. Approve the protected `pypi` GitHub Environment deployment review.
+3. Verify the published package on `https://pypi.org/p/quantaegis`, PEP 740 attestations, and the GitHub Release assets (wheels, `sdist`, SBOMs, `THIRD_PARTY_NOTICES.txt`, `SHA256SUMS.txt`, `SHA3-256SUMS.txt`).

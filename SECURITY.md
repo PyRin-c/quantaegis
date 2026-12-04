@@ -4,20 +4,20 @@
 
 This section is the **single source of truth** for the project's maturity stage. The READMEs, crate-level rustdoc and the Python package docstring link here instead of restating the stage.
 
-> [!WARNING]
-> **Current Maturity Stage: Stage 1 (`experimental`), working towards Stage 2 (`hardened`) — NOT EXTERNALLY AUDITED / DO NOT USE IN PRODUCTION**
+> [!NOTE]
+> **Current Maturity Stage: Stage 1 (`experimental`), working towards Stage 2 (`hardened`) — External Audit Not Yet Completed**
 >
-> The stage applies to every crate and binding in this repository at version `0.1.0-alpha.0`: Layer 1 (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`), Layer 2 (`quantaegis-hybrid`, `quantaegis-sdk`) and Layer 3 (`quantaegis-ffi`, `quantaegis-python`, `quantaegis-wasm`). All Stage 1 (`experimental`) criteria are met — including official NIST ACVP (FIPS 202/203/204/205), C2SP Wycheproof v1, X-Wing (`draft-connolly-cfrg-xwing-kem-11`), and IETF LAMPS Composite (`RFC 10073`) known-answer tests — while Stage 2 (`hardened`) criteria remain in progress (see the evidence table below). The public API is not frozen and no independent third-party cryptographic audit has been performed. Do not use it to protect real production data until Stage 4 (`audited`) is reached.
+> The stage applies to every crate and binding in this repository at version `0.1.0-alpha.0` (`0.1.0a0` on PyPI): Layer 1 (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`), Layer 2 (`quantaegis-hybrid`, `quantaegis-sdk`) and Layer 3 (`quantaegis-ffi`, `quantaegis-python`, `quantaegis-wasm`). All Stage 1 (`experimental`) criteria are met — including official NIST ACVP (FIPS 202/203/204/205), C2SP Wycheproof v1, X-Wing (`draft-connolly-cfrg-xwing-kem-11`), and IETF LAMPS Composite (`RFC 10073`) known-answer tests — while Stage 2 (`hardened`) criteria remain in progress (see the evidence table below). Releases remain below `1.0.0` until an independent third-party cryptographic audit is completed (Stage 4); please keep in mind that the external audit is not yet complete and public APIs are not yet frozen when evaluating or using this software. See [RELEASING.md](RELEASING.md) for the versioning and release policy.
 
-This project tracks maturity explicitly so commercial adopters always know what guarantees hold:
+This project tracks maturity explicitly so adopters always know what guarantees hold:
 
-| Stage | Label | Guarantees | Production Use |
+| Stage | Label | Guarantees | Audit / Usage Note |
 | :--- | :--- | :--- | :--- |
-| **Stage 0** | `design` | Architecture, threat model, and specifications under review | **No** |
-| **Stage 1** | `experimental` | From-scratch reference implementation passing NIST ACVP KATs | **No** (education & prototyping only) |
-| **Stage 2** | `hardened` | Constant-time verified (`dudect`/`ctgrind`), zeroization verified, fuzzing & OpenSSL interop passing | **Staging / Eval only** |
-| **Stage 3** | `pre-audit` | API frozen, traceability matrix complete, undergoing independent security audit | **No** |
-| **Stage 4** | `audited` | Independent cryptographic audit completed and all critical/high findings resolved | **Yes** (within documented threat model) |
+| **Stage 0** | `design` | Architecture, threat model, and specifications under review | Design review only |
+| **Stage 1** | `experimental` | From-scratch reference implementation passing NIST ACVP KATs | Pre-`1.0.0`, external audit not yet completed — take this into account when using |
+| **Stage 2** | `hardened` | Constant-time verified (`dudect`/`ctgrind`), zeroization verified, fuzzing & interop passing | Pre-`1.0.0`, hardened, external audit not yet completed — take this into account when using |
+| **Stage 3** | `pre-audit` | API frozen, traceability matrix complete, undergoing independent security audit | Audit in progress (`rc`); await completion before `1.0.0` |
+| **Stage 4** | `audited` | Independent cryptographic audit completed and all critical/high findings resolved | Externally audited (`>= 1.0.0`, within documented threat model) |
 
 ### Evidence for the Current Stage
 

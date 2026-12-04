@@ -4,11 +4,11 @@
 
 <p align="center">
   <strong>QuantAegis</strong> — Rust製ポスト量子暗号ツールキット（Rust · C ABI · Python · WebAssembly）<br />
-  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="SECURITY.md">Security Policy</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">Apache-2.0</a>
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="SECURITY.md">Security Policy</a> · <a href="RELEASING.md">Releasing</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">Apache-2.0</a>
 </p>
 
-> [!CAUTION]
-> **外部監査未実施 / 本番環境での利用不可。** QuantAegis はプレリリース版（`0.1.0-alpha.0`）であり、第三者による独立した監査を受けていません。現在の成熟度ステージと、各検証が CI で強制されているか手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の1か所で管理しています。
+> [!NOTE]
+> **プレリリース版（`0.1.0-alpha.0`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
 
 ## ビジョン
 

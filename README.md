@@ -4,11 +4,11 @@
 
 <p align="center">
   <strong>QuantAegis</strong> — Pure-Rust Post-Quantum Cryptography Toolkit (Rust · C ABI · Python · WebAssembly)<br />
-  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="SECURITY.md">Security Policy</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">Apache-2.0</a>
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="SECURITY.md">Security Policy</a> · <a href="RELEASING.md">Releasing</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">Apache-2.0</a>
 </p>
 
-> [!CAUTION]
-> **NOT EXTERNALLY AUDITED / DO NOT USE IN PRODUCTION.** QuantAegis is pre-release (`0.1.0-alpha.0`) software that has not been independently audited. The current maturity stage, and exactly which checks are enforced in CI versus run manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
+> [!NOTE]
+> **Pre-release (`0.1.0-alpha.0`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 ## Vision
 

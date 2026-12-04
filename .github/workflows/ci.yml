@@ -30,6 +30,26 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Verify lockstep versions across Cargo.toml, wasm/package.json, and pyproject.toml
+        run: |
+          python3 - <<'PY'
+          import json, re, tomllib
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with open("wasm/package.json", "r", encoding="utf-8") as f:
+              wasm_ver = json.load(f)["version"]
+          with open("pyproject.toml", "rb") as f:
+              py_ver = tomllib.load(f)["project"]["version"]
+          assert cargo_ver == wasm_ver, f"Cargo.toml ({cargo_ver}) != wasm/package.json ({wasm_ver})"
+          m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", cargo_ver)
+          assert m, f"Unsupported SemVer format in Cargo.toml: {cargo_ver}"
+          suffix = "" if not m.group(2) else f"{ {'alpha': 'a', 'beta': 'b', 'rc': 'rc'}[m.group(2)] }{m.group(3)}"
+          expected_py = f"{m.group(1)}{suffix}"
+          assert py_ver == expected_py, (
+              f"pyproject.toml ({py_ver}) != expected PEP 440 ({expected_py}) from Cargo.toml ({cargo_ver})"
+          )
+          print(f"Verified lockstep versions: SemVer={cargo_ver}, PEP440={py_ver}")
+          PY
 
   clippy:
     name: Clippy (Rust + C ABI + PyO3 + WASM)

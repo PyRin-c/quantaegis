@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to **QuantAegis** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+(Rust / WebAssembly) and [PEP 440](https://peps.python.org/pep-0440/) (Python)
+as defined in [RELEASING.md](RELEASING.md).
+
+---
+
+## [Unreleased]
+
+### Added
+- Release and versioning policy in [RELEASING.md](RELEASING.md) and changelog tracking in `CHANGELOG.md`.
+- Automated lockstep version verification across `Cargo.toml`, `wasm/package.json`, `pyproject.toml`, and `v*` release tags.
+
+---
+
+## [0.1.0a0] — Unreleased (`0.1.0-alpha.0`)
+
+> **Pre-release notice**: An independent third-party cryptographic audit has not yet been completed; please take this into account before deploying in production. See [SECURITY.md](SECURITY.md#maturity--production-readiness-status) for the current verification evidence.
+
+### Added
+- **Layer 1 Core Primitives** (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external runtime dependencies):
+  - `quantaegis-core`: constant-time primitives (`Choice`, `ct_eq_slice`, `ct_select_*`), secret wrappers (`SecretBytes`, `SharedSecret`), volatile zeroization (`Zeroize`), unified `Kem` / `Signature` traits.
+  - `quantaegis-sha3`: NIST FIPS 202 (`SHA3-256`, `SHA3-512`, `SHAKE128`, `SHAKE256`).
+  - `quantaegis-ml-kem`: NIST FIPS 203 (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`) with division-free `Compress_d`, branchless 12-bit key modulus validation (`check_encoded_12_ct`), and constant-time implicit rejection.
+  - `quantaegis-ml-dsa`: NIST FIPS 204 (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`), hedged/deterministic Pure ML-DSA, and streaming `External-mu`.
+  - `quantaegis-slh-dsa`: NIST FIPS 205 (`SLH-DSA-SHAKE-128/192/256 s/f`), hedged/deterministic Pure SLH-DSA, and zero-copy `sign_into` / `verify_bytes`.
+- **Layer 2 Hybrids & Migration SDK**:
+  - `quantaegis-hybrid`: CFRG X-Wing (`draft-connolly-cfrg-xwing-kem-11`, `ML-KEM-768` + `X25519`) and IETF LAMPS Composite (`RFC 10073`, `id-MLDSA65-Ed25519-SHA512`).
+  - `quantaegis-sdk`: Crypto-agile KEM/Signature envelopes (`AES-256-GCM`, `ChaCha20-Poly1305`), `SecurityPolicy` guardrails, keyring verification, and strict RFC 5958 / 9881 / 9909 / 9935 SPKI & PKCS#8 DER/PEM codecs.
+- **Layer 3 Multi-Language Bindings**:
+  - `quantaegis-ffi`: Stable C11 ABI (`QUANTAEGIS_ABI_VERSION = 1`) with `quantaegis.h`, overlap checks (`QUANTAEGIS_ERR_BUFFER_OVERLAP`), and opt-in `#ifdef QUANTAEGIS_HAZMAT`.
+  - `quantaegis-python`: PyO3 0.30 bindings (`cp310-abi3`, `3.14t`, `3.15t` `abi3t`, `PyPy 3.11`), PEP 561 type stubs (`mypy --strict` + `stubtest`), and isolated `quantaegis.hazmat` namespace.
+  - `quantaegis-wasm`: Standalone `wasm32-unknown-unknown` binary + `@quantaegis/wasm` ESM/TypeScript glue with DSE-resistant 128 KiB shadow-stack zeroization (`quantaegis_wasm_scrub_stack`) verified to 0-byte secret residue across linear memory, and isolated `qa.hazmat` namespace.
+- **Verification, Hardening & Supply Chain (`xtask` + CI)**:
+  - 5,776 official test vectors (NIST ACVP FIPS 202/203/204/205, C2SP Wycheproof v1, X-Wing `draft-11`, `RFC 10073`) + 30,000-cycle ML-KEM accumulated tests.
+  - 4-target release assembly audit (`x86_64`, `aarch64`, `wasm32`, `thumbv7em`) enforcing 0 division instructions and 6/6 `zeroize_*` zero stores.
+  - Weekly & on-demand `dudect` Welch t-tests (10 experiments), deterministic Valgrind `ctgrind` taint analysis (`0 errors from 0 contexts`), and 6 `libFuzzer` targets.
+  - Strict Go 1.27.4 stdlib interoperability checks (`xtask interop --strict`).
+  - Zero ignored `RUSTSEC` advisories (`deny.toml`), verbatim `THIRD_PARTY_NOTICES.txt` (52 crates), and per-artifact CycloneDX 1.5 SBOM + `SHA256SUMS.txt` / `SHA3-256SUMS.txt` generation in `.github/workflows/release.yml`.
+
+[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/main...HEAD
+[0.1.0a0]: https://github.com/PyRin-c/quantaegis/releases/tag/v0.1.0a0

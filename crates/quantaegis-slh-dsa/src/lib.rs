@@ -14,8 +14,9 @@
 //! - **Zero external dependencies**, **zero heap allocation**, **zero hardware division instructions**.
 //! - Secret keys zeroize automatically on drop and redact in `Debug`.
 //!
-//! > **Warning**: Pre-release software that has not been independently audited; do not use it to
-//! > protect production data. The project-wide maturity stage is tracked in one place:
+//! > **Note**: Pre-`1.0.0` software — an independent third-party cryptographic audit has not yet
+//! > been completed; please take this into account when using this crate. The project-wide maturity
+//! > stage is tracked in one place:
 //! > [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 #![no_std]
