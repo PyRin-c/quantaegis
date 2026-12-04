@@ -11,7 +11,9 @@ Provides:
   (cross-family keyring verification), RFC 9935/9881/9909 PEM & DER codecs
 - Structured Exception Hierarchy rooted at ``QuantAegisError(ValueError)``
 
-WARNING: Stage 3 (pre-audit), not yet externally audited for production use.
+WARNING: pre-release software that has not been independently audited; do not use it to
+protect production data. The maturity stage is tracked in one place, SECURITY.md:
+https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status
 """
 
 from enum import Enum

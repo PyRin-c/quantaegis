@@ -7,8 +7,9 @@
 //! - Automatic secret zeroization wrappers ([`zeroize`], [`secret`]) that redact secrets in `Debug`.
 //! - Misuse-resistant [`kem::Kem`] and [`rng::CryptoRng`] trait abstractions.
 //!
-//! > **Warning**: Early-stage implementation (`Stage 1: experimental`). Not yet independently
-//! > audited for production use.
+//! > **Warning**: Pre-release software that has not been independently audited; do not use it to
+//! > protect production data. The project-wide maturity stage is tracked in one place:
+//! > [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -3,8 +3,8 @@
  *
  * Licensed under the Apache License, Version 2.0.
  *
- * WARNING: Pre-audit implementation (Stage 3: pre-audit).
- * Not yet independently audited by an external third party for production use.
+ * WARNING: Pre-release software that has not been independently audited; do not
+ * use it to protect production data. The maturity stage is tracked in SECURITY.md.
  */
 
 #ifndef QUANTAEGIS_FFI_H

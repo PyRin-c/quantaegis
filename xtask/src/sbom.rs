@@ -1,4 +1,4 @@
-//! Stage 3 supply-chain verification & reproducible `CycloneDX` 1.5 SBOM generator.
+//! Supply-chain verification & reproducible `CycloneDX` 1.5 SBOM generator.
 //!
 //! Invokes `cargo metadata --format-version 1 --locked`, verifies workspace supply-chain
 //! invariants without requiring external tooling, and emits a reproducible `CycloneDX` 1.5

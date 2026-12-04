@@ -3,9 +3,8 @@
 **/*.rs.bk
 
 # Lockfile policy:
-# Uncomment Cargo.lock once this workspace ships binary crates / pinned CI verification.
-# Pure library crates conventionally omit Cargo.lock.
-# Cargo.lock
+# Cargo.lock IS committed: the workspace ships binaries (cdylib / Python wheels / wasm), and
+# reproducible builds and the SBOM depend on pinned dependency versions.
 
 # Benchmarks, profiling, and coverage
 *.profraw

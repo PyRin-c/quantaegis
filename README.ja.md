@@ -8,9 +8,7 @@
 </p>
 
 > [!CAUTION]
-> **現在のステータス: `Stage 3: pre-audit` — 外部監査未実施 / 本番環境での利用不可**
->
-> Layer 1 コアプリミティブ（`quantaegis-core`・`quantaegis-sha3`・`quantaegis-ml-kem`・`quantaegis-ml-dsa`・`quantaegis-slh-dsa`）、Layer 2 商用移行レイヤー（`quantaegis-hybrid`・`quantaegis-sdk`）、Layer 3 多言語ランタイム（`quantaegis-ffi`・`quantaegis-python`・`quantaegis-wasm`）は、NIST FIPS 202/203/204/205 KAT 照合、Go `crypto/mlkem`・`crypto/mldsa` ライブ双方向相互運用、Layer 1 リリースアセンブリ除算命令ゼロ監査（**全 51,670 命令 / 除算 0 件**、5/5 `zeroize_*` DSE 耐性）、`dudect` 定数時間統計検定、Node.js WebAssembly / Python / C11 クロス検証、`deny.toml`、および再現性 CycloneDX 1.5 SBOM 生成（`xtask sbom`）をすべて通過しています。ただし**第三者による独立セキュリティ監査は未完了**のため、Stage 4（`audited`）到達までは本番機密データの保護に使用しないでください。詳細は [SECURITY.md](SECURITY.md) を参照してください。
+> **外部監査未実施 / 本番環境での利用不可。** QuantAegis はプレリリース版（`0.1.0-alpha.0`）であり、第三者による独立した監査を受けていません。現在の成熟度ステージと、各検証が CI で強制されているか手動実行かの区別は、[SECURITY.md](SECURITY.md#maturity--production-readiness-status) の1か所で管理しています。
 
 ## ビジョン
 
@@ -18,8 +16,8 @@
 
 1. **0からの仕様準拠コア実装（Layer 1）**
    NIST 標準（FIPS 202 / 203 / 204 / 205）を外部暗号ライブラリに頼らずゼロから実装し、`#![no_std]`・`#![forbid(unsafe_code)]`・**外部ランタイム依存ゼロ**を貫徹します。
-2. **商用グレードの暗号学的厳格性**
-   リリースアセンブリ除算命令ゼロ検証、DSE 耐性ゼロ化、`dudect` 定数時間統計検定、ファジング基盤、Go 標準ライブラリとの双方向ライブ相互運用を自動化しています。
+2. **暗号実装としての検証規律**
+   リリースアセンブリの除算命令検査（CI では x86_64）、秘密値の自動ゼロ化（`zeroize_*` ヘルパーが実際にゼロを書き込むかのコード生成検査を含む）、`dudect` 定数時間統計検定（手動実行）、ファジング基盤、Go 標準ライブラリとの双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
 3. **商用移行 SDK と多言語エコシステム展開（Layer 2 / Layer 3）**
    ハイブリッド暗号（CFRG X-Wing、IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`）、ポリシー強制・AEAD エンベロープ・RFC 9935/9881/9909 PEM/DER 鍵交換を Layer 2 に集約し、C ABI・Python（`quantaegis`）・WebAssembly（`@quantaegis/wasm`）へ展開しています。
 
@@ -70,14 +68,16 @@ flowchart TB
 
 | 標準規格 | アルゴリズム | 数学的基盤 | 用途 | ステータス |
 | :--- | :--- | :--- | :--- | :--- |
-| **FIPS 202** | SHA3-256 / 512, SHAKE128 / 256 | Keccak スポンジ構造 | ハッシュ / XOF 基盤 | `Stage 3: pre-audit` |
-| **FIPS 203** | **ML-KEM** (512 / 768 / 1024) | モジュール格子（MLWE） | 鍵カプセル化（KEM） | `Stage 3: pre-audit` |
-| **CFRG Draft** | **X-Wing** (`ML-KEM-768` + `X25519`) | 古典 ECDH + 格子暗号 | ハイブリッド KEM | `Stage 3: pre-audit` |
-| **FIPS 204** | **ML-DSA** (44 / 65 / 87) | モジュール格子 | デジタル署名 | `Stage 3: pre-audit` |
-| **FIPS 205** | **SLH-DSA** (`SHAKE-128/192/256 s/f`) | ステートレス・ハッシュ | 非格子バックアップ署名 | `Stage 3: pre-audit` |
-| **IETF LAMPS** | **`MLDSA65-Ed25519-SHA512`** | 格子 + Ed25519 | 複合ハイブリッド署名 | `Stage 3: pre-audit` |
-| **RFC 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OID | 標準鍵フォーマット交換 | `Stage 3: pre-audit` |
+| **FIPS 202** | SHA3-256 / 512, SHAKE128 / 256 | Keccak スポンジ構造 | ハッシュ / XOF 基盤 | 実装済み |
+| **FIPS 203** | **ML-KEM** (512 / 768 / 1024) | モジュール格子（MLWE） | 鍵カプセル化（KEM） | 実装済み |
+| **CFRG Draft** | **X-Wing** (`ML-KEM-768` + `X25519`) | 古典 ECDH + 格子暗号 | ハイブリッド KEM | 実装済み |
+| **FIPS 204** | **ML-DSA** (44 / 65 / 87) | モジュール格子 | デジタル署名 | 実装済み |
+| **FIPS 205** | **SLH-DSA** (`SHAKE-128/192/256 s/f`) | ステートレス・ハッシュ | 非格子バックアップ署名 | 実装済み |
+| **IETF LAMPS** | **`MLDSA65-Ed25519-SHA512`** | 格子 + Ed25519 | 複合ハイブリッド署名 | 実装済み |
+| **RFC 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OID | 標準鍵フォーマット交換 | 実装済み |
 | **FIPS 206 / HQC** | **FN-DSA**, **HQC** | NTRU格子 / 符号ベース | 軽量署名 / 非格子 KEM | 将来拡張 |
+
+実装済みのコンポーネントはすべて同じ成熟度ステージにあり、[SECURITY.md](SECURITY.md#maturity--production-readiness-status) で管理しています。
 
 ## ドキュメント・ポリシー
 
@@ -89,14 +89,17 @@ flowchart TB
 
 ## クイックスタート（Rust / C ABI / Python / WebAssembly）
 
-### Rust ワークスペース & 監査前検証ゲート
+### Rust ワークスペース & 検証ゲート
 ```bash
 cargo test --all-targets
 cargo test --release -- --ignored         # 30,000サイクル FIPS 203 累積テスト
-cargo run --release -p xtask -- asm-audit # Layer 1 リリースアセンブリ監査（除算 0 件）
+cargo run --release -p xtask -- asm-audit # Layer 1 リリースアセンブリ監査（除算命令とゼロ化ストア）
 cargo run --release -p xtask -- interop   # Go 標準ライブラリ ML-KEM / ML-DSA 双方向検証
 cargo run --release -p xtask -- sbom      # サプライチェーン検証 + CycloneDX 1.5 SBOM 生成
+cargo run --release -p xtask -- ct-check  # dudect タイミング検定（手動実行。CI には含まれない）
 ```
+
+署名処理はスタック上に大きな作業領域を使います。ML-DSA は公開行列 `A` をすべて展開し（ML-DSA-87 では多項式だけで 56 KiB、ほかに作業用ベクトル）、SLH-DSA の `Signature` は署名を値で保持します（SHAKE-256f で最大 49,856 バイト）。署名を行うスレッド（特に組込み環境、WebAssembly、ワーカースレッド）には十分なスタックを割り当て、SLH-DSA では呼び出し側のバッファに書き込む `sign_into` を優先してください。関数ごとのスタック使用量はまだ計測していません。
 
 ### C ABI ランタイム（`crates/quantaegis-ffi`）
 動的ライブラリ（`quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib`）および静的ライブラリをビルドし、C99/C11 ヘッダ [`crates/quantaegis-ffi/include/quantaegis.h`](crates/quantaegis-ffi/include/quantaegis.h) を提供します。
@@ -124,6 +127,8 @@ sig = MlDsa65.sign(sk, b"release-artifact", ctx=b"v1")
 MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 ```
 
+Python に返される秘密値（鍵、シード、共有鍵、復号した平文、PEM 文字列）は不変の `bytes` / `str` オブジェクトであり、ライブラリからはゼロ化できません。ネイティブ側は自身のコピーを消去するので、Python 側の秘密オブジェクトはできるだけ短い期間だけ保持してください。
+
 ### WebAssembly（`crates/quantaegis-wasm` + `wasm/`）
 外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（約 397 KiB）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
 ```bash
@@ -145,7 +150,7 @@ const recovered = qa.XWing.decaps(dk, ct);
 
 ## 開発環境
 
-* **言語**: Rust（目標 MSRV: Rust 1.85+ / Edition 2024。ローカル確認環境: Rust 1.93.1 / Go 1.27.4 / Node.js 24.14.0 / Python 3.15.2）
+* **言語**: Rust（MSRV: Rust 1.88+ / Edition 2024。`Cargo.toml` の `rust-version` で宣言。ローカル確認環境: Rust 1.93.1 / Go 1.27.4 / Node.js 24.14.0 / Python 3.15.2）
 
 ## ライセンス
 

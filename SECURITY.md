@@ -2,15 +2,12 @@
 
 ## Maturity & Production Readiness Status
 
+This section is the **single source of truth** for the project's maturity stage. The READMEs, crate-level rustdoc and the Python package docstring link here instead of restating the stage.
+
 > [!WARNING]
-> **Current Maturity Stage: Stage 3 (`pre-audit`) — NOT YET EXTERNALLY AUDITED / DO NOT USE IN PRODUCTION**
+> **Current Maturity Stage: Stage 1 (`experimental`), working towards Stage 2 (`hardened`) — NOT EXTERNALLY AUDITED / DO NOT USE IN PRODUCTION**
 >
-> All Layer 1 primitives (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`), Layer 2 commercial migration crates (`quantaegis-hybrid`, `quantaegis-sdk`), and Layer 3 runtimes (`quantaegis-ffi`, `quantaegis-python`, `quantaegis-wasm`) have completed pre-audit gates:
-> - **Specification Compliance**: NIST FIPS 202 / 203 (30,000-cycle Go/Python accumulated tests) / 204 (Go 1.27.4 `crypto/mldsa` KAT & 120 live signatures) / 205 (official NIST ACVP `SLH-DSA-SHAKE-128s` `tcId=11` + Python/OpenSSL ref `128f/192f/256f`), CFRG X-Wing, IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`, and RFC 9935 / 9881 / 9909 PEM/DER.
-> - **Hardening & Constant-Time Gates**: Release assembly audit across all 5 Layer 1 crates (**51,670 instructions / 0 hardware divisions**, 5/5 `zeroize_*` DSE-resistant), `dudect` Welch t-tests (`|t| < 4.5`), adversarial stress & `cargo-fuzz` targets.
-> - **Supply-Chain & SBOM**: `deny.toml` policy, reproducible CycloneDX 1.5 SBOM & Layer 1 zero-external-dependency gate (`xtask sbom`).
->
-> However, **no independent third-party cryptographic audit has been completed yet**; do not deploy to protect real production data until Stage 4 (`audited`) is reached.
+> The stage applies to every crate and binding in this repository at version `0.1.0-alpha.0`: Layer 1 (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`), Layer 2 (`quantaegis-hybrid`, `quantaegis-sdk`) and Layer 3 (`quantaegis-ffi`, `quantaegis-python`, `quantaegis-wasm`). The public API is not frozen and no independent third-party cryptographic audit has been performed. Do not use it to protect real production data until Stage 4 (`audited`) is reached.
 
 This project tracks maturity explicitly so commercial adopters always know what guarantees hold:
 
@@ -22,13 +19,28 @@ This project tracks maturity explicitly so commercial adopters always know what 
 | **Stage 3** | `pre-audit` | API frozen, traceability matrix complete, undergoing independent security audit | **No** |
 | **Stage 4** | `audited` | Independent cryptographic audit completed and all critical/high findings resolved | **Yes** (within documented threat model) |
 
+### Evidence for the Current Stage
+
+Each criterion lists what is actually enforced today. **CI** means a job in `.github/workflows/ci.yml` that fails the build; **manual** means a documented command that is not run automatically.
+
+| Stage | Criterion | Status | Evidence |
+| :--- | :--- | :--- | :--- |
+| 1 | From-scratch, specification-faithful implementation | Met | Layer 1 crates are `no_std`, `#![forbid(unsafe_code)]` and have zero external runtime dependencies (`xtask sbom`, CI job `hardening`). |
+| 1 | Known-answer tests | Partial | **ML-KEM**: accumulated test vectors whose digests were cross-checked against Go `crypto/mlkem` (ML-KEM-768/1024) and a Python reference (ML-KEM-512) — CI job `test` (the 10,000-cycle runs are `--ignored`, manual). **ML-DSA**: KATs cross-checked against Go `crypto/mldsa` — CI `test`. **SLH-DSA**: one official NIST ACVP vector (`SLH-DSA-SHAKE-128s` `KeyGen`, `tcId=11`); 128f/192f/256f expected values come from the project's own Python reference; s-variant signing is round-trip tested only. **X-Wing / `MLDSA65-Ed25519-SHA512`**: expected values reproduced by the project from Go primitives, not the drafts' published vectors. Ingesting the full NIST ACVP and Wycheproof vector sets is still open. |
+| 2 | Constant-time verification | Partial | No hardware division instructions in the Layer 1 release assembly for the CI host target, x86_64 (`xtask asm-audit`, CI `hardening`). Other targets are checked manually with `xtask asm-audit --target <triple>` (e.g. `wasm32-unknown-unknown`, `aarch64-unknown-linux-gnu`, `thumbv7em-none-eabihf`). `dudect` Welch t-tests (`xtask ct-check`, `QUANTAEGIS_CT_SAMPLES` samples per class, default 100,000; fails if either the full-sample or any percentile-cropped t-statistic exceeds 4.5) are manual only. `ctgrind` is not used. |
+| 2 | Zeroization verified | Partial | `xtask asm-audit` checks that the codegen of each `zeroize_*` helper in `quantaegis-core` contains a store of zero to memory (CI `hardening`, x86_64). It does not cover dead-store elimination after a helper is inlined into a caller. Secret intermediates in the SDK and the bindings are wiped by drop guards and `finally` blocks, which is covered by unit tests rather than machine-checked. |
+| 2 | Fuzzing | Partial | `cargo-fuzz` targets in `fuzz/` cover ML-KEM key/ciphertext parsing and decapsulation, the SDK PKCS#8/SPKI DER and PEM decoders, envelope header parsing and decryption, ML-DSA and SLH-DSA signature verification, and `MLDSA65-Ed25519-SHA512` verification — manual, not run in CI. |
+| 2 | Interoperability with independent implementations | Partial | Go standard library `crypto/mlkem` and `crypto/mldsa` (`xtask interop`, CI `hardening`). A missing Go toolchain always fails; a Go without `crypto/mldsa` is reported as `[SKIP]`, which fails only in strict mode (`--strict` or `QUANTAEGIS_INTEROP_STRICT=1`, not yet enabled in CI). No OpenSSL interoperability tests. |
+| 3 | API frozen, traceability matrix, independent audit underway | Not met | — |
+| 4 | Independent audit completed, critical/high findings resolved | Not met | — |
+
 ## Supported Versions
 
 Security patches will be issued according to the table below once releases begin:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.0-alpha.0` (Stage 3 `pre-audit`) | No (awaiting external cryptographic audit prior to `v1.0.0`) |
+| `0.1.0-alpha.0` (Stage 1 `experimental`) | No (awaiting external cryptographic audit prior to `v1.0.0`) |
 
 ## Reporting a Vulnerability
 

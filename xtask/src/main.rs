@@ -1,4 +1,4 @@
-//! Verification, hardening & Stage 3 pre-audit automation CLI (`cargo run --release -p xtask -- <cmd>`).
+//! Verification & hardening automation CLI (`cargo run --release -p xtask -- <cmd>`).
 //!
 //! Subcommands:
 //! - `asm-audit [--target <triple>]`: Audits release assembly of all Layer 1 primitives
