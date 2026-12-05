@@ -12,6 +12,8 @@ as defined in [RELEASING.md](RELEASING.md).
 ## [Unreleased]
 
 ### Added
+- Layer 1 `quantaegis-drbg` crate (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external dependencies): from-scratch NIST FIPS 180-4 `SHA-256`, FIPS 198-1 `HMAC-SHA-256`, SP 800-90A Rev. 1 `HMAC_DRBG(SHA-256)` with SP 800-90C 384-bit RBG2 initialization / `2^17`-bit reseed-budget enforcement, SP 800-90B Section 4.4 raw-noise RCT/APT health tests, and 723 official NIST ACVP vectors (`SHA2-256-1.0`, `HMAC-SHA2-256-2.0`, `hmacDRBG-SP800-90Ar1`).
+- FIPS 140-3 and DRBG error variants on `quantaegis_core::Error` (`SelfTestFailed`, `PairwiseConsistencyFailed`, `EntropyHealthCheckFailed`, `ModuleInErrorState`, `DrbgReseedRequired`, `DrbgInvalidRequest`, `NonApprovedService`).
 - Release and versioning policy in [RELEASING.md](RELEASING.md) and changelog tracking in `CHANGELOG.md`.
 - Automated lockstep version verification across `Cargo.toml`, `wasm/package.json`, `pyproject.toml`, and `v*` release tags.
 - Repository contribution governance in [CONTRIBUTING.md](CONTRIBUTING.md) (Trunk-Based branching, `<type>/<kebab-case>` naming, Conventional Commits 1.0.0, Squash-and-merge policy), `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/` (with private security advisory redirection), and `.github/CODEOWNERS`.

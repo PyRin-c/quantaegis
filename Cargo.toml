@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/quantaegis-core",
     "crates/quantaegis-sha3",
+    "crates/quantaegis-drbg",
     "crates/quantaegis-ml-kem",
     "crates/quantaegis-ml-dsa",
     "crates/quantaegis-slh-dsa",
@@ -16,6 +17,7 @@ members = [
 default-members = [
     "crates/quantaegis-core",
     "crates/quantaegis-sha3",
+    "crates/quantaegis-drbg",
     "crates/quantaegis-ml-kem",
     "crates/quantaegis-ml-dsa",
     "crates/quantaegis-slh-dsa",

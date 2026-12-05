@@ -359,6 +359,13 @@ name = "quantaegis-core"
 version = "0.1.0-alpha.0"
 
 [[package]]
+name = "quantaegis-drbg"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "quantaegis-core",
+]
+
+[[package]]
 name = "quantaegis-ffi"
 version = "0.1.0-alpha.0"
 dependencies = [

@@ -40,6 +40,20 @@ pub enum Error {
         /// Actual provided context length in bytes.
         actual: usize,
     },
+    /// A FIPS 140-3 pre-operational, conditional (CAST), or software integrity self-test failed.
+    SelfTestFailed,
+    /// A FIPS 140-3 pairwise consistency test (PCT) failed during key generation.
+    PairwiseConsistencyFailed,
+    /// An entropy source health check (e.g., SP 800-90B RCT/APT) failed.
+    EntropyHealthCheckFailed,
+    /// The cryptographic module is locked in its error state and refuses all cryptographic services.
+    ModuleInErrorState,
+    /// A DRBG instance reached its reseed interval or SP 800-90C output budget and must be reseeded.
+    DrbgReseedRequired,
+    /// A DRBG request violated SP 800-90A/90C bounds (e.g., insufficient entropy/nonce or excessive length).
+    DrbgInvalidRequest,
+    /// The requested operation is not an approved service in the active FIPS 140-3 mode.
+    NonApprovedService,
 }
 
 impl fmt::Display for Error {
@@ -61,6 +75,15 @@ impl fmt::Display for Error {
                     f,
                     "context string too long: at most {max} bytes allowed, got {actual}"
                 )
+            }
+            Self::SelfTestFailed => write!(f, "cryptographic self-test failed"),
+            Self::PairwiseConsistencyFailed => write!(f, "pairwise consistency test failed"),
+            Self::EntropyHealthCheckFailed => write!(f, "entropy source health check failed"),
+            Self::ModuleInErrorState => write!(f, "cryptographic module is in error state"),
+            Self::DrbgReseedRequired => write!(f, "DRBG reseed required before further output"),
+            Self::DrbgInvalidRequest => write!(f, "invalid DRBG request parameters"),
+            Self::NonApprovedService => {
+                write!(f, "service is not permitted in FIPS 140-3 approved mode")
             }
         }
     }

@@ -138,6 +138,7 @@ const ARM_CONDITION_CODES: &[&str] = &[
 /// Crates scanned for hardware division instructions, with the label printed on success.
 const DIVISION_AUDITED: &[(&str, &str)] = &[
     ("quantaegis-sha3", "division-free"),
+    ("quantaegis-drbg", "division-free"),
     ("quantaegis-ml-kem", "KyberSlash-free"),
     ("quantaegis-ml-dsa", "division-free"),
     ("quantaegis-slh-dsa", "division-free"),
@@ -402,6 +403,12 @@ fn expected_symbols(package: &str) -> Vec<Vec<String>> {
             path(&["keccak", "keccak_f1600"]),
             path(&["Sha3_256", "finalize"]),
             path(&["Shake256", "finalize_xof"]),
+        ],
+        "quantaegis-drbg" => vec![
+            path(&["sha256", "compress_block"]),
+            path(&["HmacSha256", "init_into"]),
+            path(&["HmacSha256", "try_finalize_into"]),
+            path(&["HmacDrbgSha256", "generate"]),
         ],
         "quantaegis-ml-kem" => hazmat(
             &["ml_kem_512", "ml_kem_768", "ml_kem_1024"],
