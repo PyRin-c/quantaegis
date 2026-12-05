@@ -4,13 +4,15 @@ Key generation needs bytes that are hard for an outsider to predict. On initiali
 
 ## How many HMAC calls produce 48 bytes of output?
 
-HMAC_DRBG(SHA-256) keeps a secret key K and a secret value V, each 32 bytes long. At initialization, it starts with K filled with zeros and V filled with `0x01` bytes, then updates both using seed material that includes entropy. The table shows a request for 48 bytes after initialization, with no additional input.
+HMAC_DRBG(SHA-256) keeps a secret key K and a secret value V, each 32 bytes long. At initialization, it starts with K filled with zeros and V filled with `0x01` bytes, then updates both using seed material that includes entropy. The table shows a request for 48 bytes after initialization, with no additional input or reseed.
 
 | Step | State calculation | What the caller gets |
 | --- | --- | --- |
 | 1 | `V₁ = HMAC(K, V)` | All 32 bytes of V₁ |
 | 2 | `V₂ = HMAC(K, V₁)` | The first 16 bytes of V₂ |
 | 3 | Update K and V using the final V₂ | The generator keeps the updated state for the next request |
+
+This request uses four HMAC calls in total. Two generate the output, one updates K, and one updates V.
 
 The second HMAC computation requires both the preceding output and the secret K. Predicting the rest of the sequence from the returned bytes alone is therefore difficult. [How HMAC works](hmac-mechanism.md)
 

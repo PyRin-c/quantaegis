@@ -14,7 +14,7 @@ Choose your interface: [Rust crates](rust.md) · [Python classes and exceptions]
 
 Key representations depend on the entry point. For example, Python's `MlKem768.keygen()` returns raw keys, while `Envelope.generate_keypair()` returns keys with algorithm-identifying headers. Use the matching reader when loading saved keys.
 
-Rust SDK and Python share QuantAegis-specific formats for `QAEN` v1 envelopes and Agile keys and signatures. C and JS/WASM work with the individual algorithms' raw keys, capsules and signatures. The standard key codecs cover the three non-hybrid families in the table. Python's ML-KEM and ML-DSA PKCS#8 encoders take a 64-byte or 32-byte seed respectively. The expanded private key returned by `keygen()` cannot be passed to these encoders.
+Rust SDK and Python share QuantAegis-specific formats for `QAEN` v1 envelopes and Agile keys and signatures. C and JS/WASM work with the individual algorithms' raw keys, KEM ciphertexts and signatures. The standard key codecs cover the three non-hybrid families in the table. Python's ML-KEM and ML-DSA PKCS#8 encoders take a 64-byte or 32-byte seed respectively. The expanded private key returned by `keygen()` cannot be passed to these encoders.
 
 | Operation | Available interfaces |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 ML-KEM is the key encapsulation mechanism defined in FIPS 203. The recipient generates an encapsulation key `ek` to share and a decapsulation key `dk` to keep private. The sender encapsulates with `ek`, sends the resulting ciphertext `ct`, and keeps the shared secret. The recipient decapsulates `ct` with `dk` to obtain the same 32-byte shared secret. The scheme's security rests on the difficulty of recovering a secret from noisy equations over a lattice.
 
-[How ML-KEM produces the same shared secret on both sides](ml-kem-mechanism.md)
+How it works · [ML-KEM key and ciphertext flow](ml-kem-mechanism.md)
 
 | Parameter set | Public key (bytes) | Ciphertext (bytes) | Python class |
 | --- | ---: | ---: | --- |

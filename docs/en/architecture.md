@@ -8,8 +8,8 @@ The primitive layer uses types to distinguish keys and signatures, and provides 
 
 | Order | Stored content |
 | --- | --- |
-| Fixed header (10 bytes) | Magic `QAEN`, version, KEM ID, AEAD ID, KEM encapsulation length |
-| Variable-length header | KEM encapsulation |
+| Fixed header (10 bytes) | Magic `QAEN`, version, KEM ID, AEAD ID, KEM ciphertext length |
+| Variable-length header | KEM ciphertext |
 | Message | AEAD ciphertext and 16-byte authentication tag |
 
 1. The sender's `seal` performs encapsulation each time, then feeds the header and shared secret into SHAKE256 with a purpose-specific label to derive a 32-byte AEAD key and 12-byte nonce.

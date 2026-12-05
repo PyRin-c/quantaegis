@@ -2,7 +2,7 @@
 
 During a transition, you may want verification to require both ML-DSA-65 and Ed25519. RFC 10073 defines composite signatures for this purpose. QuantAegis supports the `MLDSA65-Ed25519-SHA512` combination.
 
-[How the composite scheme binds ML-DSA and Ed25519](composite-mechanism.md)
+How it works · [composite signatures bind two algorithms](composite-mechanism.md)
 
 The signing inputs are the message, the context, and the composite private key. The signer binds the SHA-512 hash of the message to a scheme-specific label and the context, then signs with both algorithms. The result is a 3,373-byte composite signature. The verifier uses the two corresponding public key components and accepts the signature only if both component signatures are valid.
 
