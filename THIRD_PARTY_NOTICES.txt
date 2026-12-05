@@ -2,8 +2,9 @@ QuantAegis - Third-Party Software Notices
 =========================================
 
 QuantAegis itself is licensed under the Apache License, Version 2.0 (see LICENSE).
-Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-ml-kem,
-quantaegis-ml-dsa, quantaegis-slh-dsa) have ZERO third-party runtime dependencies.
+Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-drbg,
+quantaegis-ml-kem, quantaegis-ml-dsa, quantaegis-slh-dsa) and FIPS module crates
+(quantaegis-fips, quantaegis-fips-cdylib) have ZERO third-party runtime dependencies.
 
 Layer 2/3 crates and compiled Python wheels incorporate the following open-source
 Rust crates from crates.io (generated deterministically by `xtask sbom`):

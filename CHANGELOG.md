@@ -11,6 +11,12 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+---
+
+## [0.1.0] — 2026-12-05
+
+> **Pre-`1.0.0` notice**: An independent third-party cryptographic audit has not yet been completed; please take this into account before deploying in production. See [SECURITY.md](SECURITY.md#maturity--production-readiness-status) for the current maturity stage and verification evidence.
+
 ### Added
 - A bilingual ML-KEM sequence diagram showing key generation, encapsulation, and decapsulation alongside the public key and ciphertext in transit and the shared secret held by each party.
 - Bilingual diagrams for the other eleven algorithm explanations show how keys, signatures, authentication tags, digests, and pseudorandom bytes are computed.
@@ -31,6 +37,7 @@ as defined in [RELEASING.md](RELEASING.md).
 - Clarified the bilingual guides' worked examples for GCM counters, Poly1305 block encoding, and HMAC_DRBG state updates, and linked the corresponding standards and verification evidence.
 - Consolidated CI macOS jobs (Rust tests, C11 smoke, Python 3.12 & 3.14t) from 4 concurrent `macos-latest` (`macos-26`) VMs onto 1 pinned `macos-15` Apple Silicon VM, pinned `release.yml` macOS arm64 builds to `macos-15`, and added docs/assets `paths-ignore` to eliminate macOS runner queue timeouts.
 - Optimized CI runner footprint from 19 VMs to 9 VMs (`lint`, `msrv`, `ubuntu-test`, `python-ubuntu`, `windows`, `macos`, `wasm`, `hardening`, `fuzz-smoke`) while preserving 100% test and static-analysis coverage: isolated Python venvs with explicit wheel tag, `_native`/stub, release C ABI (`QUANTAEGIS_C_ABI_PROFILE=release`), and post-`_native`/`cffi` free-threaded GIL assertions; fast `--release` Thin LTO smoke tests on PR/push Windows & macOS runs with mandatory 3-OS full `--release -- --ignored` KATs on release (`full_native_kats: true`); `main`-only `rust-cache` writes; explicit `timeout-minutes` across all workflow jobs; and queued concurrency (`queue: max`) plus audit provenance logging in `nightly-security.yml`.
+- Updated release packaging and governance for `0.1.0`: lockstep version bump across workspace crates, `wasm/package.json`, `pyproject.toml`, `Cargo.lock`, and `fuzz/Cargo.lock`; automated CI/release lockstep verification of internal workspace crate dependencies (including target-specific and renamed entries); production PyPI publishing restricted strictly to `v*` tag pushes; both `SHA256SUMS.txt` and `SHA3-256SUMS.txt` verified before SLSA provenance attestation; GitHub Releases now attaches verified wheels and `sdist` alongside CycloneDX 1.5 SBOMs, third-party notices, and checksums; and `SECURITY.md` focuses vulnerability reporting on GitHub Private Vulnerability Reporting.
 
 ### Security
 - Wrapped transient RNG seed, signing randomness, and composite Ed25519/ML-DSA seed buffers in `SecretBytes` drop guards across `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`, and `quantaegis-hybrid`, ensuring `Drop` invokes zeroization on early `?` error returns (such as partial or multi-call RNG failures), deferring composite Ed25519 seed extraction until after ML-DSA signing succeeds, and validating `ML-DSA` context length prior to drawing signing randomness.
@@ -38,7 +45,7 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ---
 
-## [0.1.0a0] — Unreleased (`0.1.0-alpha.0`)
+## [0.1.0a0] — 2026-12-05 (`0.1.0-alpha.0`)
 
 > **Pre-release notice**: An independent third-party cryptographic audit has not yet been completed; please take this into account before deploying in production. See [SECURITY.md](SECURITY.md#maturity--production-readiness-status) for the current verification evidence.
 
@@ -63,5 +70,6 @@ as defined in [RELEASING.md](RELEASING.md).
   - Strict Go 1.27.4 stdlib interoperability checks (`xtask interop --strict`).
   - Zero ignored `RUSTSEC` advisories (`deny.toml`), verbatim `THIRD_PARTY_NOTICES.txt` (52 crates), and per-artifact CycloneDX 1.5 SBOM + `SHA256SUMS.txt` / `SHA3-256SUMS.txt` generation in `.github/workflows/release.yml`.
 
-[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/main...HEAD
+[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0a0...v0.1.0
 [0.1.0a0]: https://github.com/PyRin-c/quantaegis/releases/tag/v0.1.0a0

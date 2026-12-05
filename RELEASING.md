@@ -16,8 +16,7 @@ QuantAegis follows **Semantic Versioning 2.0.0** (SemVer) for Rust / WebAssembly
 
 | Maturity Stage | Rust / npm (SemVer) | Python / PyPI (PEP 440) | Git Tag | API & Compatibility Guarantee |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage 1–2** (`experimental` → `hardened`) | `0.1.0-alpha.N`, `0.x.0-alpha.N` | `0.1.0aN`, `0.x.0aN` | `v0.1.0aN` | Active iteration; breaking API changes possible between releases (documented in [CHANGELOG.md](CHANGELOG.md)). |
-| **Stage 2** (`hardened`, evaluation) | `0.x.0-beta.N`, `0.x.y` | `0.x.0bN`, `0.x.y` | `v0.x.0bN`, `v0.x.y` | Hardened pre-`1.0.0` releases; breaking changes only on `0.x` minor bumps with migration notes. |
+| **Stage 1–2** (`experimental` → `hardened`, pre-`1.0.0`) | `0.x.y`, `0.x.0-alpha.N`, `0.x.0-beta.N` | `0.x.y`, `0.x.0aN`, `0.x.0bN` | `v0.x.y`, `v0.x.0aN`, `v0.x.0bN` | Pre-`1.0.0` evaluation releases while Stage 2 hardening progresses (verified status tracked in [SECURITY.md](SECURITY.md#maturity--production-readiness-status)); breaking changes may occur on `0.x` minor bumps with migration notes in [CHANGELOG.md](CHANGELOG.md). |
 | **Stage 3** (`pre-audit`) | `0.x.0-rc.N` / `1.0.0-rc.N` | `0.x.0rcN` / `1.0.0rcN` | `v1.0.0rcN` | Public API frozen; undergoing external security audit; only audit/bug fixes accepted. |
 | **Stage 4** (`audited`) | `1.0.0`+ | `1.0.0`+ | `v1.0.0` | External cryptographic audit completed. Strict SemVer guarantees and security-patch backport policy begin. |
 
@@ -40,7 +39,7 @@ All language manifests share a **single lockstep version** per release so that e
 
 ### Automated Verification
 - Both [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically verify that:
-  1. `Cargo.toml` and `wasm/package.json` declare the exact same SemVer string (`X.Y.Z` or `X.Y.Z-{alpha,beta,rc}.N`).
+  1. `Cargo.toml`, every internal `quantaegis-*` dependency version in `crates/*/Cargo.toml`, and `wasm/package.json` declare the exact same SemVer string (`X.Y.Z` or `X.Y.Z-{alpha,beta,rc}.N`).
   2. `pyproject.toml` declares the exact PEP 440 equivalent (`X.Y.Z`, `X.Y.ZaN`, `X.Y.ZbN`, or `X.Y.ZrcN`).
   3. On `v*` tag pushes, the tag version matches `pyproject.toml` verbatim.
 
@@ -81,7 +80,7 @@ Every release MUST pass through all three gates in order.
 > **PyPI / TestPyPI Version Immutability**: Neither PyPI nor TestPyPI allows re-uploading a version string once published (even after deletion). If a post-upload issue occurs, bump to a new version (e.g., `0.1.0a1` or `0.1.0a0.post1`) before retrying.
 
 ### Pre-Release Checklist
-1. Update versions in lockstep across `Cargo.toml`, `wasm/package.json`, and `pyproject.toml`.
+1. Update versions in lockstep across `Cargo.toml`, internal `quantaegis-*` dependency versions in `crates/*/Cargo.toml`, `wasm/package.json`, and `pyproject.toml`, then refresh both `Cargo.lock` and `fuzz/Cargo.lock` (so `--locked` CI and fuzz checks stay in sync).
 2. Update [CHANGELOG.md](CHANGELOG.md) (move items from `[Unreleased]` under the new version heading with release date).
 3. Regenerate and verify third-party notices & workspace SBOM:
    ```bash
@@ -100,9 +99,9 @@ Trigger **Release** (`release.yml`) via GitHub Actions `workflow_dispatch` on `m
 ### Gate 2 — TestPyPI Trial Publish (`publish_target=testpypi`)
 Trigger **Release** (`release.yml`) via `workflow_dispatch` on `main` with `publish_target = testpypi`:
 - Publishes all verified wheels + `sdist` to TestPyPI via OIDC (`testpypi` GitHub Environment).
-- Verify installation in a clean virtual environment:
+- Verify installation in a clean virtual environment (add `--pre` only when testing an `a` / `b` / `rc` pre-release):
   ```bash
-  python -m venv .venv-testpypi && .venv-testpypi/bin/python -m pip install -i https://test.pypi.org/simple/ --pre "quantaegis==<version>"
+  python -m venv .venv-testpypi && .venv-testpypi/bin/python -m pip install -i https://test.pypi.org/simple/ "quantaegis==<version>"
   .venv-testpypi/bin/python -c "import quantaegis as qa; ek, dk = qa.MlKem768.keygen(); ct, ss1 = qa.MlKem768.encaps(ek); ss2 = qa.MlKem768.decaps(dk, ct); assert ss1 == ss2; print('OK', qa.__version__)"
   ```
 

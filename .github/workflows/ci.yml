@@ -57,12 +57,13 @@ jobs:
           targets: wasm32-unknown-unknown,thumbv7em-none-eabihf
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
-      - name: Verify lockstep versions across Cargo.toml, wasm/package.json, and pyproject.toml
+      - name: Verify lockstep versions across Cargo.toml, workspace crates, wasm/package.json, and pyproject.toml
         run: |
           python3 - <<'PY'
-          import json, re, tomllib
+          import json, pathlib, re, tomllib
           with open("Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+              cargo_root = tomllib.load(f)
+          cargo_ver = cargo_root["workspace"]["package"]["version"]
           with open("wasm/package.json", "r", encoding="utf-8") as f:
               wasm_ver = json.load(f)["version"]
           with open("pyproject.toml", "rb") as f:
@@ -75,6 +76,24 @@ jobs:
           assert py_ver == expected_py, (
               f"pyproject.toml ({py_ver}) != expected PEP 440 ({expected_py}) from Cargo.toml ({cargo_ver})"
           )
+          for member in cargo_root["workspace"]["members"]:
+              manifest = pathlib.Path(member) / "Cargo.toml"
+              with manifest.open("rb") as f:
+                  pkg_toml = tomllib.load(f)
+              dep_tables = [pkg_toml.get(s, {}) for s in ("dependencies", "dev-dependencies", "build-dependencies")]
+              for target_cfg in pkg_toml.get("target", {}).values():
+                  if isinstance(target_cfg, dict):
+                      dep_tables.extend(
+                          target_cfg.get(s, {}) for s in ("dependencies", "dev-dependencies", "build-dependencies")
+                      )
+              for table in dep_tables:
+                  for dep_name, dep_spec in table.items():
+                      if isinstance(dep_spec, dict) and "version" in dep_spec:
+                          pkg_name = dep_spec.get("package", dep_name)
+                          if pkg_name.startswith("quantaegis-"):
+                              assert dep_spec["version"] == cargo_ver, (
+                                  f"{manifest} dependency {dep_name} ({pkg_name}) version ({dep_spec['version']}) != {cargo_ver}"
+                              )
           print(f"Verified lockstep versions: SemVer={cargo_ver}, PEP440={py_ver}")
           PY
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2

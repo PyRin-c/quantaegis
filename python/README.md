@@ -6,20 +6,18 @@ Pure-Rust **Post-Quantum Cryptography (PQC)** toolkit and crypto-agility migrati
 
 [User Guide (EN)](https://pyrin-c.github.io/quantaegis/en/) · [Python API Guide (EN)](https://pyrin-c.github.io/quantaegis/en/python.html) · [日本語ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [GitHub](https://github.com/PyRin-c/quantaegis) · [Security Policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md) · [Changelog](https://github.com/PyRin-c/quantaegis/blob/main/CHANGELOG.md)
 
-> **Pre-release notice:** QuantAegis is currently pre-`1.0.0` (`0.x`). An independent third-party cryptographic audit has not yet been completed; please take this into account when evaluating or deploying pre-`1.0.0` releases. Current maturity status and verification evidence are tracked in [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
+> **Pre-`1.0.0` notice:** QuantAegis is currently pre-`1.0.0` (`0.x`). An independent third-party cryptographic audit has not yet been completed; please take this into account when evaluating or deploying pre-`1.0.0` releases. Current maturity status and verification evidence are tracked in [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 ## Installation
 
-While QuantAegis is in pre-release (`0.x` alpha/beta/rc), opt in with `--pre`:
-
 ```bash
-pip install --pre quantaegis
+pip install quantaegis
 ```
 
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add --prerelease=allow quantaegis
+uv add quantaegis
 ```
 
 ### Pre-built Wheel Coverage
@@ -114,7 +112,7 @@ assert algorithm == "ML-KEM-768" and decoded_ek == ek
 
 ## Security & Memory Hygiene Notes
 
-- **Verified Core & Layered Architecture:** Layer 1 core primitives (`SHA-3`/`SHAKE`, `ML-KEM`, `ML-DSA`, and `SLH-DSA`) are implemented in pure Rust with `#![no_std]`, `#![forbid(unsafe_code)]`, zero external runtime dependencies, and a 4-target release assembly audit (`x86_64`, `aarch64`, `wasm32`, `thumbv7em`). Layer 2 builds hybrid schemes (`XWing`, `MlDsa65Ed25519`) and crypto-agile `Envelope` encryption on top of Layer 1. Verification across Layers 1–2 includes 5,776 official NIST ACVP, Wycheproof v1, X-Wing (`draft-11`), and RFC 10073 vectors plus bidirectional Go standard library interoperability checks for ML-KEM and ML-DSA. See [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage) for full verification scope.
+- **Verified Core & Layered Architecture:** Layer 1 core primitives (`SHA-3`/`SHAKE`, `ML-KEM`, `ML-DSA`, and `SLH-DSA`) are implemented in pure Rust with `#![no_std]`, `#![forbid(unsafe_code)]`, zero external runtime dependencies, and a 4-target release assembly audit (`x86_64`, `aarch64`, `wasm32`, `thumbv7em`). Layer 2 builds hybrid schemes (`XWing`, `MlDsa65Ed25519`) and crypto-agile `Envelope` encryption on top of Layer 1. Verification across the repository includes 6,499 official NIST ACVP (FIPS 180-4/198-1/202/203/204/205 & SP 800-90A), Wycheproof v1, X-Wing (`draft-11`), and RFC 10073 vectors plus bidirectional Go standard library interoperability checks for ML-KEM and ML-DSA. See [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage) for full verification scope.
 - **Python Secret Lifetime:** The native Rust layer zeroizes its own copies of secret material on every exit path, including errors. However, secret values held in Python `bytes` or `str` objects (secret keys, seeds, shared secrets, decrypted plaintexts, private-key PEM text) are immutable and owned by the Python allocator, so the library cannot zeroize them. Keep their lifetime short and avoid logging or unnecessary copies.
 - **Policy Defaults:** `SecurityPolicy.CRYPTREC_CATEGORY3_PLUS` is the default for SDK key generation, decryption, and key decoding (excluding Category 1/2 algorithms such as `ml-kem-512` and `ml-dsa-44` unless an explicit `policy` is passed).
 - **Hazardous APIs:** Deterministic caller-randomness (`*_derand`) functions for KAT verification are isolated in `quantaegis.hazmat` and should not be used in production code.

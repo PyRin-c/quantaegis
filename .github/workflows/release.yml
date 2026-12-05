@@ -13,7 +13,6 @@ on:
         options:
           - none
           - testpypi
-          - pypi
 
 permissions:
   contents: read
@@ -405,12 +404,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - name: Verify lockstep versions across Cargo.toml, wasm/package.json, pyproject.toml (and v* tag)
+      - name: Verify lockstep versions across Cargo.toml, workspace crates, wasm/package.json, pyproject.toml (and v* tag)
         run: |
           python - <<'PY'
-          import json, os, re, tomllib
+          import json, os, pathlib, re, tomllib
           with open("Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+              cargo_root = tomllib.load(f)
+          cargo_ver = cargo_root["workspace"]["package"]["version"]
           with open("wasm/package.json", "r", encoding="utf-8") as f:
               wasm_ver = json.load(f)["version"]
           with open("pyproject.toml", "rb") as f:
@@ -423,6 +423,24 @@ jobs:
           assert py_ver == expected_py, (
               f"pyproject.toml ({py_ver}) != expected PEP 440 ({expected_py}) from Cargo.toml ({cargo_ver})"
           )
+          for member in cargo_root["workspace"]["members"]:
+              manifest = pathlib.Path(member) / "Cargo.toml"
+              with manifest.open("rb") as f:
+                  pkg_toml = tomllib.load(f)
+              dep_tables = [pkg_toml.get(s, {}) for s in ("dependencies", "dev-dependencies", "build-dependencies")]
+              for target_cfg in pkg_toml.get("target", {}).values():
+                  if isinstance(target_cfg, dict):
+                      dep_tables.extend(
+                          target_cfg.get(s, {}) for s in ("dependencies", "dev-dependencies", "build-dependencies")
+                      )
+              for table in dep_tables:
+                  for dep_name, dep_spec in table.items():
+                      if isinstance(dep_spec, dict) and "version" in dep_spec:
+                          pkg_name = dep_spec.get("package", dep_name)
+                          if pkg_name.startswith("quantaegis-"):
+                              assert dep_spec["version"] == cargo_ver, (
+                                  f"{manifest} dependency {dep_name} ({pkg_name}) version ({dep_spec['version']}) != {cargo_ver}"
+                              )
           print(f"Verified lockstep versions: SemVer={cargo_ver}, PEP440={py_ver}")
           if os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF", "").startswith("refs/tags/v"):
               tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
@@ -483,6 +501,25 @@ jobs:
           twine check --strict dist/*
           cargo run --locked --release -p xtask -- sbom --release-dir dist --release-out sbom
           (cd dist && sha256sum -c ../sbom/SHA256SUMS.txt)
+          python - <<'PY'
+          import hashlib, pathlib
+          sums_path = pathlib.Path("sbom/SHA3-256SUMS.txt")
+          dist_dir = pathlib.Path("dist")
+          lines = [line.strip() for line in sums_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+          assert lines, "SHA3-256SUMS.txt is empty"
+          checked = set()
+          for line in lines:
+              expected, filename = line.split(None, 1)
+              filename = filename.lstrip("*")
+              artifact = dist_dir / filename
+              assert artifact.is_file(), f"Missing artifact listed in SHA3-256SUMS.txt: {filename}"
+              actual = hashlib.sha3_256(artifact.read_bytes()).hexdigest()
+              assert actual == expected, f"SHA3-256 mismatch for {filename}: {actual} != {expected}"
+              checked.add(filename)
+          dist_files = {p.name for p in dist_dir.iterdir() if p.is_file()}
+          assert checked == dist_files, f"SHA3-256SUMS.txt file set mismatch: {checked ^ dist_files}"
+          print(f"Verified SHA3-256SUMS.txt for all {len(checked)} distributions.")
+          PY
           ls -lh sbom/ sbom/artifacts/ | head -n 45
           cat sbom/SHA256SUMS.txt
       - name: Generate SLSA Build Provenance Attestations
@@ -528,14 +565,12 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 7B. Publish to PyPI (OIDC Trusted Publishing + PEP 740 Attestations)
-  #     Guarded strictly on push of a v* tag OR explicit workflow_dispatch='pypi' (H-1).
+  #     Guarded strictly on push of a v* tag (never manual workflow_dispatch) (H-1).
   # ---------------------------------------------------------------------------
   publish-pypi:
     name: Publish to PyPI (OIDC + PEP 740)
     needs: [verify-distributions]
-    if: >
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -554,11 +589,11 @@ jobs:
           packages-dir: bundle/dist/
 
   # ---------------------------------------------------------------------------
-  # 8. Attach SBOM, Third-Party Notices & SHA-256 Checksums to GitHub Release
+  # 8. Attach Wheels, sdist, SBOM, Third-Party Notices & Checksums to GitHub Release
   #    Guarded strictly on push of a v* tag (never manual workflow_dispatch) (H-1).
   # ---------------------------------------------------------------------------
   github-release:
-    name: Create GitHub Release with SBOM & Checksums
+    name: Create GitHub Release with Wheels, sdist, SBOM & Checksums
     needs: [publish-pypi]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -576,6 +611,8 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') || contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
           files: |
+            bundle/dist/*.whl
+            bundle/dist/*.tar.gz
             bundle/sbom/quantaegis-workspace.cdx.json
             bundle/sbom/quantaegis-release-artifacts.cdx.json
             bundle/sbom/artifacts/*.cdx.json

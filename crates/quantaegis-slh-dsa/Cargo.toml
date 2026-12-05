@@ -14,8 +14,8 @@ std = ["quantaegis-core/std", "quantaegis-sha3/std"]
 hazmat = []
 
 [dependencies]
-quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core" }
-quantaegis-sha3 = { version = "0.1.0-alpha.0", path = "../quantaegis-sha3" }
+quantaegis-core = { version = "0.1.0", path = "../quantaegis-core" }
+quantaegis-sha3 = { version = "0.1.0", path = "../quantaegis-sha3" }
 
 [dev-dependencies]
 quantaegis-slh-dsa = { path = ".", features = ["hazmat"] }

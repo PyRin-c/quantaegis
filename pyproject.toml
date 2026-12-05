@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "quantaegis"
-version = "0.1.0a0"
+version = "0.1.0"
 description = "QuantAegis — Pure-Rust Post-Quantum Cryptography Toolkit (FIPS 202/203/204/205, X-Wing, Composite Signatures, RFC 9935/9881/9909) for Python."
 readme = "python/README.md"
 requires-python = ">=3.10"
@@ -26,7 +26,7 @@ keywords = [
     "rust",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: MacOS",

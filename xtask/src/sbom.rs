@@ -615,11 +615,13 @@ fn build_third_party_notices(pkg_list: &[PkgInfo]) -> Result<(String, usize, usi
     notices.push_str(
         "QuantAegis itself is licensed under the Apache License, Version 2.0 (see LICENSE).\n",
     );
+    notices
+        .push_str("Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-drbg,\n");
     notices.push_str(
-        "Layer 1 core primitives (quantaegis-core, quantaegis-sha3, quantaegis-ml-kem,\n",
+        "quantaegis-ml-kem, quantaegis-ml-dsa, quantaegis-slh-dsa) and FIPS module crates\n",
     );
     notices.push_str(
-        "quantaegis-ml-dsa, quantaegis-slh-dsa) have ZERO third-party runtime dependencies.\n\n",
+        "(quantaegis-fips, quantaegis-fips-cdylib) have ZERO third-party runtime dependencies.\n\n",
     );
     notices.push_str(
         "Layer 2/3 crates and compiled Python wheels incorporate the following open-source\n",

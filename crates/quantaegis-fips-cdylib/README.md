@@ -1,6 +1,6 @@
 # `quantaegis-fips-cdylib` (`libquantaegis_fips.so`)
 
-Linux `x86_64` LP64 GNU FIPS 140-3 Level 1 cryptographic module shared-library boundary wrapping [`quantaegis-fips`](../quantaegis-fips/README.md).
+Linux `x86_64` LP64 GNU FIPS 140-3 Level 1 cryptographic module shared-library boundary wrapping [`quantaegis-fips`](../quantaegis-fips/src/lib.rs).
 
 > **Certification Status Notice:** This crate implements the Phase 3 engineering cryptographic boundary (ELF64 integrity sealing/verification, Linux `AF_ALG` IG D.U Case 4 parent RBGC adapter, dual `MADV_WIPEONFORK` + PID pre-lock fork guard, `-Wl,-z,nodelete` process-lifetime residency, and the 26-symbol C11 ABI). It is **not** CMVP-validated until Phase 4 CST lab testing, pinned-OE on-target acceptance probes, and ACVTS/CMVP certification complete.
 

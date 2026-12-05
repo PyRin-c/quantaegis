@@ -77,4 +77,4 @@ python docs/examples/import_recipient_key.py
 
 この例は公開鍵を交換する手順です。秘密鍵の移行や、ML-DSA・SLH-DSA のコーデックを選ぶときは、[対応方式と鍵形式の注意点](api.md)を確認してください。
 
-この版はプレリリースです。公開 API の成熟度、独立監査、検証の範囲は[セキュリティ方針](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)で確認できます。
+この版は 1.0 未満の評価版です。公開 API の成熟度、独立監査、検証の範囲は[セキュリティ方針](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)で確認できます。

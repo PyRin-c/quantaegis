@@ -7,7 +7,7 @@ This section is the **single source of truth** for the project's maturity stage.
 > [!NOTE]
 > **Current Maturity Stage: Stage 1 (`experimental`), working towards Stage 2 (`hardened`) — External Audit Not Yet Completed**
 >
-> The stage applies to every crate and binding in this repository at version `0.1.0-alpha.0` (`0.1.0a0` on PyPI): Layer 1 (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-drbg`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`), Layer 2 (`quantaegis-hybrid`, `quantaegis-sdk`), FIPS boundary crates (`quantaegis-fips`, `quantaegis-fips-cdylib`), and Layer 3 (`quantaegis-ffi`, `quantaegis-python`, `quantaegis-wasm`). All Stage 1 (`experimental`) criteria are met — including official NIST ACVP (FIPS 180-4/198-1/202/203/204/205 & SP 800-90A), C2SP Wycheproof v1, X-Wing (`draft-connolly-cfrg-xwing-kem-11`), and IETF LAMPS Composite (`RFC 10073`) known-answer tests — while Stage 2 (`hardened`) criteria remain in progress (see the evidence table below). Releases remain below `1.0.0` until an independent third-party cryptographic audit is completed (Stage 4); please keep in mind that the external audit is not yet complete and public APIs are not yet frozen when evaluating or using this software. See [RELEASING.md](RELEASING.md) for the versioning and release policy.
+> The stage applies to every crate and binding in this repository at version `0.1.0` (`0.1.0` on PyPI): Layer 1 (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-drbg`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`), Layer 2 (`quantaegis-hybrid`, `quantaegis-sdk`), FIPS boundary crates (`quantaegis-fips`, `quantaegis-fips-cdylib`), and Layer 3 (`quantaegis-ffi`, `quantaegis-python`, `quantaegis-wasm`). All Stage 1 (`experimental`) criteria are met — including official NIST ACVP (FIPS 180-4/198-1/202/203/204/205 & SP 800-90A), C2SP Wycheproof v1, X-Wing (`draft-connolly-cfrg-xwing-kem-11`), and IETF LAMPS Composite (`RFC 10073`) known-answer tests — while Stage 2 (`hardened`) criteria remain in progress (see the evidence table below). Releases remain below `1.0.0` until an independent third-party cryptographic audit is completed (Stage 4); please keep in mind that the external audit is not yet complete and public APIs are not yet frozen when evaluating or using this software. See [RELEASING.md](RELEASING.md) for the versioning and release policy.
 
 This project tracks maturity explicitly so adopters always know what guarantees hold:
 
@@ -44,19 +44,20 @@ QuantAegis strictly separates engineering verification from formal NIST certific
 
 ## Supported Versions
 
-Security patches will be issued according to the table below once releases begin:
+Security patches are issued on a best-effort basis for pre-`1.0.0` releases; formal security-patch backport guarantees begin at `1.0.0` (Stage 4):
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.0-alpha.0` (Stage 1 `experimental`) | No (awaiting external cryptographic audit prior to `v1.0.0`) |
+| `0.1.x` (Stage 1 `experimental` → Stage 2 `hardened`) | Best-effort fixes on `main` / next `0.x` release (awaiting external cryptographic audit prior to `v1.0.0`) |
+| `0.1.0-alpha.0` (`0.1.0a0`) | No (superseded by `0.1.0`) |
 
 ## Reporting a Vulnerability
 
 **Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
 
-Once this repository is hosted publicly:
-1. Use **GitHub Private Vulnerability Reporting (Security Advisories)** on this repository to submit findings privately.
-2. If you require encrypted communication, maintainers will publish a dedicated security contact email and PGP key prior to the first tagged pre-release (`v0.1.0`).
+1. Use [GitHub Private Vulnerability Reporting (Security Advisories)](https://github.com/PyRin-c/quantaegis/security/advisories/new) to submit findings privately and coordinate fixes in a private GitHub thread.
+2. For non-security bugs, build issues, or general questions, use public [GitHub Issues](https://github.com/PyRin-c/quantaegis/issues).
+3. As the project grows (for example, ahead of `1.0.0`), maintainers may additionally establish a dedicated security contact email, mailing list, and PGP key.
 
 ### What to Include in a Report
 
@@ -65,7 +66,7 @@ Once this repository is hosted publicly:
 * Minimal proof-of-concept (PoC), failing test vector, or reproduction steps
 * Suggested mitigation or patch, if available
 
-### Response Targets (Once Publicly Released)
+### Response Targets
 
 * **Acknowledgement**: Within 48 hours
 * **Initial Triage & Severity Assessment**: Within 5 business days

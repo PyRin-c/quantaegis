@@ -10,7 +10,7 @@
 [日本語利用ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [English guide](https://pyrin-c.github.io/quantaegis/en/) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html) · [Web 版のビルド手順](docs/README.md)
 
 > [!NOTE]
-> **プレリリース版（`0.1.0-alpha.0`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
+> **プレ `1.0.0` 版（`0.1.0`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
 
 ## QuantAegis を選ぶ理由
 
@@ -24,9 +24,9 @@
 各国政府機関（米国 NSA / CISA / ONCD、NIST IR 8547、日本 CRYPTREC）および世界の大手テック企業が RSA・楕円曲線暗号（ECC）からの移行加速を打ち出す中、**QuantAegis** は **Rust によるゼロからの仕様準拠実装と商用暗号ツールキットの使い勝手を両立したポスト量子暗号（PQC）OSS** を目指しています。
 
 1. **0からの仕様準拠コア実装（Layer 1）**
-   NIST 標準（FIPS 202 / 203 / 204 / 205）を外部暗号ライブラリに頼らずゼロから実装し、`#![no_std]`・`#![forbid(unsafe_code)]`・**外部ランタイム依存ゼロ**を貫徹します。
+   NIST FIPS 180-4（`SHA-256`）・FIPS 198-1（`HMAC-SHA-256`）・SP 800-90A Rev. 1（`HMAC_DRBG(SHA-256)`。SP 800-90B §4.4 RCT/APT ヘルスチェックおよび SP 800-90C RBG2 初期化・再シード規約を含む）・NIST PQC 標準（FIPS 202 / 203 / 204 / 205）を外部暗号ライブラリに頼らずゼロから実装し、`#![no_std]`・`#![forbid(unsafe_code)]`・**外部ランタイム依存ゼロ**を貫徹します（CAVP / CMVP 認証は未取得。[SECURITY.md](SECURITY.md#fips-140-3-validation-status-three-tier-distinction) 参照）。
 2. **暗号実装としての検証規律**
-   公式テストベクタ 5,776 件（NIST ACVP FIPS 202/203/204/205・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（WASM 線形メモリ内シャドウスタック消去・0 バイト残留検証を含む）、週次の `dudect` 定数時間統計検定（10 実験）および Valgrind `ctgrind` テイント解析、Rust / C / Python / JS 全言語でのオプトイン `hazmat` 分離、ファジング基盤、ライセンス全文同梱・成果物別 CycloneDX 1.5 SBOM、Go 標準ライブラリとの厳格な双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
+   公式テストベクタ 6,499 件（NIST ACVP FIPS 180-4/198-1/202/203/204/205・SP 800-90A・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（WASM 線形メモリ内シャドウスタック消去・0 バイト残留検証を含む）、週次の `dudect` 定数時間統計検定（10 実験）および Valgrind `ctgrind` テイント解析、Rust / C / Python / JS 全言語でのオプトイン `hazmat` 分離、ファジング基盤、ライセンス全文同梱・成果物別 CycloneDX 1.5 SBOM、Go 標準ライブラリとの厳格な双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
 3. **商用移行 SDK と多言語エコシステム展開（Layer 2 / Layer 3）**
    ハイブリッド暗号（CFRG X-Wing、IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`）、ポリシー強制・AEAD エンベロープ・RFC 9935/9881/9909 PEM/DER 鍵交換を Layer 2 に集約し、C ABI・Python（`quantaegis`）・WebAssembly（`@quantaegis/wasm`）へ展開しています。
 
@@ -45,11 +45,17 @@ flowchart TB
         HYB["quantaegis-hybrid (CFRG X-Wing, LAMPS MLDSA65-Ed25519-SHA512)"]
     end
 
+    subgraph FIPS["FIPS 140-3 モジュール境界（CMVP 未認証）"]
+        FIPS_SO["quantaegis-fips-cdylib (Linux x86_64 libquantaegis_fips.so + ELF HMAC)"]
+        FIPS_CORE["quantaegis-fips (FSM, HandleTable, CAST, PCT, 外部依存ゼロ)"]
+    end
+
     subgraph L1["Layer 1: コア暗号プリミティブ (no_std, forbid(unsafe_code), 外部依存ゼロ)"]
         MLKEM["quantaegis-ml-kem (FIPS 203)"]
         MLDSA["quantaegis-ml-dsa (FIPS 204)"]
         SLHDSA["quantaegis-slh-dsa (FIPS 205)"]
         SHA3["quantaegis-sha3 (FIPS 202: Keccak / SHA-3 / SHAKE)"]
+        DRBG["quantaegis-drbg (FIPS 180-4 / 198-1 / SP 800-90A-C)"]
         CORE["quantaegis-core (共通トレイト, 型安全秘密鍵, 定数時間補助)"]
     end
 
@@ -64,6 +70,13 @@ flowchart TB
     SDK --> SLHDSA
     HYB --> MLKEM
     HYB --> MLDSA
+    FIPS_SO --> FIPS_CORE
+    FIPS_CORE --> DRBG
+    FIPS_CORE --> MLKEM
+    FIPS_CORE --> MLDSA
+    FIPS_CORE --> SLHDSA
+    FIPS_CORE --> SHA3
+    DRBG --> CORE
     MLKEM --> SHA3
     MLDSA --> SHA3
     SLHDSA --> SHA3
@@ -77,6 +90,7 @@ flowchart TB
 
 | 標準規格 | アルゴリズム | 数学的基盤 | 用途 | ステータス |
 | :--- | :--- | :--- | :--- | :--- |
+| **FIPS 180-4 / 198-1 / SP 800-90A (Rev. 1) + 90B (§4.4) / 90C (RBG2)** | SHA-256, HMAC-SHA-256, `HMAC_DRBG(SHA-256)`（RCT/APT・RBG2 規約含む） | Merkle–Damgård / HMAC | ハッシュ / MAC / DRBG（`quantaegis-drbg`・未認証） | 実装済み |
 | **FIPS 202** | SHA3-256 / 512, SHAKE128 / 256 | Keccak スポンジ構造 | ハッシュ / XOF 基盤 | 実装済み |
 | **FIPS 203** | **ML-KEM** (512 / 768 / 1024) | モジュール格子（MLWE） | 鍵カプセル化（KEM） | 実装済み |
 | **CFRG Draft (`-11`)** | **X-Wing** (`ML-KEM-768` + `X25519`) | 古典 ECDH + 格子暗号 | ハイブリッド KEM | 実装済み |
@@ -95,7 +109,7 @@ flowchart TB
 | [SECURITY.md](SECURITY.md) | 成熟度ステージ定義、セキュリティ方針、脆弱性報告プロセス |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | コントリビューション指針、暗号実装規約、PRチェックリスト |
 | [deny.toml](deny.toml) | サプライチェーンのライセンス・アドバイザリ・ソース固定ポリシー |
-| [tests/vectors/PROVENANCE.md](tests/vectors/PROVENANCE.md) | 公式テストベクタ 5,776 件の固定コミット・SHA-256 来歴一覧 |
+| [tests/vectors/PROVENANCE.md](tests/vectors/PROVENANCE.md) | 公式テストベクタ 6,499 件の固定コミット・SHA-256 来歴一覧 |
 
 ## クイックスタート（Rust / C ABI / Python / WebAssembly）
 
