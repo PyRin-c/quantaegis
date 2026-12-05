@@ -23,6 +23,7 @@ use sha2::{Digest as _, Sha256};
 const LAYER1_CRATES: &[&str] = &[
     "quantaegis-core",
     "quantaegis-sha3",
+    "quantaegis-drbg",
     "quantaegis-ml-kem",
     "quantaegis-ml-dsa",
     "quantaegis-slh-dsa",

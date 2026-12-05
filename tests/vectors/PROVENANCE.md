@@ -21,6 +21,9 @@ upstream expected outputs.
 | `acvp_fips202_sha3_shake.txt` | usnistgov/ACVP-Server (SHA3-512-2.0) | `c719d09ba78c` | `prompt=670801995987d9f8.. exp=a6bd247f6d0b45b0..` | 87 |
 | `acvp_fips202_sha3_shake.txt` | usnistgov/ACVP-Server (SHAKE-128-FIPS202) | `c719d09ba78c` | `prompt=afebc2a6b0366ff7.. exp=aa71446ad7a6f700..` | 269 |
 | `acvp_fips202_sha3_shake.txt` | usnistgov/ACVP-Server (SHAKE-256-FIPS202) | `c719d09ba78c` | `prompt=b9d6e0e74cbfe485.. exp=7a346ad391c2e945..` | 41 |
+| `acvp_sha2_256_hmac.txt` | usnistgov/ACVP-Server (SHA2-256-1.0, byte-aligned AFT + MCT; 4 LDT excluded) | `c719d09ba78c` | `prompt=9c4ec74e526cced8.. exp=776688ef7b6e4dd1..` | 513 |
+| `acvp_sha2_256_hmac.txt` | usnistgov/ACVP-Server (HMAC-SHA2-256-2.0) | `c719d09ba78c` | `prompt=6302c808c1bc8ef0.. exp=58b09db89059c31d..` | 150 |
+| `acvp_sp800_90a_hmac_drbg.txt` | usnistgov/ACVP-Server (hmacDRBG-SP800-90Ar1, SHA2-256, `reSeed=true`) | `c719d09ba78c` | `prompt=0117c6c1dc0bf2f4.. exp=6f2d0faf6f89839c..` | 60 |
 | `acvp_fips203_mlkem.txt` | usnistgov/ACVP-Server (ML-KEM-keyGen-FIPS203) | `c719d09ba78c` | `prompt=41fba17a98bd1f19.. exp=f88e02c023e01202..` | 75 |
 | `acvp_fips203_mlkem.txt` | usnistgov/ACVP-Server (ML-KEM-encapDecap-FIPS203) | `c719d09ba78c` | `prompt=ace9bd00814c71c9.. exp=47709884b4d8b462..` | 165 |
 | `wycheproof_mlkem.txt` | C2SP/wycheproof (mlkem_512_keygen_seed_test.json) | `c0cfeee06548` | `877ae6f5550d0e80..` | 100 |
@@ -58,4 +61,4 @@ upstream expected outputs.
 | `wycheproof_classical.txt` | C2SP/wycheproof (aes_gcm_test.json, AES-256-GCM-96) | `c0cfeee06548` | `985e5ecc172e181e..` | 66 |
 | `wycheproof_classical.txt` | C2SP/wycheproof (chacha20_poly1305_test.json) | `c0cfeee06548` | `fe61d25f90e1bde4..` | 316 |
 
-**Total official test cases ingested: 5,776**
+**Total official test cases ingested: 6,499**

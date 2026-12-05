@@ -354,8 +354,8 @@ jobs:
           toolchain: stable
           targets: thumbv7em-none-eabihf,wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
+      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
 
   doc:
     name: Rustdoc

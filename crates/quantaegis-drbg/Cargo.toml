@@ -1,0 +1,19 @@
+[package]
+name = "quantaegis-drbg"
+description = "From-scratch, pure-Rust, no_std FIPS 180-4 SHA-256, FIPS 198-1 HMAC-SHA-256, SP 800-90A Rev. 1 HMAC_DRBG(SHA-256), and SP 800-90B raw-noise health tests for the quantaegis-* workspace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = ["quantaegis-core/std"]
+
+[dependencies]
+quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core" }
+
+[lints]
+workspace = true
