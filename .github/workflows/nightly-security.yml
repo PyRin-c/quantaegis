@@ -97,13 +97,15 @@ jobs:
         with:
           prefix-key: nightly-miri-2026-12-05
           save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
-      - name: Run Miri (-Zmiri-strict-provenance) on core, FFI, and WASM boundary tests
+      - name: Run Miri (-Zmiri-strict-provenance) on core, DRBG, FFI, FIPS cdylib, and WASM boundary tests
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance"
         run: |
           echo "=== Audit provenance: event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF} sha=${GITHUB_SHA} miri=$(cargo miri --version) ==="
           cargo miri test --locked -p quantaegis-core --lib
+          cargo miri test --locked -p quantaegis-drbg --lib
           cargo miri test --locked -p quantaegis-ffi --lib
+          cargo miri test --locked -p quantaegis-fips-cdylib --lib
           cargo miri test --locked -p quantaegis-wasm --lib
 
   fuzz-extended:

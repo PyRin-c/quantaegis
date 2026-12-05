@@ -520,6 +520,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "exercises raw Linux SYS_getpid syscall; covered by native Linux CI"
+    )]
     fn static_version_and_pre_init_status_work_without_locking() {
         let ver = static_version_info();
         assert_eq!(ver.security_level, 1);

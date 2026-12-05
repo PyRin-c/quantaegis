@@ -1,0 +1,74 @@
+name: ClusterFuzzLite Continuous Fuzzing
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - ".clusterfuzzlite/**"
+      - ".github/workflows/clusterfuzzlite.yml"
+  schedule:
+    # Weekly Saturday 04:00 UTC
+    - cron: "0 4 * * 6"
+  workflow_dispatch:
+
+permissions: read-all
+
+concurrency:
+  group: clusterfuzzlite-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzzing:
+    name: ClusterFuzzLite (Rust ASan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Build Fuzzers
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+          keep-unaffected-fuzz-targets: true
+
+      - name: Run Fuzzers (PR code-change)
+        id: run-pr
+        if: github.event_name == 'pull_request'
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 60
+          mode: code-change
+          language: rust
+          sanitizer: address
+          output-sarif: true
+
+      - name: Run Fuzzers (Scheduled / Manual batch)
+        id: run-batch
+        if: github.event_name != 'pull_request'
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 300
+          mode: batch
+          language: rust
+          sanitizer: address
+          output-sarif: true
+
+      - name: Upload SARIF Findings to Code Scanning
+        if: always() && hashFiles('cifuzz-sarif/results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: cifuzz-sarif/results.sarif
+
+      - name: Upload Crash Artifacts
+        if: failure() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: clusterfuzzlite-artifacts
+          path: ./out/artifacts
+          if-no-files-found: ignore

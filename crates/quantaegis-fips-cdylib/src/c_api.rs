@@ -278,7 +278,7 @@ fn validate_span(ptr: *const u8, len: usize) -> BoundaryResult<(usize, usize)> {
     if ptr.is_null() || len > max_slice_len() {
         return Err(BoundaryError::InvalidArg);
     }
-    let start = ptr as usize;
+    let start = ptr.addr();
     let end = start.checked_add(len).ok_or(BoundaryError::InvalidArg)?;
     Ok((start, end))
 }
