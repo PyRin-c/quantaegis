@@ -12,6 +12,13 @@
 > [!NOTE]
 > **Pre-release (`0.1.0-alpha.0`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
+## Why QuantAegis
+
+- **Migrate stored data in stages.** In the Rust and Python SDKs, use a keyring to keep existing QuantAegis envelopes readable while sealing new data with X-Wing. Once migration is complete, use `HybridRequired` to reject earlier non-hybrid envelopes. [SDK migration test](crates/quantaegis-sdk/src/envelope.rs)
+- **Exchange keys in standard formats.** Import and export ML-KEM, ML-DSA, and SLH-DSA-SHAKE keys as SPKI or PKCS#8 in DER and PEM. CI cross-checks ML-KEM shared secrets and ML-DSA signatures in both directions with the Go standard library. [Key codecs](crates/quantaegis-sdk/src/lib.rs) · [Interoperability tests](tests/interop)
+- **Use the same cryptographic core across environments.** Rust, C, Python, and WebAssembly share a Layer 1 core built with `no_std`, `forbid(unsafe_code)`, zero heap allocation, and zero external runtime dependencies. [Core verification](SECURITY.md#evidence-for-the-current-stage)
+- **Check for secret residue after WebAssembly calls.** The JavaScript binding wipes the secret buffers it allocates in WASM and scrubs up to 128 KiB of the shadow stack. A regression test scans the entire WASM linear memory for selected secret byte sequences. [WASM regression test](wasm/test/quantaegis.test.mjs)
+
 ## Vision
 
 With global governments (U.S. NSA/CISA/ONCD, NIST IR 8547, Japan CRYPTREC) and major technology companies accelerating the migration away from RSA and Elliptic Curve Cryptography (ECC), **QuantAegis** provides a **pure-Rust Post-Quantum Cryptography toolkit** engineered from first principles:

@@ -12,6 +12,13 @@
 > [!NOTE]
 > **プレリリース版（`0.1.0-alpha.0`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
 
+## QuantAegis を選ぶ理由
+
+- **保存データを段階的に移行できる。** Rust・Python の SDK では、鍵リングで既存の QuantAegis エンベロープを読み続けながら、新規データを X-Wing で暗号化できます。移行後は `HybridRequired` で非ハイブリッド方式のエンベロープを拒否できます。 [SDK の移行テスト](crates/quantaegis-sdk/src/envelope.rs)
+- **既存のツールと標準形式で鍵を交換できる。** ML-KEM・ML-DSA・SLH-DSA-SHAKE の鍵を、SPKI／PKCS#8 の DER・PEM で入出力できます。ML-KEM の共有秘密と ML-DSA の署名は、Go 標準ライブラリとの双方向相互運用を CI で検証しています。 [鍵形式の実装](crates/quantaegis-sdk/src/lib.rs) · [相互運用テスト](tests/interop)
+- **実行環境が変わっても同じ暗号コアを使える。** Rust・C・Python・WebAssembly が Layer 1 のコアを共有します。コアは `no_std`・`forbid(unsafe_code)` を採用し、ヒープ割り当てと外部ランタイム依存はいずれもゼロです。 [コアの検証範囲](SECURITY.md#evidence-for-the-current-stage)
+- **WebAssembly の処理後に秘密値の残留を検査する。** JS バインディングは、自身が WASM 内に確保した秘密バッファと、シャドウスタックの最大 128 KiB を消去します。回帰テストでは、対象の秘密値のバイト列を WASM 線形メモリ全域から検索します。 [WASM の回帰テスト](wasm/test/quantaegis.test.mjs)
+
 ## ビジョン
 
 各国政府機関（米国 NSA / CISA / ONCD、NIST IR 8547、日本 CRYPTREC）および世界の大手テック企業が RSA・楕円曲線暗号（ECC）からの移行加速を打ち出す中、**QuantAegis** は **Rust によるゼロからの仕様準拠実装と商用暗号ツールキットの使い勝手を両立したポスト量子暗号（PQC）OSS** を目指しています。
