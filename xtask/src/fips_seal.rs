@@ -1646,8 +1646,7 @@ fn create_exclusive_staging_file(
     let pid = process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     for attempt in 0..32u64 {
         let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(
