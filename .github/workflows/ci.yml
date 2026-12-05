@@ -318,7 +318,7 @@ jobs:
       - name: Install pinned maturin in isolated build venv
         run: |
           "${{ steps.py312.outputs.python-path }}" -m venv .venv-maturin
-          .venv-maturin/bin/python -m pip install pip==26.3 maturin==1.16.0
+          .venv-maturin/bin/python -m pip install --require-hashes -r .github/requirements/requirements-maturin.txt
           .venv-maturin/bin/maturin --version
       - name: Build cp310-abi3 wheel (Python 3.10) and verify on CPython 3.10, 3.12, and 3.15
         shell: bash
@@ -339,7 +339,7 @@ jobs:
             "$base_py" -m venv "$venv"
             local vpy="${venv}/bin/python"
             "$vpy" -VV
-            "$vpy" -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+            "$vpy" -m pip install --require-hashes -r .github/requirements/requirements-ci-test.txt
             "$vpy" -m pip install --force-reinstall "$whl"
             "$vpy" -c '
           import sys
@@ -383,7 +383,7 @@ jobs:
           "${{ steps.py314t.outputs.python-path }}" -m venv .venv-314t
           vpy=".venv-314t/bin/python"
           "$vpy" -VV
-          "$vpy" -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          "$vpy" -m pip install --require-hashes -r .github/requirements/requirements-ci-test.txt
           "$vpy" -m pip install --force-reinstall "$whl"
           "$vpy" -c '
           import sys
@@ -423,7 +423,7 @@ jobs:
           "${{ steps.pypy311.outputs.python-path }}" -m venv .venv-pypy311
           vpy=".venv-pypy311/bin/python"
           "$vpy" -VV
-          "$vpy" -m pip install pip==26.3 pytest==9.2.0
+          "$vpy" -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           "$vpy" -m pip install --force-reinstall "$whl"
           "$vpy" -c '
           import sys
@@ -515,7 +515,7 @@ jobs:
           & $basePy -m venv .venv-312
           $vpy = (Resolve-Path ".venv-312\Scripts\python.exe").Path
           & $vpy -VV
-          & $vpy -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          & $vpy -m pip install --require-hashes -r .github/requirements/requirements-ci-build-test.txt
           $maturin = (Resolve-Path ".venv-312\Scripts\maturin.exe").Path
           & $maturin build --release --locked --out dist-312 -i $basePy
           $whls = @(Get-ChildItem -Path "dist-312" -Filter "quantaegis-*-cp310-abi3-win_amd64.whl")
@@ -564,7 +564,7 @@ jobs:
           & $basePy -m venv .venv-314t
           $vpy = (Resolve-Path ".venv-314t\Scripts\python.exe").Path
           & $vpy -VV
-          & $vpy -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          & $vpy -m pip install --require-hashes -r .github/requirements/requirements-ci-test.txt
           & $vpy -m pip install --force-reinstall $whls[0].FullName
           @'
           import sys
@@ -650,7 +650,7 @@ jobs:
           "$base_py" -m venv .venv-312
           vpy=".venv-312/bin/python"
           "$vpy" -VV
-          "$vpy" -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          "$vpy" -m pip install --require-hashes -r .github/requirements/requirements-ci-build-test.txt
           .venv-312/bin/maturin build --release --locked --out dist-312 -i "$base_py"
           shopt -s nullglob
           whls=(dist-312/quantaegis-*-cp310-abi3-macosx_*_arm64.whl)
@@ -694,7 +694,7 @@ jobs:
           "$base_py" -m venv .venv-314t
           vpy=".venv-314t/bin/python"
           "$vpy" -VV
-          "$vpy" -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          "$vpy" -m pip install --require-hashes -r .github/requirements/requirements-ci-test.txt
           "$vpy" -m pip install --force-reinstall "$whl"
           "$vpy" -c '
           import sys

@@ -25,7 +25,7 @@ jobs:
       - name: Build guide and public APIs
         run: |
           python3 -m venv "$RUNNER_TEMP/docs-venv"
-          "$RUNNER_TEMP/docs-venv/bin/pip" install -r docs/requirements.txt
+          "$RUNNER_TEMP/docs-venv/bin/pip" install --require-hashes -r docs/requirements.txt
           "$RUNNER_TEMP/docs-venv/bin/python" docs/build.py
       - name: Exercise Rust tutorials
         run: |

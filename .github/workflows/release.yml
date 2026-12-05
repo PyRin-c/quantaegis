@@ -91,7 +91,7 @@ jobs:
                 venv="/tmp/venv-${pytag}"
                 "$py" -m venv "$venv"
                 "$venv/bin/python" -VV
-                "$venv/bin/python" -m pip install --no-cache-dir pytest==9.2.0
+                "$venv/bin/python" -m pip install --no-cache-dir --require-hashes -r .github/requirements/requirements-pytest.txt
                 whl=(dist/*-"${whltag}"-*.whl)
                 test "${#whl[@]}" -eq 1
                 "$venv/bin/python" -m pip install --no-cache-dir --force-reinstall "${whl[0]}"
@@ -161,7 +161,7 @@ jobs:
                 venv="/tmp/venv-${pytag}"
                 "$py" -m venv "$venv"
                 "$venv/bin/python" -VV
-                "$venv/bin/python" -m pip install --no-cache-dir pytest==9.2.0
+                "$venv/bin/python" -m pip install --no-cache-dir --require-hashes -r .github/requirements/requirements-pytest.txt
                 whl=(dist/*-"${whltag}"-*.whl)
                 test "${#whl[@]}" -eq 1
                 "$venv/bin/python" -m pip install --no-cache-dir --force-reinstall "${whl[0]}"
@@ -212,7 +212,7 @@ jobs:
       - name: Smoke-test macOS cp310-abi3 wheel
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           python -m pip install --force-reinstall dist-312/*.whl
           python -m pytest -v -k "not test_c_abi"
 
@@ -228,7 +228,7 @@ jobs:
       - name: Smoke-test macOS cp314t wheel
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           python -m pip install --force-reinstall dist-314t/*.whl
           python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
           python -m pytest -v -k "not test_c_abi"
@@ -245,7 +245,7 @@ jobs:
       - name: Smoke-test macOS abi3t-py315 wheel
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           python -m pip install --force-reinstall dist-315t/*.whl
           python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
           python -m pytest -v -k "not test_c_abi"
@@ -261,7 +261,7 @@ jobs:
       - name: Smoke-test macOS PyPy 3.11 wheel
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           python -m pip install --force-reinstall dist-pypy311/*.whl
           python -m pytest -v -k "not test_c_abi"
 
@@ -313,7 +313,7 @@ jobs:
         shell: pwsh
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           $whl = (Get-ChildItem dist-312\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -m pytest -v -k "not test_c_abi"
@@ -331,7 +331,7 @@ jobs:
         shell: pwsh
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           $whl = (Get-ChildItem dist-314t\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
@@ -350,7 +350,7 @@ jobs:
         shell: pwsh
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           $whl = (Get-ChildItem dist-315t\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -c "import sys, quantaegis; assert not sys._is_gil_enabled()"
@@ -371,7 +371,7 @@ jobs:
         shell: pwsh
         run: |
           python -VV
-          python -m pip install pip==26.3 pytest==9.2.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-pytest.txt
           $whl = (Get-ChildItem dist-pypy311\*.whl | Select-Object -First 1).FullName
           python -m pip install --force-reinstall $whl
           python -m pytest -v -k "not test_c_abi"
@@ -458,8 +458,9 @@ jobs:
           args: --out dist
       - name: Verify sdist builds and passes pytest in clean venv
         run: |
-          python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0
-          python -m pip install --no-binary quantaegis dist/*.tar.gz
+          python -m pip install --require-hashes -r .github/requirements/requirements-sdist-test.txt
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist-sdist-wheel dist/*.tar.gz
+          python -m pip install --no-deps dist-sdist-wheel/*.whl
           python -m pytest -v -k "not test_c_abi"
       - name: Upload sdist and SBOM
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -497,7 +498,7 @@ jobs:
           find all-artifacts -name 'quantaegis-workspace.cdx.json' -exec cp {} sbom/ \;
           find all-artifacts -name 'THIRD_PARTY_NOTICES.txt' -exec cp {} sbom/ \;
           ls -lh dist/ sbom/
-          python -m pip install pip==26.3 twine==7.0.0
+          python -m pip install --require-hashes -r .github/requirements/requirements-twine.txt
           twine check --strict dist/*
           cargo run --locked --release -p xtask -- sbom --release-dir dist --release-out sbom
           (cd dist && sha256sum -c ../sbom/SHA256SUMS.txt)
