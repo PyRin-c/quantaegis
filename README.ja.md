@@ -7,6 +7,10 @@
   <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="SECURITY.md">Security Policy</a> · <a href="RELEASING.md">Releasing</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">Apache-2.0</a>
 </p>
 
+<p align="center">
+  <a href="https://www.bestpractices.dev/projects/17514"><img src="https://www.bestpractices.dev/projects/17514/badge" alt="OpenSSF Best Practices" /></a>
+</p>
+
 [日本語利用ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [English guide](https://pyrin-c.github.io/quantaegis/en/) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html) · [Web 版のビルド手順](docs/README.md)
 
 > [!NOTE]
