@@ -1,0 +1,1 @@
+pagefind-bin-extended==1.6.0

@@ -90,7 +90,11 @@ class InvalidCiphertextError(QuantAegisError):
     """Raised when a KEM ciphertext is malformed or has an invalid length."""
 
 class DecryptionError(QuantAegisError):
-    """Raised when an envelope is malformed or its authenticated decryption or header authentication fails."""
+    """Raised on envelope format/length errors and failed AEAD authentication.
+
+    Before authentication, a declared KEM can also cause PolicyViolationError
+    or InvalidKeyError during single-key open.
+    """
 
 class PolicyViolationError(QuantAegisError):
     """Raised when a requested algorithm or key violates the active SecurityPolicy."""

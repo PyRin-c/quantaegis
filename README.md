@@ -7,6 +7,8 @@
   <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="SECURITY.md">Security Policy</a> · <a href="RELEASING.md">Releasing</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="LICENSE">Apache-2.0</a>
 </p>
 
+[User guide](https://pyrin-c.github.io/quantaegis/en/) · [日本語ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [API coverage by language](https://pyrin-c.github.io/quantaegis/en/api.html) · [Build the documentation site](docs/README.md)
+
 > [!NOTE]
 > **Pre-release (`0.1.0-alpha.0`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 

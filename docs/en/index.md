@@ -1,0 +1,12 @@
+# Using QuantAegis
+
+QuantAegis is a Rust toolkit for post-quantum key establishment and digital signatures. The SDK combines key encapsulation with authenticated encryption so you can send a message to someone who has published a recipient key.
+
+| What do you want to do? | Start here |
+| --- | --- |
+| Encrypt an order for a recipient and recover its contents | [Send an encrypted message](encrypt.md) |
+| Check the publisher and contents of a release manifest | [Sign a release manifest](sign.md) |
+| Choose a binding and look up its public types | [Binding support](api.md) |
+| Look up a term or API name | [Search the guide](search.md) |
+
+The Japanese guide also covers [cryptographic foundations](../ja/basics.html) and [implementation and verification](../ja/architecture.html). This version is a prerelease. Its public APIs may change, and an independent cryptographic audit is pending. See the security policy for the current maturity stage and verification coverage. [Security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)

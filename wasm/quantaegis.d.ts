@@ -22,6 +22,7 @@ export interface KemApi {
   readonly SHARED_SECRET_LEN: 32;
   keygen(): KemKeyPair;
   encaps(ek: Uint8Array): KemEncapsResult;
+  /** An invalid capsule of the correct length also produces a secret. Authenticate the payload separately. */
   decaps(dk: Uint8Array, ct: Uint8Array): Uint8Array;
 }
 

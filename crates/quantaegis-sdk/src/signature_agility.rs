@@ -121,7 +121,7 @@ impl AgileVerifyingKey {
         Ok(Self { inner })
     }
 
-    /// Serializes into self-describing wire bytes (`PQVK || ver || alg_id || len || raw`).
+    /// Serializes into self-describing wire bytes (`QAVK || ver || alg_id || len || raw`).
     #[allow(clippy::cast_possible_truncation)]
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let raw = self.raw_bytes();
@@ -343,7 +343,7 @@ impl AgileSigningKey {
         Ok(Self { inner })
     }
 
-    /// Serializes into self-describing wire bytes (`PQSG || ver || alg_id || len || raw`).
+    /// Serializes into self-describing wire bytes (`QASG || ver || alg_id || len || raw`).
     #[allow(clippy::cast_possible_truncation)]
     pub fn expose_wire_bytes(&self) -> Vec<u8> {
         let raw = self.expose_raw_bytes();
@@ -498,7 +498,7 @@ impl fmt::Debug for AgileSigningKey {
     }
 }
 
-/// Self-describing crypto-agile signature (`PQDS || ver || alg_id || len || raw_sig`).
+/// Self-describing crypto-agile signature (`QADS || ver || alg_id || len || raw_sig`).
 #[derive(Clone, Eq, PartialEq)]
 pub struct AgileSignature {
     alg: SignatureAlgorithm,

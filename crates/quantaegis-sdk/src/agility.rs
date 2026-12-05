@@ -67,7 +67,7 @@ impl AgilePublicKey {
     }
 
     /// Serializes this public key into a self-describing versioned binary format:
-    /// `PQPK || 0x01 || alg_id(u16 BE) || raw_key_bytes`.
+    /// `QAPK || 0x01 || alg_id(u16 BE) || raw_key_bytes`.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let raw = self.raw_bytes();
         let mut out = Vec::with_capacity(7 + raw.len());
@@ -173,7 +173,7 @@ impl AgileSecretKey {
     }
 
     /// Serializes this secret key into a self-describing versioned binary format:
-    /// `PQSK || 0x01 || alg_id(u16 BE) || raw_secret_bytes`.
+    /// `QASK || 0x01 || alg_id(u16 BE) || raw_secret_bytes`.
     ///
     /// Callers MUST zeroize the returned `Vec<u8>` after writing it to secure storage.
     pub fn expose_wire_bytes(&self) -> Vec<u8> {
