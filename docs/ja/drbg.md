@@ -2,6 +2,8 @@
 
 鍵生成には予測困難な乱数が必要です。Rust の `quantaegis-drbg` は SHA-256、HMAC-SHA-256 と、それを内部で使う決定論的乱数生成器 HMAC_DRBG を公開しています。SDK 経由で鍵を生成するチュートリアルでは、SDK が OS の乱数源を使います。
 
+しくみを読む　[SHA-256 のブロック処理](sha256-mechanism.md) · [HMAC-SHA-256 の二重のハッシュ](hmac-mechanism.md) · [HMAC_DRBG の生成と再シード](hmac-drbg-mechanism.md)
+
 | 型 | 入力 | 得られるもの |
 | --- | --- | --- |
 | `Sha256` | 最大 2⁶¹ − 1 バイトのデータ | 32 バイトのダイジェスト。SHA-3 とは別のハッシュ関数 |
