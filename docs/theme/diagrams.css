@@ -35,3 +35,12 @@
     line-height: 1.7;
     overflow-wrap: anywhere;
 }
+
+@media print {
+    .kem-sequence {
+        color: #171717;
+        background: white;
+        --links: currentColor;
+        --table-border-color: #aaa;
+    }
+}

@@ -3,7 +3,7 @@
 Alice wants to send Bob an invoice. How can they establish a key that only they know, even if someone can see everything they send? The arrows show what travels between them.
 
 <figure class="kem-sequence">
-<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title kem-desc" text-anchor="middle">
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title" aria-describedby="kem-desc" text-anchor="middle">
 <title id="kem-title">How ML-KEM establishes a shared secret</title>
 <desc id="kem-desc">Bob sends his public key to Alice. Alice sends a ciphertext back to Bob. Each ends up with the same shared secret.</desc>
 <defs>

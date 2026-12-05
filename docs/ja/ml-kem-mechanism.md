@@ -3,7 +3,7 @@
 アリスはボブに請求書を送りたい。通信を誰かに見られていても、二人だけが知る鍵をどう用意すればよいでしょうか。図の矢印は、二人の間を実際に行き来するデータです。
 
 <figure class="kem-sequence">
-<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title kem-desc" text-anchor="middle">
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title" aria-describedby="kem-desc" text-anchor="middle">
 <title id="kem-title">ML-KEM で共有秘密を作るまで</title>
 <desc id="kem-desc">ボブがアリスに公開鍵を渡し、アリスがボブにカプセルを返す。二人の手元に同じ共有秘密が残る。</desc>
 <defs>
