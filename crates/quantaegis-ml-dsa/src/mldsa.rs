@@ -7,7 +7,7 @@
 //! stack usage remains well below the 128 KiB default worker-thread stack limit on musl/Alpine
 //! Linux and embedded targets, even for ML-DSA-87.
 
-use quantaegis_core::{Error, Result, Zeroize, ct::ct_eq_slice};
+use quantaegis_core::{Error, Result, SecretBytes, Zeroize, ct::ct_eq_slice};
 use quantaegis_sha3::Shake256;
 
 use crate::field::{abs_i32_ct, add_mod, neg_mod};
@@ -126,7 +126,7 @@ pub(crate) fn compute_pure_mu(tr: &[u8; TR_LEN], msg: &[u8], ctx: &[u8]) -> Resu
     h.update(ctx);
     h.update(msg);
     let mut mu = [0u8; MU_LEN];
-    h.finalize_xof().squeeze(&mut mu);
+    h.finalize_xof_into(&mut mu);
     Ok(mu)
 }
 
@@ -137,13 +137,14 @@ pub(crate) fn compute_internal_mu(tr: &[u8; TR_LEN], msg_prime: &[u8]) -> [u8; M
     h.update(tr);
     h.update(msg_prime);
     let mut mu = [0u8; MU_LEN];
-    h.finalize_xof().squeeze(&mut mu);
+    h.finalize_xof_into(&mut mu);
     mu
 }
 
-/// FIPS 204 Algorithm 6: `ML-DSA.KeyGen_internal(xi)`.
+/// FIPS 204 Algorithm 6: `ML-DSA.KeyGen_internal(xi)`, writing `pk` and `sk` directly into
+/// caller-owned storage without allocating serialized secret-key copies on the stack.
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
-pub(crate) fn keygen_internal<
+pub(crate) fn keygen_internal_into<
     const K: usize,
     const L: usize,
     const ETA: u32,
@@ -151,25 +152,26 @@ pub(crate) fn keygen_internal<
     const SK_LEN: usize,
 >(
     xi: &[u8; SEED_LEN],
-) -> ([u8; PK_LEN], [u8; SK_LEN]) {
-    let mut pk = [0u8; PK_LEN];
-    let mut sk = [0u8; SK_LEN];
-
+    pk: &mut [u8; PK_LEN],
+    sk: &mut [u8; SK_LEN],
+) {
     // 1. (rho, rho', K) <- H(xi || IntegerToBytes(k, 1) || IntegerToBytes(l, 1), 128)
-    let mut expanded = [0u8; 128];
+    let mut expanded = SecretBytes::new([0u8; 128]);
     #[allow(clippy::cast_possible_truncation)]
     let domain = [K as u8, L as u8];
-    Shake256::xof_chunks(&[xi, &domain], &mut expanded);
+    Shake256::xof_chunks(&[xi, &domain], expanded.expose_secret_mut());
 
     let mut rho = [0u8; 32];
-    let mut rho_prime = [0u8; 64];
-    rho.copy_from_slice(&expanded[0..32]);
-    rho_prime.copy_from_slice(&expanded[32..96]);
+    let mut rho_prime = SecretBytes::new([0u8; 64]);
+    rho.copy_from_slice(&expanded.expose_secret()[0..32]);
+    rho_prime
+        .expose_secret_mut()
+        .copy_from_slice(&expanded.expose_secret()[32..96]);
 
     // Write `rho` into pk[0..32] and `rho || K` into sk[0..64].
     pk[..32].copy_from_slice(&rho);
     sk[0..32].copy_from_slice(&rho);
-    sk[32..64].copy_from_slice(&expanded[96..128]);
+    sk[32..64].copy_from_slice(&expanded.expose_secret()[96..128]);
     expanded.zeroize();
 
     // 2. Sample s1, pack directly into sk, and transform s1 -> s1_hat in-place.
@@ -179,7 +181,7 @@ pub(crate) fn keygen_internal<
     for (r, poly) in s1_hat.iter_mut().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         let nonce = r as u16;
-        *poly = rej_bounded_poly::<ETA>(&rho_prime, nonce);
+        *poly = rej_bounded_poly::<ETA>(rho_prime.expose_secret(), nonce);
         pack_eta::<ETA>(poly, &mut sk[sk_off..sk_off + eta_len]);
         sk_off += eta_len;
         ntt(poly);
@@ -193,7 +195,7 @@ pub(crate) fn keygen_internal<
     let mut t0_row = [0i32; N];
     for r in 0..K {
         #[allow(clippy::cast_possible_truncation)]
-        let mut s2_r = rej_bounded_poly::<ETA>(&rho_prime, (r + L) as u16);
+        let mut s2_r = rej_bounded_poly::<ETA>(rho_prime.expose_secret(), (r + L) as u16);
         pack_eta::<ETA>(&s2_r, &mut sk[sk_off..sk_off + eta_len]);
         sk_off += eta_len;
 
@@ -226,7 +228,7 @@ pub(crate) fn keygen_internal<
     debug_assert_eq!(t0_base + K * T0_POLY_LEN, SK_LEN);
 
     // 4. tr <- H(pk, 64) stored in sk[64..128]
-    Shake256::xof(&pk, &mut sk[64..64 + TR_LEN]);
+    Shake256::xof(pk, &mut sk[64..64 + TR_LEN]);
 
     // Zeroize all sensitive locals before returning.
     rho_prime.zeroize();
@@ -236,18 +238,18 @@ pub(crate) fn keygen_internal<
     for p in &mut s1_hat {
         p.zeroize();
     }
-
-    (pk, sk)
 }
 
-/// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`) operating on a precomputed 64-byte `mu`.
+/// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`) operating on a precomputed 64-byte `mu`,
+/// writing the encoded signature directly into `sig_out`.
 ///
-/// Used by Pure ML-DSA (`Sign`), internal `Sign_internal`, and RFC 9881 `ExternalMu` signing.
+/// Used by Pure ML-DSA (`Sign` / `sign_into`), internal `Sign_internal`, and RFC 9881
+/// `ExternalMu` signing.
 ///
 /// Streams public matrix `A_hat` row-by-row and computes `s1_hat`/`s2_hat`/`t0_hat`, `z`,
 /// `w - cs2`, and `ct0` in-place so peak stack usage stays well under 64 KiB even for ML-DSA-87.
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
-pub(crate) fn sign_mu_internal<
+pub(crate) fn sign_mu_internal_into<
     const K: usize,
     const L: usize,
     const ETA: u32,
@@ -264,7 +266,8 @@ pub(crate) fn sign_mu_internal<
     sk: &[u8; SK_LEN],
     mu: &[u8; MU_LEN],
     rnd: &[u8; RND_LEN],
-) -> Result<[u8; SIG_LEN]> {
+    sig_out: &mut [u8; SIG_LEN],
+) -> Result<()> {
     let mut decoded = DecodedSk::<K, L>::zero();
     sk_decode_into::<K, L, ETA, SK_LEN>(sk, &mut decoded)?;
 
@@ -286,8 +289,6 @@ pub(crate) fn sign_mu_internal<
     let mut kappa = 0u16;
     let w1_step = w1_poly_len::<GAMMA2>();
     let z_step = z_poly_len::<GAMMA1>();
-
-    let mut sig_out = [0u8; SIG_LEN];
     let mut y: [Poly; L] = [const { Poly::zero() }; L];
     let mut y_hat: [Poly; L] = [const { Poly::zero() }; L];
     let mut w: [Poly; K] = [const { Poly::zero() }; K];
@@ -410,7 +411,7 @@ pub(crate) fn sign_mu_internal<
         hint_bit_pack::<K, OMEGA>(&hints, &mut sig_out[off..off + OMEGA + K]);
         off += OMEGA + K;
         debug_assert_eq!(off, SIG_LEN);
-        break Ok(sig_out);
+        break Ok(());
     };
 
     // Zeroize all sensitive signing state before returning (`decoded` is zeroized on drop).
@@ -430,12 +431,48 @@ pub(crate) fn sign_mu_internal<
     result
 }
 
+/// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`) returning an owned signature array.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn sign_mu_internal<
+    const K: usize,
+    const L: usize,
+    const ETA: u32,
+    const TAU: usize,
+    const BETA: u32,
+    const GAMMA1: u32,
+    const GAMMA2: u32,
+    const OMEGA: usize,
+    const C_TILDE_LEN: usize,
+    const W1_LEN: usize,
+    const SK_LEN: usize,
+    const SIG_LEN: usize,
+>(
+    sk: &[u8; SK_LEN],
+    mu: &[u8; MU_LEN],
+    rnd: &[u8; RND_LEN],
+) -> Result<[u8; SIG_LEN]> {
+    let mut sig = [0u8; SIG_LEN];
+    sign_mu_internal_into::<
+        K,
+        L,
+        ETA,
+        TAU,
+        BETA,
+        GAMMA1,
+        GAMMA2,
+        OMEGA,
+        C_TILDE_LEN,
+        W1_LEN,
+        SK_LEN,
+        SIG_LEN,
+    >(sk, mu, rnd, &mut sig)?;
+    Ok(sig)
+}
+
 /// Computes `tr = SHAKE256(pk, 64)` from an encoded public key.
 pub(crate) fn compute_tr(pk: &[u8]) -> [u8; TR_LEN] {
     let mut tr = [0u8; TR_LEN];
-    let mut h = Shake256::new();
-    h.update(pk);
-    h.finalize_xof().squeeze(&mut tr);
+    Shake256::xof(pk, &mut tr);
     tr
 }
 

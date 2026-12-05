@@ -143,7 +143,25 @@ pub fn ct_select_i16(if_false: i16, if_true: i16, choice: Choice) -> i16 {
     if_false ^ (mask & (if_false ^ if_true))
 }
 
-/// Constant-time selection of fixed-size byte arrays into `dst`.
+/// Constant-time selection of fixed-size byte arrays directly into `out`.
+///
+/// Used directly in ML-KEM implicit rejection (`FIPS 203, Algorithm 18`) to choose between the
+/// real shared secret `K'` and the rejection key `K_bar` without branching or creating an
+/// intermediate stack copy of the selected secret.
+#[inline]
+pub fn ct_select_array_into<const N: usize>(
+    if_false: &[u8; N],
+    if_true: &[u8; N],
+    choice: Choice,
+    out: &mut [u8; N],
+) {
+    let mask = choice.mask_u8();
+    for i in 0..N {
+        out[i] = if_false[i] ^ (mask & (if_false[i] ^ if_true[i]));
+    }
+}
+
+/// Constant-time selection of fixed-size byte arrays, returning the selected array.
 ///
 /// Used directly in ML-KEM implicit rejection (`FIPS 203, Algorithm 18`) to choose between the
 /// real shared secret `K'` and the rejection key `K_bar` without branching.
@@ -154,10 +172,7 @@ pub fn ct_select_array<const N: usize>(
     choice: Choice,
 ) -> [u8; N] {
     let mut out = [0u8; N];
-    let mask = choice.mask_u8();
-    for i in 0..N {
-        out[i] = if_false[i] ^ (mask & (if_false[i] ^ if_true[i]));
-    }
+    ct_select_array_into(if_false, if_true, choice, &mut out);
     out
 }
 

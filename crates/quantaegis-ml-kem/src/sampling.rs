@@ -51,20 +51,20 @@ pub(crate) fn sample_ntt(rho: &[u8; SEED_LEN], b0: u8, b1: u8) -> Poly {
 ///
 /// Constant-time with respect to the secret seed `s`: uses only bitwise operations and
 /// branchless `sub_mod`.
-pub(crate) fn sample_poly_cbd<const ETA: usize>(seed: &[u8; SEED_LEN], nonce: u8) -> Poly {
-    let nonce_buf = [nonce];
+pub(crate) fn sample_poly_cbd<const ETA: usize>(seed: &[u8; SEED_LEN], domain_counter: u8) -> Poly {
+    let counter_byte = [domain_counter];
 
     match ETA {
         2 => {
             let mut bytes = [0u8; 128];
-            Shake256::xof_chunks(&[seed, &nonce_buf], &mut bytes);
+            Shake256::xof_chunks(&[seed, &counter_byte], &mut bytes);
             let poly = cbd_eta2(&bytes);
             quantaegis_core::Zeroize::zeroize(&mut bytes);
             poly
         }
         3 => {
             let mut bytes = [0u8; 192];
-            Shake256::xof_chunks(&[seed, &nonce_buf], &mut bytes);
+            Shake256::xof_chunks(&[seed, &counter_byte], &mut bytes);
             let poly = cbd_eta3(&bytes);
             quantaegis_core::Zeroize::zeroize(&mut bytes);
             poly

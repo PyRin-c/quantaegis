@@ -7,6 +7,12 @@ use crate::error::Result;
 use crate::rng::CryptoRng;
 
 /// Uniform interface for Key Encapsulation Mechanisms (KEMs).
+///
+/// # Secret-Output Staging Note
+/// Returning secret keys or shared secrets by value (`-> Result<...>`) in safe Rust can leave an
+/// unzeroized copy in a callee's return staging slot when moved into the caller's return place.
+/// Zeroization-critical callers (including `quantaegis-fips`) should prefer concrete in-place
+/// `keygen_into`, `encaps_into`, and `decaps_into` methods where provided by the parameter set.
 pub trait Kem {
     /// Public encapsulation key type.
     type EncapsulationKey;
@@ -18,11 +24,17 @@ pub trait Kem {
     type SharedSecret;
 
     /// Generates a fresh `(EncapsulationKey, DecapsulationKey)` key pair using `rng`.
+    ///
+    /// For zeroization-critical callers avoiding safe-Rust return-slot staging copies of the
+    /// decapsulation key, prefer the concrete parameter set's `keygen_into` method.
     fn keygen<R: CryptoRng + ?Sized>(
         rng: &mut R,
     ) -> Result<(Self::EncapsulationKey, Self::DecapsulationKey)>;
 
     /// Encapsulates a fresh shared secret to `ek` using randomness from `rng`.
+    ///
+    /// For zeroization-critical callers avoiding safe-Rust return-slot staging copies of the
+    /// shared secret, prefer the concrete parameter set's `encaps_into` method.
     fn encaps<R: CryptoRng + ?Sized>(
         ek: &Self::EncapsulationKey,
         rng: &mut R,
@@ -32,5 +44,8 @@ pub trait Kem {
     ///
     /// For IND-CCA2 KEMs such as ML-KEM, decapsulation of a valid-length but tampered ciphertext
     /// succeeds via constant-time implicit rejection rather than returning an error.
+    ///
+    /// For zeroization-critical callers avoiding safe-Rust return-slot staging copies of the
+    /// shared secret, prefer the concrete parameter set's `decaps_into` method.
     fn decaps(dk: &Self::DecapsulationKey, ct: &Self::Ciphertext) -> Result<Self::SharedSecret>;
 }

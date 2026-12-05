@@ -149,6 +149,14 @@ macro_rules! define_ml_dsa_variant {
                     &self.bytes
                 }
 
+                /// Returns an all-zero placeholder verifying key for in-place initialization.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self {
+                        bytes: [0u8; PK_LEN],
+                    }
+                }
+
                 /// Returns the 64-byte FIPS 204 public key hash `tr = SHAKE256(pk, 64)`.
                 pub fn tr(&self) -> [u8; 64] {
                     crate::mldsa::compute_tr(&self.bytes)
@@ -238,6 +246,15 @@ macro_rules! define_ml_dsa_variant {
                     self.bytes.expose_secret()
                 }
 
+                /// Returns an all-zero placeholder signing key for in-place heap initialization
+                /// without stack-to-heap secret moves.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self {
+                        bytes: SecretBytes::new([0u8; SK_LEN]),
+                    }
+                }
+
                 /// Returns the 64-byte public key hash `tr` stored inside this signing key.
                 pub fn tr(&self) -> [u8; 64] {
                     crate::mldsa::sk_tr(self.bytes.expose_secret())
@@ -265,19 +282,27 @@ macro_rules! define_ml_dsa_variant {
                     sign_mu_raw(self, mu, &rnd)
                 }
 
-                /// Signs `msg` with context `ctx` using fresh OS/CSPRNG randomness (hedged mode,
-                /// FIPS 204 Algorithm 2).
-                pub fn sign<R: CryptoRng + ?Sized>(
+                /// Signs `msg` with context `ctx` using fresh OS/CSPRNG randomness, writing the
+                /// signature directly into `sig_out` (`sig_out.len() == SIG_LEN`, FIPS 204
+                /// Algorithm 2) without allocating a `SIG_LEN`-byte signature copy on the stack.
+                pub fn sign_into<R: CryptoRng + ?Sized>(
                     &self,
                     msg: &[u8],
                     ctx: &[u8],
                     rng: &mut R,
-                ) -> Result<Signature> {
+                    sig_out: &mut [u8],
+                ) -> Result<()> {
+                    let actual = sig_out.len();
+                    let out_arr: &mut [u8; SIG_LEN] =
+                        sig_out.try_into().map_err(|_| Error::InvalidLength {
+                            expected: SIG_LEN,
+                            actual,
+                        })?;
                     let tr = self.tr();
                     let mu = crate::mldsa::compute_pure_mu(&tr, msg, ctx)?;
                     let mut rnd = SecretBytes::new([0u8; RND_LEN]);
                     rng.try_fill_bytes(rnd.expose_secret_mut())?;
-                    let bytes = crate::mldsa::sign_mu_internal::<
+                    crate::mldsa::sign_mu_internal_into::<
                         { P::K },
                         { P::L },
                         { P::ETA },
@@ -290,7 +315,24 @@ macro_rules! define_ml_dsa_variant {
                         { P::W1_LEN },
                         SK_LEN,
                         SIG_LEN,
-                    >(self.bytes.expose_secret(), &mu, rnd.expose_secret())?;
+                    >(
+                        self.bytes.expose_secret(),
+                        &mu,
+                        rnd.expose_secret(),
+                        out_arr,
+                    )
+                }
+
+                /// Signs `msg` with context `ctx` using fresh OS/CSPRNG randomness (hedged mode,
+                /// FIPS 204 Algorithm 2).
+                pub fn sign<R: CryptoRng + ?Sized>(
+                    &self,
+                    msg: &[u8],
+                    ctx: &[u8],
+                    rng: &mut R,
+                ) -> Result<Signature> {
+                    let mut bytes = [0u8; SIG_LEN];
+                    self.sign_into(msg, ctx, rng, &mut bytes)?;
                     Ok(Signature { bytes })
                 }
 
@@ -371,18 +413,23 @@ macro_rules! define_ml_dsa_variant {
             }
 
             pub(crate) fn keygen_raw(xi: &[u8; SEED_LEN]) -> (VerifyingKey, SigningKey) {
-                let (pk_bytes, mut sk_bytes) = crate::mldsa::keygen_internal::<
+                let mut pair = (VerifyingKey::zeroed(), SigningKey::zeroed());
+                keygen_raw_into(xi, &mut pair.0, &mut pair.1);
+                pair
+            }
+
+            pub(crate) fn keygen_raw_into(
+                xi: &[u8; SEED_LEN],
+                vk_out: &mut VerifyingKey,
+                sk_out: &mut SigningKey,
+            ) {
+                crate::mldsa::keygen_internal_into::<
                     { P::K },
                     { P::L },
                     { P::ETA },
                     PK_LEN,
                     SK_LEN,
-                >(xi);
-                let sk = SigningKey {
-                    bytes: SecretBytes::new(sk_bytes),
-                };
-                sk_bytes.zeroize();
-                (VerifyingKey { bytes: pk_bytes }, sk)
+                >(xi, &mut vk_out.bytes, sk_out.bytes.expose_secret_mut());
             }
 
             pub(crate) fn sign_mu_raw(
@@ -480,10 +527,27 @@ macro_rules! define_ml_dsa_variant {
         impl $struct_name {
             /// Derives a `(VerifyingKey, SigningKey)` keypair deterministically from a 32-byte
             /// FIPS 204 seed `xi` (recommended format in RFC 9881).
+            ///
+            /// Note: returning `SigningKey` by value in safe Rust can leave an unzeroized copy in
+            /// the callee's return staging slot; FIPS/zeroization-critical callers should prefer
+            /// [`Self::keygen_into`] directly into caller-owned storage.
             pub fn from_seed(
                 seed: &[u8; SEED_LEN],
             ) -> ($mod_name::VerifyingKey, $mod_name::SigningKey) {
                 $mod_name::keygen_raw(seed)
+            }
+
+            /// Generates a fresh key pair directly into caller-owned storage and volatile-zeroizes
+            /// stack temporaries (`FIPS 204, Algorithm 1`).
+            pub fn keygen_into<R: CryptoRng + ?Sized>(
+                rng: &mut R,
+                vk_out: &mut $mod_name::VerifyingKey,
+                sk_out: &mut $mod_name::SigningKey,
+            ) -> Result<()> {
+                let mut xi = SecretBytes::new([0u8; SEED_LEN]);
+                rng.try_fill_bytes(xi.expose_secret_mut())?;
+                $mod_name::keygen_raw_into(xi.expose_secret(), vk_out, sk_out);
+                Ok(())
             }
 
             /// Signs `msg` with context `ctx` in deterministic mode (`rnd = [0; 32]`).
@@ -527,12 +591,21 @@ macro_rules! define_ml_dsa_variant {
             type SigningKey = $mod_name::SigningKey;
             type Sig = $mod_name::Signature;
 
+            /// Generates a fresh key pair by value; FIPS/zeroization-critical callers should prefer
+            /// [`Self::keygen_into`] to avoid safe-Rust return-slot staging copies.
             fn keygen<R: CryptoRng + ?Sized>(
                 rng: &mut R,
             ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
-                let mut xi = SecretBytes::new([0u8; SEED_LEN]);
-                rng.try_fill_bytes(xi.expose_secret_mut())?;
-                Ok($mod_name::keygen_raw(xi.expose_secret()))
+                let mut res = Ok((
+                    $mod_name::VerifyingKey::zeroed(),
+                    $mod_name::SigningKey::zeroed(),
+                ));
+                if let Ok((ref mut vk, ref mut sk)) = res
+                    && let Err(e) = Self::keygen_into(rng, vk, sk)
+                {
+                    res = Err(e);
+                }
+                res
             }
 
             fn sign<R: CryptoRng + ?Sized>(

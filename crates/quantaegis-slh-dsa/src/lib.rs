@@ -100,6 +100,14 @@ macro_rules! define_slh_dsa_variant {
                     &self.bytes
                 }
 
+                /// Returns an all-zero placeholder verifying key for in-place initialization.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self {
+                        bytes: [0u8; PK_LEN],
+                    }
+                }
+
                 /// Verifies `sig` over `msg` and domain-separation context `ctx` (`|ctx| <= 255`).
                 pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &Signature) -> Result<()> {
                     self.verify_bytes(msg, ctx, &sig.bytes)
@@ -161,6 +169,15 @@ macro_rules! define_slh_dsa_variant {
                 #[inline]
                 pub fn expose_bytes(&self) -> &[u8; SK_LEN] {
                     self.bytes.expose_secret()
+                }
+
+                /// Returns an all-zero placeholder signing key for in-place heap initialization
+                /// without stack-to-heap secret moves.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self {
+                        bytes: SecretBytes::new([0u8; SK_LEN]),
+                    }
                 }
 
                 /// Extracts the embedded `2n`-byte verifying key (`PK.seed || PK.root`).
@@ -298,24 +315,38 @@ macro_rules! define_slh_dsa_variant {
                 }
             }
 
+            #[cfg(feature = "hazmat")]
             pub(crate) fn keygen_raw(
                 sk_seed: &[u8; N],
                 sk_prf: &[u8; N],
                 pk_seed: &[u8; N],
             ) -> (VerifyingKey, SigningKey) {
-                let (pk_bytes, mut sk_bytes) = crate::slhdsa::keygen_internal::<
+                let mut pair = (VerifyingKey::zeroed(), SigningKey::zeroed());
+                keygen_raw_into(sk_seed, sk_prf, pk_seed, &mut pair.0, &mut pair.1);
+                pair
+            }
+
+            pub(crate) fn keygen_raw_into(
+                sk_seed: &[u8; N],
+                sk_prf: &[u8; N],
+                pk_seed: &[u8; N],
+                vk_out: &mut VerifyingKey,
+                sk_out: &mut SigningKey,
+            ) {
+                crate::slhdsa::keygen_internal_into::<
                     { P::N },
                     { P::D },
                     { P::HP },
                     { P::WOTS_LEN },
                     PK_LEN,
                     SK_LEN,
-                >(sk_seed, sk_prf, pk_seed);
-                let sk = SigningKey {
-                    bytes: SecretBytes::new(sk_bytes),
-                };
-                sk_bytes.zeroize();
-                (VerifyingKey { bytes: pk_bytes }, sk)
+                >(
+                    sk_seed,
+                    sk_prf,
+                    pk_seed,
+                    &mut vk_out.bytes,
+                    sk_out.bytes.expose_secret_mut(),
+                );
             }
 
             /// Low-level FIPS 205 internal algorithms (`Algorithms 18–20`) for NIST ACVP KAT
@@ -382,6 +413,29 @@ macro_rules! define_slh_dsa_variant {
         pub struct $struct_name;
 
         impl $struct_name {
+            /// Generates a fresh key pair directly into caller-owned storage and volatile-zeroizes
+            /// stack temporaries (`FIPS 205, Algorithm 21`).
+            pub fn keygen_into<R: CryptoRng + ?Sized>(
+                rng: &mut R,
+                vk_out: &mut $mod_name::VerifyingKey,
+                sk_out: &mut $mod_name::SigningKey,
+            ) -> Result<()> {
+                let mut sk_seed = SecretBytes::new([0u8; $mod_name::N]);
+                let mut sk_prf = SecretBytes::new([0u8; $mod_name::N]);
+                let mut pk_seed = [0u8; $mod_name::N];
+                rng.try_fill_bytes(sk_seed.expose_secret_mut())?;
+                rng.try_fill_bytes(sk_prf.expose_secret_mut())?;
+                rng.try_fill_bytes(&mut pk_seed)?;
+                $mod_name::keygen_raw_into(
+                    sk_seed.expose_secret(),
+                    sk_prf.expose_secret(),
+                    &pk_seed,
+                    vk_out,
+                    sk_out,
+                );
+                Ok(())
+            }
+
             /// Signs `msg` with context `ctx` in deterministic mode (`opt_rand = PK.seed`).
             pub fn sign_deterministic(
                 sk: &$mod_name::SigningKey,
@@ -397,20 +451,21 @@ macro_rules! define_slh_dsa_variant {
             type SigningKey = $mod_name::SigningKey;
             type Sig = $mod_name::Signature;
 
+            /// Generates a fresh key pair by value; FIPS/zeroization-critical callers should prefer
+            /// [`Self::keygen_into`] to avoid safe-Rust return-slot staging copies.
             fn keygen<R: CryptoRng + ?Sized>(
                 rng: &mut R,
             ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
-                let mut sk_seed = SecretBytes::new([0u8; $mod_name::N]);
-                let mut sk_prf = SecretBytes::new([0u8; $mod_name::N]);
-                let mut pk_seed = [0u8; $mod_name::N];
-                rng.try_fill_bytes(sk_seed.expose_secret_mut())?;
-                rng.try_fill_bytes(sk_prf.expose_secret_mut())?;
-                rng.try_fill_bytes(&mut pk_seed)?;
-                Ok($mod_name::keygen_raw(
-                    sk_seed.expose_secret(),
-                    sk_prf.expose_secret(),
-                    &pk_seed,
-                ))
+                let mut res = Ok((
+                    $mod_name::VerifyingKey::zeroed(),
+                    $mod_name::SigningKey::zeroed(),
+                ));
+                if let Ok((ref mut vk, ref mut sk)) = res
+                    && let Err(e) = Self::keygen_into(rng, vk, sk)
+                {
+                    res = Err(e);
+                }
+                res
             }
 
             fn sign<R: CryptoRng + ?Sized>(
