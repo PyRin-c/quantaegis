@@ -8,6 +8,7 @@ members = [
     "crates/quantaegis-ml-dsa",
     "crates/quantaegis-slh-dsa",
     "crates/quantaegis-fips",
+    "crates/quantaegis-fips-cdylib",
     "crates/quantaegis-hybrid",
     "crates/quantaegis-sdk",
     "crates/quantaegis-ffi",

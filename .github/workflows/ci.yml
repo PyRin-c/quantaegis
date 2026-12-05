@@ -81,9 +81,11 @@ jobs:
         with:
           prefix-key: lint
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Clippy (Rust + C ABI + PyO3 + WASM)
+      - name: Clippy (Rust + C ABI + FIPS cdylib + PyO3 + WASM)
         run: |
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked -p quantaegis-fips-cdylib --all-targets -- -D warnings
+          cargo clippy --locked -p quantaegis-fips-cdylib --features dev-os-getrandom --all-targets -- -D warnings
           cargo clippy --locked -p xtask --all-targets -- -D warnings
           cargo clippy --locked -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
           cargo clippy --locked -p quantaegis-wasm --all-targets -- -D warnings
@@ -148,6 +150,7 @@ jobs:
         run: |
           cargo test --locked --all-targets
           cargo test --locked --doc
+          cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p xtask
       - name: Build C ABI shared library (release) and run C11 smoke test
         run: |
@@ -162,6 +165,66 @@ jobs:
           ./target/release/quantaegis_smoke
       - name: Run full release ignored KAT suite (30,000-cycle ML-KEM + 228 SLH-DSA ACVP + small roundtrips)
         run: cargo test --locked --release -- --ignored
+
+  # ---------------------------------------------------------------------------
+  # 3b. FIPS 140-3 Boundary Verification on Ubuntu 24.04 LTS (LLD + GNU BFD)
+  # ---------------------------------------------------------------------------
+  fips-cdylib-ubuntu-24-04:
+    name: FIPS 140-3 Boundary (ubuntu-24.04, LLD + GNU BFD)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: fips-cdylib-2404
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build, seal, verify, and test libquantaegis_fips.so (default LLD and GNU BFD)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+            -I crates/quantaegis-fips-cdylib/include \
+            crates/quantaegis-fips-cdylib/examples/fips_compliance.c \
+            -ldl -o target/fips_compliance
+
+          verify_linker() {
+            local label="$1"
+            local extra_rustflags="$2"
+            echo "=== FIPS 140-3 Boundary Verification (${label}) ==="
+
+            # Lane A: Isolated Production Submission Artifact (AF_ALG Case 4, zero hazmat, zero dev-os-getrandom)
+            RUSTFLAGS="-D warnings ${extra_rustflags}" \
+              cargo build --locked --release -p quantaegis-fips-cdylib --target-dir "target/fips-submission-${label}"
+            local prod_so="target/fips-submission-${label}/release/libquantaegis_fips.so"
+            test -f "$prod_so"
+            cargo run --locked --release -p xtask -- fips-seal "$prod_so" --require-production
+            cargo run --locked --release -p xtask -- fips-verify "$prod_so" --production
+            local exp_count tot_count
+            exp_count="$(nm -D --defined-only "$prod_so" | awk '{print $3}' | grep -c '^quantaegis_fips_')"
+            tot_count="$(nm -D --defined-only "$prod_so" | wc -l)"
+            echo "nm -D --defined-only ($prod_so): quantaegis_fips_*=$exp_count total=$tot_count"
+            test "$exp_count" -eq 26
+            test "$tot_count" -eq 26
+            ./target/fips_compliance --mode=production-fail-closed "$prod_so"
+
+            # Lane B: Opt-In Non-Submission Dev/CI Profile (full 26-API + tamper + swap + overwrite + contended fork + 128 KiB SLH-DSA)
+            RUSTFLAGS="-D warnings ${extra_rustflags}" \
+              cargo build --locked --release -p quantaegis-fips-cdylib --features dev-os-getrandom --target-dir "target/fips-dev-${label}"
+            local dev_so="target/fips-dev-${label}/release/libquantaegis_fips.so"
+            local dev_unsealed="target/fips-dev-${label}/release/libquantaegis_fips_unsealed.so"
+            cp "$dev_so" "$dev_unsealed"
+            cargo run --locked --release -p xtask -- fips-seal "$dev_so"
+            cargo run --locked --release -p xtask -- fips-verify "$dev_so"
+            ./target/fips_compliance --mode=dev "$dev_so" "$dev_unsealed"
+          }
+
+          verify_linker "lld" ""
+          verify_linker "bfd" "-C link-arg=-fuse-ld=bfd"
 
   # ---------------------------------------------------------------------------
   # 4. Consolidated Ubuntu Python verification (3.10, 3.12, 3.15 via single cp310-abi3
@@ -371,6 +434,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --all-targets
           cargo test --locked --doc
+          cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p xtask
       - name: Run fast release smoke tests (Thin LTO + default stack)
         if: inputs.full_native_kats != true
@@ -512,6 +576,7 @@ jobs:
         run: |
           cargo test --locked --all-targets
           cargo test --locked --doc
+          cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p xtask
       - name: Build C ABI shared library (release) and run Apple Clang C11 smoke test
         run: |

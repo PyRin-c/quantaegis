@@ -53,6 +53,17 @@ pub trait ParentRbgSource {
         dest: &mut [u8],
         requested_security_strength_bits: u16,
     ) -> Result<usize>;
+
+    /// Releases any persistent parent RBGC session/descriptors held by this source.
+    ///
+    /// Invoked on [`crate::FipsModule::zeroize_all`], fail-closed error transitions, and module
+    /// [`Drop`] so persistent parent transforms (e.g., Linux `AF_ALG` sockets) are closed cleanly
+    /// on zeroization or error teardown and re-established on explicit re-initialization.
+    ///
+    /// # Contract for Implementors
+    /// - MUST be idempotent (calling `reset_parent()` repeatedly is safe).
+    /// - MUST NOT panic (it is invoked inside `Drop` paths and fail-closed guards).
+    fn reset_parent(&mut self) {}
 }
 
 /// Configuration for [`crate::FipsModule`].

@@ -70,6 +70,47 @@ impl KeyAlgorithm {
     pub const fn is_ml_kem(self) -> bool {
         matches!(self, Self::MlKem512 | Self::MlKem768 | Self::MlKem1024)
     }
+
+    /// Stable numeric wire discriminant for C ABI boundary serialization.
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::HmacSha256 => 1,
+            Self::MlKem512 => 2,
+            Self::MlKem768 => 3,
+            Self::MlKem1024 => 4,
+            Self::MlDsa44 => 5,
+            Self::MlDsa65 => 6,
+            Self::MlDsa87 => 7,
+            Self::SlhDsaShake128s => 8,
+            Self::SlhDsaShake128f => 9,
+            Self::SlhDsaShake192s => 10,
+            Self::SlhDsaShake192f => 11,
+            Self::SlhDsaShake256s => 12,
+            Self::SlhDsaShake256f => 13,
+        }
+    }
+
+    /// Checked conversion from a numeric wire discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::HmacSha256),
+            2 => Some(Self::MlKem512),
+            3 => Some(Self::MlKem768),
+            4 => Some(Self::MlKem1024),
+            5 => Some(Self::MlDsa44),
+            6 => Some(Self::MlDsa65),
+            7 => Some(Self::MlDsa87),
+            8 => Some(Self::SlhDsaShake128s),
+            9 => Some(Self::SlhDsaShake128f),
+            10 => Some(Self::SlhDsaShake192s),
+            11 => Some(Self::SlhDsaShake192f),
+            12 => Some(Self::SlhDsaShake256s),
+            13 => Some(Self::SlhDsaShake256f),
+            _ => None,
+        }
+    }
 }
 
 /// Permitted operational usage bound to a [`KeyHandle`].
@@ -86,6 +127,33 @@ pub enum KeyUsage {
     MlDsaSigning,
     /// SLH-DSA signing key.
     SlhDsaSigning,
+}
+
+impl KeyUsage {
+    /// Stable numeric wire discriminant for C ABI boundary serialization.
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::HmacSha256 => 1,
+            Self::MlKemStatic => 2,
+            Self::MlKemEphemeral => 3,
+            Self::MlDsaSigning => 4,
+            Self::SlhDsaSigning => 5,
+        }
+    }
+
+    /// Checked conversion from a numeric wire discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::HmacSha256),
+            2 => Some(Self::MlKemStatic),
+            3 => Some(Self::MlKemEphemeral),
+            4 => Some(Self::MlDsaSigning),
+            5 => Some(Self::SlhDsaSigning),
+            _ => None,
+        }
+    }
 }
 
 /// Opaque, instance-bound, generation-checked reference to a secret key (SSP) owned by
@@ -110,6 +178,48 @@ impl KeyHandle {
     #[inline]
     pub const fn usage(self) -> KeyUsage {
         self.usage
+    }
+
+    /// Decomposes this handle into stable raw integer parts `(table_id, slot, generation,
+    /// algorithm, usage)` for crossing a C ABI boundary without exposing Rust struct layout.
+    #[inline]
+    pub const fn to_raw_parts(self) -> (u32, u32, u64, u8, u8) {
+        (
+            self.table_id,
+            self.slot,
+            self.generation,
+            self.algorithm.to_u8(),
+            self.usage.to_u8(),
+        )
+    }
+
+    /// Reconstructs a [`KeyHandle`] from raw C ABI wire parts after validating algorithm and
+    /// usage discriminants. Live slot, `table_id`, and `generation` validity are still enforced
+    /// by the owning [`crate::FipsModule`] on every service call.
+    #[inline]
+    pub const fn from_raw_parts(
+        table_id: u32,
+        slot: u32,
+        generation: u64,
+        algorithm: u8,
+        usage: u8,
+    ) -> Option<Self> {
+        let Some(algorithm) = KeyAlgorithm::from_u8(algorithm) else {
+            return None;
+        };
+        let Some(usage) = KeyUsage::from_u8(usage) else {
+            return None;
+        };
+        if table_id == 0 || generation == 0 {
+            return None;
+        }
+        Some(Self {
+            table_id,
+            slot,
+            generation,
+            algorithm,
+            usage,
+        })
     }
 
     #[inline]

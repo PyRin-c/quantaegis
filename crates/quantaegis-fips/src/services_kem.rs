@@ -220,6 +220,7 @@ macro_rules! impl_ml_kem_keygen_helper {
                 &mut module.state,
                 &mut module.handles,
                 &mut module.drbg,
+                &mut module.parent_rbg,
                 &mut module.cast_tracker,
                 &mut module.ops_since_periodic,
             );
@@ -375,6 +376,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                         &mut self.state,
                         &mut self.handles,
                         &mut self.drbg,
+                        &mut self.parent_rbg,
                         &mut self.cast_tracker,
                         &mut self.ops_since_periodic,
                     );
@@ -395,6 +397,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                         &mut self.state,
                         &mut self.handles,
                         &mut self.drbg,
+                        &mut self.parent_rbg,
                         &mut self.cast_tracker,
                         &mut self.ops_since_periodic,
                     );
@@ -415,6 +418,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                         &mut self.state,
                         &mut self.handles,
                         &mut self.drbg,
+                        &mut self.parent_rbg,
                         &mut self.cast_tracker,
                         &mut self.ops_since_periodic,
                     );
@@ -466,6 +470,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                 &mut self.state,
                 &mut self.handles,
                 &mut self.drbg,
+                &mut self.parent_rbg,
                 &mut self.cast_tracker,
                 &mut self.ops_since_periodic,
             );
@@ -519,6 +524,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                 &mut self.state,
                 &mut self.handles,
                 &mut self.drbg,
+                &mut self.parent_rbg,
                 &mut self.cast_tracker,
                 &mut self.ops_since_periodic,
             );
