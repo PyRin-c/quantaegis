@@ -227,6 +227,32 @@ jobs:
           verify_linker "bfd" "-C link-arg=-fuse-ld=bfd"
 
   # ---------------------------------------------------------------------------
+  # 3C. Miri Undefined Behavior & Strict-Provenance Verification (PR-blocking)
+  # ---------------------------------------------------------------------------
+  miri:
+    name: Miri UB & Strict-Provenance Check (nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-12-05
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-miri-2026-12-05
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Run Miri (-Zmiri-strict-provenance) on core, DRBG, FFI, and FIPS cdylib tests
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: |
+          cargo miri test --locked -p quantaegis-core --lib
+          cargo miri test --locked -p quantaegis-drbg --lib
+          cargo miri test --locked -p quantaegis-ffi --lib
+          cargo miri test --locked -p quantaegis-fips-cdylib --lib
+
+  # ---------------------------------------------------------------------------
   # 4. Consolidated Ubuntu Python verification (3.10, 3.12, 3.15 via single cp310-abi3
   #    wheel, plus dedicated 3.14t free-threaded and PyPy 3.11 builds)
   # ---------------------------------------------------------------------------

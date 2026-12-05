@@ -10,6 +10,7 @@
  * Usage:
  *   ./fips_compliance --mode=dev <sealed_dev_so> <unsealed_dev_so>
  *   ./fips_compliance --mode=production-fail-closed <sealed_prod_so>
+ *   ./fips_compliance --mode=production-fips-host <sealed_prod_so> [unsealed_prod_so]
  */
 
 #define _GNU_SOURCE
@@ -72,6 +73,27 @@ static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void wipe_bytes(uint8_t *buf, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    for (size_t i = 0; i < len; i++) {
+        p[i] = 0;
+    }
+}
+
+static bool read_proc_trimmed(const char *path, char *out, size_t out_cap) {
+    if (out_cap < 2) return false;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, out, out_cap - 1);
+    close(fd);
+    if (n <= 0) return false;
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) {
+        out[--n] = '\0';
+    }
+    return true;
 }
 
 static int wait_child_bounded(pid_t pid, int timeout_ms, int *status_out) {
@@ -192,10 +214,14 @@ static int run_in_child(
     const char *tmpdir,
     const char *label
 ) {
+    fflush(stdout);
+    fflush(stderr);
     pid_t pid = fork();
     CHECK(pid >= 0, "fork() failed");
     if (pid == 0) {
         int rc = fn(a, b, tmpdir);
+        fflush(stdout);
+        fflush(stderr);
         _exit(rc == 0 ? 0 : 1);
     }
     int status = 0;
@@ -327,13 +353,25 @@ static void *lock_holder_worker(void *arg) {
 }
 
 /* ============================================================================
- * Child test 1: Full functional compliance, pre/post/locked fork, 128 KiB stack
+ * Child test 1: Full functional compliance, mandatory >16,384 B reseed,
+ *               pre/post/locked fork, and 128 KiB stack suite (dev or prod OE)
  * ============================================================================ */
-static int test_full_dev_suite(const char *sealed_so, const char *unused, const char *tmpdir) {
-    (void)unused;
-    (void)tmpdir;
+static int run_full_operational_suite(const char *sealed_so, bool expect_production) {
+    if (expect_production) {
+        char fips_flag[16];
+        CHECK(read_proc_trimmed("/proc/sys/crypto/fips_enabled", fips_flag, sizeof(fips_flag)),
+              "production-fips-host requires readable /proc/sys/crypto/fips_enabled");
+        printf("    [HOST] /proc/sys/crypto/fips_enabled = \"%s\"\n", fips_flag);
+        CHECK(strcmp(fips_flag, "1") == 0,
+              "production-fips-host requires /proc/sys/crypto/fips_enabled == \"1\"");
+        char fips_ver[128];
+        if (read_proc_trimmed("/proc/sys/crypto/fips_version", fips_ver, sizeof(fips_ver))) {
+            printf("    [HOST] /proc/sys/crypto/fips_version = \"%s\"\n", fips_ver);
+        }
+    }
+
     fips_api_t api;
-    CHECK(load_fips_api(sealed_so, &api) == 0, "load sealed dev .so");
+    CHECK(load_fips_api(sealed_so, &api) == 0, "load sealed .so");
 
     CHECK(api.abi_version() == QUANTAEGIS_FIPS_ABI_VERSION, "abi_version == 1");
 
@@ -341,10 +379,17 @@ static int test_full_dev_suite(const char *sealed_so, const char *unused, const 
     CHECK(api.show_version(&ver) == QUANTAEGIS_FIPS_OK, "show_version");
     CHECK(ver.abi_version == QUANTAEGIS_FIPS_ABI_VERSION, "ver.abi_version == 1");
     CHECK(ver.security_level == 1, "security_level == 1");
-    CHECK(ver.fips_submission_build == 0, "dev build must report fips_submission_build == 0");
+    CHECK(ver.fips_submission_build == (expect_production ? 1 : 0),
+          expect_production
+              ? "production build must report fips_submission_build == 1"
+              : "dev build must report fips_submission_build == 0");
     CHECK(ver.name[sizeof(ver.name) - 1] == '\0', "name NUL terminated");
     CHECK(ver.version[sizeof(ver.version) - 1] == '\0', "version NUL terminated");
     CHECK(ver.rbg_profile[sizeof(ver.rbg_profile) - 1] == '\0', "rbg_profile NUL terminated");
+    if (expect_production) {
+        printf("    [MODULE] name=\"%s\" version=\"%s\" rbg_profile=\"%s\" submission=%u\n",
+               ver.name, ver.version, ver.rbg_profile, (unsigned)ver.fips_submission_build);
+    }
 
     /* Pre-init status must be Uninitialized without locking or claiming PID. */
     quantaegis_fips_status_t st;
@@ -372,8 +417,11 @@ static int test_full_dev_suite(const char *sealed_so, const char *unused, const 
 
     CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK, "post-init show_status");
     CHECK(st.state == QUANTAEGIS_FIPS_STATE_OPERATIONAL_APPROVED, "OperationalApproved");
-    /* IG 2.4.C: dev-os-getrandom MUST ALWAYS report approved_mode == 0! */
-    CHECK(st.approved_mode == 0, "dev build MUST force approved_mode == 0 (IG 2.4.C)");
+    /* IG 2.4.C: production build reports approved_mode == 1; dev build MUST force 0. */
+    CHECK(st.approved_mode == (expect_production ? 1 : 0),
+          expect_production
+              ? "production build MUST report approved_mode == 1 when OperationalApproved"
+              : "dev build MUST force approved_mode == 0 (IG 2.4.C)");
 
     /* Cold + warm SLH-DSA-SHAKE-256f on a strict 128 KiB pthread stack. */
     pthread_attr_t attr;
@@ -387,8 +435,6 @@ static int test_full_dev_suite(const char *sealed_so, const char *unused, const 
     CHECK(pthread_join(tid, NULL) == 0, "pthread_join");
     pthread_attr_destroy(&attr);
     CHECK(sctx.rc == 0, "128 KiB pthread SLH-DSA-256f cold+warm passed");
-    printf("    [TIMING] init=%.2f ms, slh_dsa_256f cold_keygen+CAST=%.2f ms, cold_sign=%.2f ms, warm_sign=%.2f ms\n",
-           t_init1 - t_init0, sctx.cold_keygen_cast_ms, sctx.cold_sign_ms, sctx.warm_sign_ms);
 
     /* Hash & XOF services (FIPS 180-4 / FIPS 202) */
     uint8_t d32[32], d64[64], xof[48];
@@ -416,24 +462,43 @@ static int test_full_dev_suite(const char *sealed_so, const char *unused, const 
     CHECK(api.destroy_handle(h_hmac) == QUANTAEGIS_FIPS_OK, "destroy hmac handle");
     CHECK(api.hmac_mac(h_hmac, abc, 3, tag, sizeof(tag)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "stale handle rejected");
 
+    /* Mandatory >16,384-byte DRBG reseed exercise:
+     * 520 x 32-byte HMAC keygens = 16,640 bytes (> 2^17 bits = 16,384 bytes), deterministically
+     * triggering at least one 32-byte parent RBGC reseed across the persistent parent session. */
+    double t_reseed0 = now_ms();
+    for (int i = 0; i < 520; i++) {
+        quantaegis_fips_handle_t h_tmp;
+        CHECK(api.hmac_keygen(&h_tmp) == QUANTAEGIS_FIPS_OK, "mandatory reseed loop hmac_keygen");
+        CHECK(api.destroy_handle(h_tmp) == QUANTAEGIS_FIPS_OK, "mandatory reseed loop destroy");
+    }
+    double t_reseed1 = now_ms();
+
     /* ML-KEM-768 static + ephemeral + malformed ephemeral consumption (SP 800-227 §4.2) */
     uint8_t ek[QUANTAEGIS_FIPS_ML_KEM_768_EK_LEN];
     uint8_t ct[QUANTAEGIS_FIPS_ML_KEM_768_CT_LEN];
     uint8_t ss1[32], ss2[32];
     quantaegis_fips_handle_t h_kem_static, h_kem_eph, h_kem_eph_bad;
 
+    double t_kem0 = now_ms();
     CHECK(api.ml_kem_keygen(QUANTAEGIS_FIPS_ML_KEM_768, QUANTAEGIS_FIPS_KEM_USAGE_STATIC, ek, sizeof(ek), &h_kem_static) == QUANTAEGIS_FIPS_OK, "ml_kem_768 static keygen");
+    double t_kem1 = now_ms();
     CHECK(api.ml_kem_encaps(QUANTAEGIS_FIPS_ML_KEM_768, ek, sizeof(ek), ct, sizeof(ct), ss1, sizeof(ss1)) == QUANTAEGIS_FIPS_OK, "ml_kem_768 encaps");
     CHECK(api.ml_kem_decaps(h_kem_static, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_OK, "ml_kem_768 static decaps");
     CHECK(memcmp(ss1, ss2, 32) == 0, "ml_kem_768 shared secret match");
+    wipe_bytes(ss1, sizeof(ss1));
+    wipe_bytes(ss2, sizeof(ss2));
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_static, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "static handle rejected by ephemeral decaps");
     CHECK(api.destroy_handle(h_kem_static) == QUANTAEGIS_FIPS_OK, "destroy static kem handle");
 
+    double t_kem_warm0 = now_ms();
     CHECK(api.ml_kem_keygen(QUANTAEGIS_FIPS_ML_KEM_768, QUANTAEGIS_FIPS_KEM_USAGE_EPHEMERAL, ek, sizeof(ek), &h_kem_eph) == QUANTAEGIS_FIPS_OK, "ml_kem_768 eph keygen");
+    double t_kem_warm1 = now_ms();
     CHECK(api.ml_kem_encaps(QUANTAEGIS_FIPS_ML_KEM_768, ek, sizeof(ek), ct, sizeof(ct), ss1, sizeof(ss1)) == QUANTAEGIS_FIPS_OK, "ml_kem_768 eph encaps");
     CHECK(api.ml_kem_decaps(h_kem_eph, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "eph handle rejected by static decaps");
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_OK, "ml_kem_768 eph decaps");
     CHECK(memcmp(ss1, ss2, 32) == 0, "ml_kem_768 eph ss match");
+    wipe_bytes(ss1, sizeof(ss1));
+    wipe_bytes(ss2, sizeof(ss2));
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "eph handle second use rejected");
 
     /* Malformed ephemeral decaps cases: (NULL, 0), short non-null (ct, 17), and (NULL, >0)
@@ -455,24 +520,40 @@ static int test_full_dev_suite(const char *sealed_so, const char *unused, const 
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, NULL, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "malformed (NULL,1088) returns INVALID_ARG");
     CHECK(ss2[0] == 0xEE && ss2[31] == 0xEE, "caller ss_out preserved on (NULL,1088)");
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "ephemeral handle destroyed after (NULL,1088)");
+    wipe_bytes(ss2, sizeof(ss2));
 
     /* ML-DSA-65 keygen / sign / verify / tamper */
     uint8_t dsa_vk[QUANTAEGIS_FIPS_ML_DSA_65_VK_LEN];
     uint8_t dsa_sig[QUANTAEGIS_FIPS_ML_DSA_65_SIG_LEN];
     quantaegis_fips_handle_t h_dsa;
+    double t_dsa0 = now_ms();
     CHECK(api.ml_dsa_keygen(QUANTAEGIS_FIPS_ML_DSA_65, dsa_vk, sizeof(dsa_vk), &h_dsa) == QUANTAEGIS_FIPS_OK, "ml_dsa_65 keygen");
+    double t_dsa1 = now_ms();
+    double t_dsa_sign0 = now_ms();
     CHECK(api.ml_dsa_sign(h_dsa, abc, 3, (const uint8_t *)"ctx", 3, dsa_sig, sizeof(dsa_sig)) == QUANTAEGIS_FIPS_OK, "ml_dsa_65 sign");
+    double t_dsa_sign1 = now_ms();
     CHECK(api.ml_dsa_verify(QUANTAEGIS_FIPS_ML_DSA_65, dsa_vk, sizeof(dsa_vk), abc, 3, (const uint8_t *)"ctx", 3, dsa_sig, sizeof(dsa_sig)) == QUANTAEGIS_FIPS_OK, "ml_dsa_65 verify");
     dsa_sig[0] ^= 0x80;
     CHECK(api.ml_dsa_verify(QUANTAEGIS_FIPS_ML_DSA_65, dsa_vk, sizeof(dsa_vk), abc, 3, (const uint8_t *)"ctx", 3, dsa_sig, sizeof(dsa_sig)) == QUANTAEGIS_FIPS_ERR_INVALID_SIGNATURE, "ml_dsa_65 tamper");
     CHECK(api.destroy_handle(h_dsa) == QUANTAEGIS_FIPS_OK, "destroy ml_dsa handle");
 
+    printf("    [TIMING] init=%.2f ms, ml_kem_768 cold_kg+CAST=%.2f ms warm_kg=%.2f ms, "
+           "ml_dsa_65 cold_kg+CAST=%.2f ms warm_sign=%.2f ms, "
+           "slh_dsa_256f cold_kg+CAST=%.2f ms cold_sign=%.2f ms warm_sign=%.2f ms, "
+           "reseed_520x_hmac=%.2f ms\n",
+           t_init1 - t_init0,
+           t_kem1 - t_kem0, t_kem_warm1 - t_kem_warm0,
+           t_dsa1 - t_dsa0, t_dsa_sign1 - t_dsa_sign0,
+           sctx.cold_keygen_cast_ms, sctx.cold_sign_ms, sctx.warm_sign_ms,
+           t_reseed1 - t_reseed0);
+
     /* On-demand self-tests (incremental + full 12-PQC) */
     CHECK(api.perform_self_test() == QUANTAEGIS_FIPS_OK, "perform_self_test");
     CHECK(api.perform_full_self_test() == QUANTAEGIS_FIPS_OK, "perform_full_self_test");
 
-    /* Contended-lock post-init fork(): fork WHILE another thread holds MODULE.lock() inside
-     * perform_full_self_test(), with a strict 5s timeout proving pre-lock fork guard never hangs. */
+    /* Negative concurrency stress test (outside the documented quiesced non-exec fork procedure):
+     * fork() while a sibling thread actively invokes perform_full_self_test(), with a strict 5s
+     * timeout proving the pre-lock fork guard rejects the child promptly without deadlocking. */
     lock_holder_ctx_t lh;
     lh.api = &api;
     atomic_init(&lh.entered, 0);
@@ -510,9 +591,22 @@ static int test_full_dev_suite(const char *sealed_so, const char *unused, const 
     CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK && st.state == QUANTAEGIS_FIPS_STATE_ZEROIZED && st.active_handles == 0, "zeroized status");
     CHECK(api.sha256(abc, 3, d32, sizeof(d32)) == QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED, "service blocked after zeroize");
     CHECK(api.init() == QUANTAEGIS_FIPS_OK, "re-init after zeroize");
+    CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK && st.approved_mode == (expect_production ? 1 : 0), "approved_mode after re-init");
     CHECK(api.sha256(abc, 3, d32, sizeof(d32)) == QUANTAEGIS_FIPS_OK, "service works after re-init");
     CHECK(api.zeroize_all() == QUANTAEGIS_FIPS_OK, "final zeroize_all");
     return 0;
+}
+
+static int test_full_dev_suite(const char *sealed_so, const char *unused, const char *tmpdir) {
+    (void)unused;
+    (void)tmpdir;
+    return run_full_operational_suite(sealed_so, false);
+}
+
+static int test_production_fips_host_suite(const char *sealed_prod_so, const char *unused, const char *tmpdir) {
+    (void)unused;
+    (void)tmpdir;
+    return run_full_operational_suite(sealed_prod_so, true);
 }
 
 /* ============================================================================
@@ -663,6 +757,8 @@ static int test_production_fail_closed(const char *sealed_prod_so, const char *u
 }
 
 int main(int argc, char **argv) {
+    (void)setvbuf(stdout, NULL, _IOLBF, 0);
+    (void)setvbuf(stderr, NULL, _IONBF, 0);
     char tmp_template[] = "/tmp/quantaegis_fips_test_XXXXXX";
     const char *tmpdir = mkdtemp(tmp_template);
     if (tmpdir == NULL) {
@@ -679,10 +775,27 @@ int main(int argc, char **argv) {
             NULL,
             tmpdir,
             "Production AF_ALG build fails closed on non-FIPS host & latches ErrorState");
+    } else if (argc >= 3 && strcmp(argv[1], "--mode=production-fips-host") == 0) {
+        printf("=== [FIPS 140-3 C11 Harness] Production FIPS-Host Acceptance Suite (AF_ALG Case 4) ===\n");
+        rc = 0;
+        if (run_in_child(test_production_fips_host_suite, argv[2], NULL, tmpdir,
+                         "Production AF_ALG Case 4 + approved_mode=1 + >16,384 B reseed + 26 APIs + fork + 128 KiB SLH-DSA") != 0) rc = 1;
+        if (rc == 0 && argc >= 4 &&
+            run_in_child(test_unsealed_rejected, argv[3], NULL, tmpdir,
+                         "Production unsealed .so rejected & latches ErrorState") != 0) rc = 1;
+        if (rc == 0 && run_in_child(test_one_byte_tamper_rejected, argv[2], NULL, tmpdir,
+                                    "Production 1-byte tampered .so rejected & latches ErrorState") != 0) rc = 1;
+        if (rc == 0 && run_in_child(test_path_swap_rejected, argv[2], NULL, tmpdir,
+                                    "Production post-dlopen path swap rejected & latches ErrorState") != 0) rc = 1;
+        if (rc == 0 && run_in_child(test_same_inode_overwrite_rejected, argv[2], NULL, tmpdir,
+                                    "Production post-dlopen same-inode overwrite rejected & latches ErrorState") != 0) rc = 1;
+        if (rc == 0) {
+            printf("=== ALL PRODUCTION FIPS-HOST ACCEPTANCE CHECKS PASSED ===\n");
+        }
     } else if (argc >= 4 && strcmp(argv[1], "--mode=dev") == 0) {
         printf("=== [FIPS 140-3 C11 Harness] Full Dev/CI Compliance, Tamper, Fork & 128 KiB Stack Suite ===\n");
         rc = 0;
-        if (run_in_child(test_full_dev_suite, argv[2], NULL, tmpdir, "All 26 C ABI services + IG 2.4.C + pre/contended fork + 128 KiB SLH-DSA") != 0) rc = 1;
+        if (run_in_child(test_full_dev_suite, argv[2], NULL, tmpdir, "All 26 C ABI services + IG 2.4.C + >16,384 B reseed + pre/contended fork + 128 KiB SLH-DSA") != 0) rc = 1;
         if (rc == 0 && run_in_child(test_unsealed_rejected, argv[3], NULL, tmpdir, "Unsealed .so rejected & latches ErrorState") != 0) rc = 1;
         if (rc == 0 && run_in_child(test_one_byte_tamper_rejected, argv[2], NULL, tmpdir, "1-byte tampered .so rejected & latches ErrorState") != 0) rc = 1;
         if (rc == 0 && run_in_child(test_path_swap_rejected, argv[2], NULL, tmpdir, "Post-dlopen path swap rejected & latches ErrorState") != 0) rc = 1;
@@ -694,6 +807,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage:\n");
         fprintf(stderr, "  %s --mode=dev <sealed_dev_so> <unsealed_dev_so>\n", argv[0]);
         fprintf(stderr, "  %s --mode=production-fail-closed <sealed_prod_so>\n", argv[0]);
+        fprintf(stderr, "  %s --mode=production-fips-host <sealed_prod_so> [unsealed_prod_so]\n", argv[0]);
     }
 
     (void)rmdir(tmpdir);
