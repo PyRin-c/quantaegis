@@ -69,7 +69,7 @@ create_exception!(
     quantaegis._native,
     DecryptionError,
     QuantAegisError,
-    "Raised when an envelope is malformed or its authenticated decryption or header authentication fails."
+    "Raised on envelope format/length errors and failed AEAD authentication. Single-key open may also raise PolicyViolationError or InvalidKeyError before authentication."
 );
 create_exception!(
     quantaegis._native,

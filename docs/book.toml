@@ -1,0 +1,16 @@
+[book]
+title = "QuantAegis 利用ガイド"
+language = "ja"
+src = "ja"
+
+[build]
+build-dir = "../target/site/ja"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/PyRin-c/quantaegis"
+no-section-label = true
+additional-css = ["theme/languages.css"]
+
+[output.html.search]
+enable = false

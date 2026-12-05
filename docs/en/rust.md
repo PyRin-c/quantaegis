@@ -1,0 +1,13 @@
+# Rust crates
+
+Use `quantaegis-sdk` to encrypt data for a recipient. From the repository root, run `cargo run --locked -p quantaegis-sdk --example envelope`. The example uses OS randomness for key generation and encapsulation and checks the recovered bytes before it exits.
+
+```rust
+{{#include ../../crates/quantaegis-sdk/examples/envelope.rs}}
+```
+
+`Envelope::seal` returns `Result<Vec<u8>>`. The example propagates errors from key generation, encryption and decryption with `?`. [Envelope methods](../rustdoc/quantaegis_sdk/envelope/struct.Envelope.html) · [Error variants](../rustdoc/quantaegis_core/error/enum.Error.html)
+
+For lower-level operations, consult the crate documentation built from this checkout. [ML-KEM](../rustdoc/quantaegis_ml_kem/index.html) · [ML-DSA](../rustdoc/quantaegis_ml_dsa/index.html) · [SLH-DSA](../rustdoc/quantaegis_slh_dsa/index.html) · [Hybrid schemes](../rustdoc/quantaegis_hybrid/index.html) · [SHA-3](../rustdoc/quantaegis_sha3/index.html) · [DRBG](../rustdoc/quantaegis_drbg/index.html)
+
+`Envelope::open` checks the header's KEM against the policy and the recipient key before authenticating the body. A packet can therefore produce `Error::PolicyViolation` or `Error::InvalidDecapsulationKey` before AEAD verification. When calling primitives directly, provide your own `CryptoRng` implementation. For SLH-DSA on a small stack, use `sign_into` with a caller-supplied signature buffer.

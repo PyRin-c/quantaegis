@@ -1,0 +1,13 @@
+.guide-languages {
+    display: inline-flex;
+    justify-content: flex-end;
+    align-items: baseline;
+    gap: 0.8em;
+    padding: 0.6rem 1.5rem;
+    font-size: 1.4rem;
+    white-space: nowrap;
+}
+
+.guide-languages a { color: var(--links); }
+.guide-languages [aria-current] { font-weight: bold; }
+@media print { .guide-languages { display: none; } }

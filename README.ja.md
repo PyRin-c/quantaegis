@@ -81,6 +81,8 @@ flowchart TB
 
 ## ドキュメント・ポリシー
 
+[日本語利用ガイドの原稿](docs/ja/index.md) · [目次](docs/ja/SUMMARY.md) · [API 対応表](docs/ja/api.md) · [Web 版のビルド手順](docs/README.md)
+
 | ドキュメント | 内容 |
 | :--- | :--- |
 | [SECURITY.md](SECURITY.md) | 成熟度ステージ定義、セキュリティ方針、脆弱性報告プロセス |
