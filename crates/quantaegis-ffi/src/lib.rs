@@ -1339,10 +1339,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffi_ml_kem_768_os_rng_roundtrip_and_guards() {
+    fn ffi_ml_kem_768_derand_roundtrip_and_guards() {
         assert_eq!(quantaegis_abi_version(), 1);
         assert!(!quantaegis_version_string().is_null());
 
+        let d = [0x11u8; 32];
+        let z = [0x22u8; 32];
+        let m = [0x33u8; 32];
         let mut ek = [0u8; ml_kem_768::EK_LEN];
         let mut dk = [0u8; ml_kem_768::DK_LEN];
         let mut ct = [0u8; ml_kem_768::CT_LEN];
@@ -1351,7 +1354,16 @@ mod tests {
 
         unsafe {
             assert_eq!(
-                quantaegis_ml_kem_768_keygen(ek.as_mut_ptr(), ek.len(), dk.as_mut_ptr(), dk.len()),
+                quantaegis_ml_kem_768_keygen_derand(
+                    d.as_ptr(),
+                    d.len(),
+                    z.as_ptr(),
+                    z.len(),
+                    ek.as_mut_ptr(),
+                    ek.len(),
+                    dk.as_mut_ptr(),
+                    dk.len()
+                ),
                 PqcStatus::Ok as c_int
             );
             assert_eq!(
@@ -1363,9 +1375,11 @@ mod tests {
                 PqcStatus::Ok as c_int
             );
             assert_eq!(
-                quantaegis_ml_kem_768_encaps(
+                quantaegis_ml_kem_768_encaps_derand(
                     ek.as_ptr(),
                     ek.len(),
+                    m.as_ptr(),
+                    m.len(),
                     ct.as_mut_ptr(),
                     ct.len(),
                     ss1.as_mut_ptr(),
@@ -1401,6 +1415,48 @@ mod tests {
             // Zeroize helper
             quantaegis_zeroize(ss1.as_mut_ptr(), ss1.len());
             assert_eq!(ss1, [0u8; 32]);
+        }
+    }
+
+    // Skipped under Miri: `getrandom` on Linux probes OS entropy / `dlsym`, which depends on
+    // Miri isolation and host shims. Real OS CSPRNG coverage runs on all native CI targets.
+    #[cfg(not(miri))]
+    #[test]
+    fn ffi_ml_kem_768_os_rng_roundtrip() {
+        let mut ek = [0u8; ml_kem_768::EK_LEN];
+        let mut dk = [0u8; ml_kem_768::DK_LEN];
+        let mut ct = [0u8; ml_kem_768::CT_LEN];
+        let mut ss1 = [0u8; 32];
+        let mut ss2 = [0u8; 32];
+
+        unsafe {
+            assert_eq!(
+                quantaegis_ml_kem_768_keygen(ek.as_mut_ptr(), ek.len(), dk.as_mut_ptr(), dk.len()),
+                PqcStatus::Ok as c_int
+            );
+            assert_eq!(
+                quantaegis_ml_kem_768_encaps(
+                    ek.as_ptr(),
+                    ek.len(),
+                    ct.as_mut_ptr(),
+                    ct.len(),
+                    ss1.as_mut_ptr(),
+                    ss1.len()
+                ),
+                PqcStatus::Ok as c_int
+            );
+            assert_eq!(
+                quantaegis_ml_kem_768_decaps(
+                    dk.as_ptr(),
+                    dk.len(),
+                    ct.as_ptr(),
+                    ct.len(),
+                    ss2.as_mut_ptr(),
+                    ss2.len()
+                ),
+                PqcStatus::Ok as c_int
+            );
+            assert_eq!(ss1, ss2);
         }
     }
 
@@ -1540,7 +1596,11 @@ mod tests {
         }
 
         // Adjacent, non-overlapping buffers (`ek | ct | ss_enc | ss_dec`) are accepted, while the
-        // decaps shared-secret output must not overlap the ciphertext input.
+        // decaps shared-secret output must not overlap the ciphertext input. Uses deterministic
+        // exports so the test stays self-contained under Miri isolation.
+        let d = [0x44u8; 32];
+        let z = [0x55u8; 32];
+        let m = [0x66u8; 32];
         let mut buf = vec![0u8; EK + CT + 32 + 32];
         let base = buf.as_mut_ptr();
         let mut dk = [0u8; DK];
@@ -1548,10 +1608,31 @@ mod tests {
             let (ek, ct) = (base, base.add(EK));
             let (ss_enc, ss_dec) = (base.add(EK + CT), base.add(EK + CT + 32));
             assert_eq!(
-                quantaegis_ml_kem_768_keygen(ek, EK, dk.as_mut_ptr(), DK),
+                quantaegis_ml_kem_768_keygen_derand(
+                    d.as_ptr(),
+                    d.len(),
+                    z.as_ptr(),
+                    z.len(),
+                    ek,
+                    EK,
+                    dk.as_mut_ptr(),
+                    DK
+                ),
                 OK
             );
-            assert_eq!(quantaegis_ml_kem_768_encaps(ek, EK, ct, CT, ss_enc, 32), OK);
+            assert_eq!(
+                quantaegis_ml_kem_768_encaps_derand(
+                    ek,
+                    EK,
+                    m.as_ptr(),
+                    m.len(),
+                    ct,
+                    CT,
+                    ss_enc,
+                    32
+                ),
+                OK
+            );
             assert_eq!(
                 quantaegis_ml_kem_768_decaps(dk.as_ptr(), DK, ct, CT, ct, 32),
                 OVERLAP

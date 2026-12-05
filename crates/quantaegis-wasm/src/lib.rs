@@ -14,7 +14,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::slice;
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 
 use quantaegis_core::{CryptoRng, Error, Kem, Result, Signature, Zeroize};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
@@ -73,6 +73,10 @@ const fn map_err(err: Error) -> i32 {
     }
 }
 
+/// Largest length in bytes that a Rust slice may span (`isize::MAX`, the `slice::from_raw_parts`
+/// limit).
+const MAX_SLICE_LEN: usize = isize::MAX as usize;
+
 unsafe fn in_slice<'a>(
     ptr: *const u8,
     len: usize,
@@ -84,7 +88,11 @@ unsafe fn in_slice<'a>(
         }
         return Err(-1);
     }
-    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes in linear memory.
+    if len > MAX_SLICE_LEN {
+        return Err(-2);
+    }
+    // SAFETY: `ptr` is non-null and `len <= isize::MAX`; caller guarantees `ptr` is valid for
+    // reads of `len` bytes in linear memory.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -99,7 +107,11 @@ unsafe fn out_slice<'a>(
         }
         return Err(-1);
     }
-    // SAFETY: Caller guarantees `ptr` is valid and non-aliasing for writes of `len` bytes.
+    if len > MAX_SLICE_LEN {
+        return Err(-2);
+    }
+    // SAFETY: `ptr` is non-null and `len <= isize::MAX`; caller guarantees `ptr` is valid and
+    // non-aliasing for writes of `len` bytes.
     Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
 
@@ -107,16 +119,30 @@ unsafe fn exact_in<'a, const N: usize>(
     ptr: *const u8,
     len: usize,
 ) -> core::result::Result<&'a [u8; N], i32> {
-    let s = unsafe { in_slice(ptr, len, false)? };
-    s.try_into().map_err(|_| -2)
+    if ptr.is_null() {
+        return Err(-1);
+    }
+    if len != N {
+        return Err(-2);
+    }
+    // SAFETY: `ptr` is non-null and `len == N`; caller guarantees `ptr` is valid for reads of `N`
+    // bytes. `[u8; N]` has alignment 1.
+    Ok(unsafe { &*ptr.cast::<[u8; N]>() })
 }
 
 unsafe fn exact_out<'a, const N: usize>(
     ptr: *mut u8,
     len: usize,
 ) -> core::result::Result<&'a mut [u8; N], i32> {
-    let s = unsafe { out_slice(ptr, len, false)? };
-    s.try_into().map_err(|_| -2)
+    if ptr.is_null() {
+        return Err(-1);
+    }
+    if len != N {
+        return Err(-2);
+    }
+    // SAFETY: `ptr` is non-null and `len == N`; caller guarantees `ptr` is valid and non-aliasing
+    // for writes of `N` bytes. `[u8; N]` has alignment 1.
+    Ok(unsafe { &mut *ptr.cast::<[u8; N]>() })
 }
 
 /// Returns WASM ABI version (`1`).
@@ -125,7 +151,12 @@ pub extern "C" fn quantaegis_wasm_abi_version() -> u32 {
     1
 }
 
-/// Allocates `len` bytes in WASM linear memory (returns null if `len == 0` or allocation fails).
+/// Allocates `len` zero-initialized bytes in WASM linear memory (returns null if `len == 0` or
+/// allocation fails).
+///
+/// Zero-initialization guarantees that freshly allocated output buffers satisfy Rust's
+/// initialized-memory invariant before any mutable byte slice is formed over them (including
+/// error-path cleanup via [`quantaegis_wasm_zeroize_free`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn quantaegis_wasm_alloc(len: usize) -> *mut u8 {
     if len == 0 {
@@ -135,7 +166,7 @@ pub extern "C" fn quantaegis_wasm_alloc(len: usize) -> *mut u8 {
         return core::ptr::null_mut();
     };
     // SAFETY: `len > 0` and alignment 1 is always valid.
-    unsafe { alloc(layout) }
+    unsafe { alloc_zeroed(layout) }
 }
 
 /// Frees `len` bytes previously allocated with [`quantaegis_wasm_alloc`].
@@ -153,10 +184,10 @@ pub unsafe extern "C" fn quantaegis_wasm_free(ptr: *mut u8, len: usize) {
 /// Zeroizes `len` bytes in linear memory (DSE-resistant) and then frees the buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_wasm_zeroize_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > MAX_SLICE_LEN {
         return;
     }
-    // SAFETY: Caller passes valid allocated buffer of length `len`.
+    // SAFETY: Caller passes valid allocated buffer of length `len` (`<= isize::MAX`).
     let buf = unsafe { slice::from_raw_parts_mut(ptr, len) };
     buf.zeroize();
     unsafe { quantaegis_wasm_free(ptr, len) };
@@ -191,6 +222,10 @@ pub extern "C" fn quantaegis_wasm_scrub_stack() {
 }
 
 /// Computes `SHA3-256(input)` into 32-byte `out`.
+///
+/// `input` and `out` may overlap (including in-place hashing): the digest is computed into a
+/// local array while only the input reference is live, and the output reference is created after
+/// the input reference ends.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_wasm_sha3_256(
     input: *const u8,
@@ -198,17 +233,28 @@ pub unsafe extern "C" fn quantaegis_wasm_sha3_256(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {
-    let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
-        return -1;
+    if out.is_null() || out_len != 32 {
+        return -2;
+    }
+    let mut digest = {
+        let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
+            return -1;
+        };
+        Sha3_256::digest(inp)
     };
+    // The input reference is dead here, so the output reference may overlap `input`.
     let Ok(dst) = (unsafe { exact_out::<32>(out, out_len) }) else {
         return -2;
     };
-    *dst = Sha3_256::digest(inp);
+    *dst = digest;
+    digest.zeroize();
     0
 }
 
 /// Computes `SHAKE256(input, out_len * 8)` into `out`.
+///
+/// `input` and `out` may overlap (including in-place use): the full input is absorbed into the
+/// sponge before the output reference is created, and output is then squeezed from the sponge.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_wasm_shake256(
     input: *const u8,
@@ -216,13 +262,22 @@ pub unsafe extern "C" fn quantaegis_wasm_shake256(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {
-    let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
+    if (out.is_null() && out_len != 0) || out_len > MAX_SLICE_LEN {
         return -1;
+    }
+    let mut reader = {
+        let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
+            return -1;
+        };
+        let mut hasher = Shake256::new();
+        hasher.update(inp);
+        hasher.finalize_xof()
     };
+    // The input reference is dead here, so the output reference may overlap `input`.
     let Ok(dst) = (unsafe { out_slice(out, out_len, true) }) else {
         return -1;
     };
-    Shake256::xof(inp, dst);
+    reader.squeeze(dst);
     0
 }
 
@@ -1086,3 +1141,214 @@ define_wasm_slh_dsa!(
     quantaegis_wasm_slh_dsa_shake_256f_sign_deterministic,
     quantaegis_wasm_slh_dsa_shake_256f_verify
 );
+
+#[cfg(test)]
+mod tests {
+    use core::ptr;
+
+    use super::*;
+
+    #[test]
+    fn wasm_abi_version_and_allocator_roundtrip() {
+        assert_eq!(quantaegis_wasm_abi_version(), 1);
+        assert!(quantaegis_wasm_alloc(0).is_null());
+
+        // Null and zero-length frees are safe no-ops.
+        unsafe {
+            quantaegis_wasm_free(ptr::null_mut(), 0);
+            quantaegis_wasm_free(ptr::null_mut(), 64);
+            quantaegis_wasm_zeroize_free(ptr::null_mut(), 0);
+            quantaegis_wasm_zeroize_free(ptr::null_mut(), 64);
+        }
+
+        // Freshly allocated buffer is zero-initialized, so `zeroize_free` and output writes are
+        // sound even without prior caller initialization (verified under Miri).
+        let len = 128;
+        let fresh = quantaegis_wasm_alloc(32);
+        assert!(!fresh.is_null());
+        unsafe {
+            assert_eq!(quantaegis_wasm_sha3_256(b"abc".as_ptr(), 3, fresh, 32), 0);
+            quantaegis_wasm_zeroize_free(fresh, 32);
+        }
+
+        let untouched = quantaegis_wasm_alloc(len);
+        assert!(!untouched.is_null());
+        unsafe {
+            quantaegis_wasm_zeroize_free(untouched, len);
+        }
+
+        // Standard alloc -> write -> read -> free roundtrip.
+        let p = quantaegis_wasm_alloc(len);
+        assert!(!p.is_null());
+        unsafe {
+            ptr::write_bytes(p, 0x5A, len);
+            assert_eq!(slice::from_raw_parts(p, len), &[0x5Au8; 128]);
+            quantaegis_wasm_free(p, len);
+        }
+
+        // Impossible lengths above `isize::MAX` are ignored without constructing a slice.
+        let mut stack_buf = [0xCCu8; 16];
+        unsafe {
+            quantaegis_wasm_zeroize_free(stack_buf.as_mut_ptr(), MAX_SLICE_LEN + 1);
+        }
+        assert_eq!(stack_buf, [0xCCu8; 16]);
+    }
+
+    #[test]
+    fn wasm_scrub_stack_executes_cleanly() {
+        quantaegis_wasm_scrub_stack();
+    }
+
+    #[test]
+    fn wasm_sha3_and_shake_kat_empty_and_guards() {
+        let msg = b"abc";
+        let expected_sha3: [u8; 32] = [
+            0x3a, 0x98, 0x5d, 0xa7, 0x4f, 0xe2, 0x25, 0xb2, 0x04, 0x5c, 0x17, 0x2d, 0x6b, 0xd3,
+            0x90, 0xbd, 0x85, 0x5f, 0x08, 0x6e, 0x3e, 0x9d, 0x52, 0x5b, 0x46, 0xbf, 0xe2, 0x45,
+            0x11, 0x43, 0x15, 0x32,
+        ];
+        let mut digest = [0u8; 32];
+        unsafe {
+            assert_eq!(
+                quantaegis_wasm_sha3_256(msg.as_ptr(), msg.len(), digest.as_mut_ptr(), 32),
+                0
+            );
+            assert_eq!(digest, expected_sha3);
+
+            // Empty null input is allowed for SHA3-256 and SHAKE256.
+            assert_eq!(
+                quantaegis_wasm_sha3_256(ptr::null(), 0, digest.as_mut_ptr(), 32),
+                0
+            );
+            assert_eq!(digest, Sha3_256::digest(b""));
+
+            // SHAKE256 roundtrip + empty/null output allowed when `out_len == 0`.
+            let mut xof = [0u8; 64];
+            assert_eq!(
+                quantaegis_wasm_shake256(msg.as_ptr(), msg.len(), xof.as_mut_ptr(), xof.len()),
+                0
+            );
+            let mut expected_xof = [0u8; 64];
+            Shake256::xof(msg, &mut expected_xof);
+            assert_eq!(xof, expected_xof);
+            assert_eq!(
+                quantaegis_wasm_shake256(ptr::null(), 0, ptr::null_mut(), 0),
+                0
+            );
+
+            // Overlapping / in-place hashing is sound because input references end before output
+            // references are created. Derive both pointers from a single mutable base pointer so
+            // Stacked Borrows provenance stays valid for the in-place call.
+            let mut inplace = [0u8; 64];
+            inplace[..3].copy_from_slice(msg);
+            let p = inplace.as_mut_ptr();
+            assert_eq!(quantaegis_wasm_sha3_256(p.cast_const(), 3, p, 32), 0);
+            assert_eq!(&inplace[..32], &expected_sha3);
+            inplace[..3].copy_from_slice(msg);
+            let p = inplace.as_mut_ptr();
+            assert_eq!(quantaegis_wasm_shake256(p.cast_const(), 3, p, 64), 0);
+            assert_eq!(inplace, expected_xof);
+
+            // Null required output, wrong fixed length, and oversized lengths are rejected before
+            // constructing slices (preserving ABI v1 status codes).
+            assert_eq!(
+                quantaegis_wasm_sha3_256(msg.as_ptr(), msg.len(), ptr::null_mut(), 32),
+                -2
+            );
+            assert_eq!(
+                quantaegis_wasm_sha3_256(msg.as_ptr(), msg.len(), digest.as_mut_ptr(), 16),
+                -2
+            );
+            assert_eq!(
+                quantaegis_wasm_sha3_256(msg.as_ptr(), MAX_SLICE_LEN + 1, digest.as_mut_ptr(), 32),
+                -1
+            );
+            assert_eq!(
+                quantaegis_wasm_shake256(
+                    msg.as_ptr(),
+                    msg.len(),
+                    xof.as_mut_ptr(),
+                    MAX_SLICE_LEN + 1
+                ),
+                -1
+            );
+            assert_eq!(
+                quantaegis_wasm_shake256(ptr::null(), 1, xof.as_mut_ptr(), xof.len()),
+                -1
+            );
+            assert_eq!(
+                quantaegis_wasm_shake256(msg.as_ptr(), msg.len(), ptr::null_mut(), 1),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_export_null_and_length_guards_before_slices() {
+        let mut ek = [0u8; ml_kem_768::EK_LEN];
+        let mut dk = [0u8; ml_kem_768::DK_LEN];
+        let mut ss = [0u8; 32];
+        let ct = [0u8; ml_kem_768::CT_LEN];
+
+        unsafe {
+            // Fixed-size output guards reject null and wrong/oversized lengths.
+            assert_eq!(
+                quantaegis_wasm_ml_kem_768_keygen(
+                    ptr::null_mut(),
+                    ek.len(),
+                    dk.as_mut_ptr(),
+                    dk.len()
+                ),
+                -1
+            );
+            assert_eq!(
+                quantaegis_wasm_ml_kem_768_keygen(ek.as_mut_ptr(), 16, dk.as_mut_ptr(), dk.len()),
+                -2
+            );
+            assert_eq!(
+                quantaegis_wasm_ml_kem_768_keygen(
+                    ek.as_mut_ptr(),
+                    MAX_SLICE_LEN + 1,
+                    dk.as_mut_ptr(),
+                    dk.len()
+                ),
+                -2
+            );
+            // Decapsulation rejects null and oversized lengths before building slices.
+            assert_eq!(
+                quantaegis_wasm_ml_kem_768_decaps(
+                    ptr::null(),
+                    dk.len(),
+                    ct.as_ptr(),
+                    ct.len(),
+                    ss.as_mut_ptr(),
+                    ss.len()
+                ),
+                -1
+            );
+            assert_eq!(
+                quantaegis_wasm_ml_kem_768_decaps(
+                    dk.as_ptr(),
+                    MAX_SLICE_LEN + 1,
+                    ct.as_ptr(),
+                    ct.len(),
+                    ss.as_mut_ptr(),
+                    ss.len()
+                ),
+                -2
+            );
+            // X-Wing deterministic export rejects oversized seed length before dereferencing.
+            assert_eq!(
+                quantaegis_wasm_xwing_keygen_derand(
+                    ss.as_ptr(),
+                    MAX_SLICE_LEN + 1,
+                    ek.as_mut_ptr(),
+                    xwing::EK_LEN,
+                    ss.as_mut_ptr(),
+                    xwing::DK_LEN
+                ),
+                -2
+            );
+        }
+    }
+}
