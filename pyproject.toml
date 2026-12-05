@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "quantaegis"
 version = "0.1.0a0"
 description = "QuantAegis — Pure-Rust Post-Quantum Cryptography Toolkit (FIPS 202/203/204/205, X-Wing, Composite Signatures, RFC 9935/9881/9909) for Python."
-readme = "README.md"
+readme = "python/README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "PyRin" }]
@@ -49,7 +49,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/PyRin-c/quantaegis"
+Documentation = "https://pyrin-c.github.io/quantaegis/en/python.html"
 Repository = "https://github.com/PyRin-c/quantaegis"
+Changelog = "https://github.com/PyRin-c/quantaegis/blob/main/CHANGELOG.md"
 Issues = "https://github.com/PyRin-c/quantaegis/issues"
 Security = "https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md"
 
