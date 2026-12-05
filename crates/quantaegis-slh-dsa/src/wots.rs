@@ -1,10 +1,11 @@
 //! FIPS 205 Section 4.4 (`base_2b`) & Section 5 (`WOTS+`, Algorithms 5–8).
 
 use quantaegis_core::Zeroize;
+use quantaegis_sha3::Shake256;
 
 use crate::address::{Adrs, WOTS_PK, WOTS_PRF};
 use crate::params::{LEN2, W};
-use crate::shake_hash::{finish_t_l, hash_f, prf, start_t_l};
+use crate::shake_hash::{finish_t_l, hash_f, init_t_l, prf};
 
 /// FIPS 205 Algorithm 4: `base_2b(X, b, out_len)` for `1 <= b <= 16`.
 ///
@@ -83,7 +84,8 @@ pub(crate) fn wots_pk_gen<const N: usize, const WOTS_LEN: usize>(
     pk_adrs.set_key_pair_address(kp);
 
     let mut hash_adrs = *adrs;
-    let mut t_l = start_t_l(pk_seed, &pk_adrs);
+    let mut t_l = Shake256::new();
+    init_t_l(&mut t_l, pk_seed, &pk_adrs);
 
     for i in 0..WOTS_LEN {
         #[allow(clippy::cast_possible_truncation)]
@@ -97,7 +99,7 @@ pub(crate) fn wots_pk_gen<const N: usize, const WOTS_LEN: usize>(
         t_l.update(&end_node);
     }
 
-    finish_t_l(t_l)
+    finish_t_l(&mut t_l)
 }
 
 /// FIPS 205 Algorithm 7: `wots_sign(M, SK.seed, PK.seed, ADRS)`.
@@ -147,7 +149,8 @@ pub(crate) fn wots_pk_from_sig<const N: usize, const WOTS_LEN: usize>(
     pk_adrs.set_key_pair_address(kp);
 
     let mut hash_adrs = *adrs;
-    let mut t_l = start_t_l(pk_seed, &pk_adrs);
+    let mut t_l = Shake256::new();
+    init_t_l(&mut t_l, pk_seed, &pk_adrs);
 
     for (i, &d) in digits.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
@@ -160,7 +163,7 @@ pub(crate) fn wots_pk_from_sig<const N: usize, const WOTS_LEN: usize>(
         t_l.update(&end_node);
     }
 
-    finish_t_l(t_l)
+    finish_t_l(&mut t_l)
 }
 
 #[cfg(test)]

@@ -1,0 +1,31 @@
+[package]
+name = "quantaegis-fips"
+description = "FIPS 140-3 Level 1 cryptographic module core (FSM, opaque SSP handle table, IG D.U Case 4 DRBG bridge, hazmat-free CASTs, PCTs, and approved services) for the quantaegis-* workspace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = [
+    "quantaegis-core/std",
+    "quantaegis-sha3/std",
+    "quantaegis-drbg/std",
+    "quantaegis-ml-kem/std",
+    "quantaegis-ml-dsa/std",
+    "quantaegis-slh-dsa/std",
+]
+
+[dependencies]
+quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core", default-features = false }
+quantaegis-drbg = { version = "0.1.0-alpha.0", path = "../quantaegis-drbg", default-features = false }
+quantaegis-ml-dsa = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-dsa", default-features = false }
+quantaegis-ml-kem = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-kem", default-features = false }
+quantaegis-sha3 = { version = "0.1.0-alpha.0", path = "../quantaegis-sha3", default-features = false }
+quantaegis-slh-dsa = { version = "0.1.0-alpha.0", path = "../quantaegis-slh-dsa", default-features = false }
+
+[lints]
+workspace = true

@@ -93,10 +93,9 @@ pub(crate) fn byte_decode_12_mod(bytes: &[u8]) -> Poly {
     poly
 }
 
-/// `ByteEncode_1(Compress_1(F))`: compresses a polynomial to 1-bit coefficients (32 bytes).
+/// `ByteEncode_1(Compress_1(F))`: compresses a polynomial to 1-bit coefficients directly into `out`.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn encode_compressed_1(poly: &Poly) -> [u8; 32] {
-    let mut out = [0u8; 32];
+pub(crate) fn encode_compressed_1_into(poly: &Poly, out: &mut [u8; 32]) {
     for (byte_idx, slot) in out.iter_mut().enumerate() {
         let mut acc = 0u8;
         for bit in 0..8 {
@@ -105,7 +104,6 @@ pub(crate) fn encode_compressed_1(poly: &Poly) -> [u8; 32] {
         }
         *slot = acc;
     }
-    out
 }
 
 /// `Decompress_1(ByteDecode_1(B))`: decodes 32-byte message `m` into polynomial coefficients `{0, 1665}`.

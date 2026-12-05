@@ -44,10 +44,9 @@ fn split_digest<const H: usize, const HP: usize, const A: usize, const K: usize>
     (md, idx_tree, idx_leaf)
 }
 
-/// FIPS 205 Algorithm 18: `slh_keygen_internal(SK.seed, SK.prf, PK.seed)`.
-///
-/// Returns `(pk = PK.seed || PK.root, sk = SK.seed || SK.prf || PK.seed || PK.root)`.
-pub(crate) fn keygen_internal<
+/// FIPS 205 Algorithm 18: `slh_keygen_internal(SK.seed, SK.prf, PK.seed)`, writing `pk` and `sk`
+/// directly into caller-owned storage without allocating a stack copy of `sk`.
+pub(crate) fn keygen_internal_into<
     const N: usize,
     const D: usize,
     const HP: usize,
@@ -58,7 +57,9 @@ pub(crate) fn keygen_internal<
     sk_seed: &[u8; N],
     sk_prf: &[u8; N],
     pk_seed: &[u8; N],
-) -> ([u8; PK_LEN], [u8; SK_LEN]) {
+    pk: &mut [u8; PK_LEN],
+    sk: &mut [u8; SK_LEN],
+) {
     debug_assert_eq!(PK_LEN, 2 * N);
     debug_assert_eq!(SK_LEN, 4 * N);
 
@@ -67,17 +68,13 @@ pub(crate) fn keygen_internal<
     adrs.set_layer_address((D - 1) as u32);
     let pk_root = xmss_treehash::<N, HP, WOTS_LEN>(sk_seed, pk_seed, &adrs, None);
 
-    let mut pk = [0u8; PK_LEN];
     pk[..N].copy_from_slice(pk_seed);
     pk[N..2 * N].copy_from_slice(&pk_root);
 
-    let mut sk = [0u8; SK_LEN];
     sk[..N].copy_from_slice(sk_seed);
     sk[N..2 * N].copy_from_slice(sk_prf);
     sk[2 * N..3 * N].copy_from_slice(pk_seed);
     sk[3 * N..4 * N].copy_from_slice(&pk_root);
-
-    (pk, sk)
 }
 
 /// Validates Pure SLH-DSA context length (`<= 255`).

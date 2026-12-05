@@ -142,6 +142,7 @@ const DIVISION_AUDITED: &[(&str, &str)] = &[
     ("quantaegis-ml-kem", "KyberSlash-free"),
     ("quantaegis-ml-dsa", "division-free"),
     ("quantaegis-slh-dsa", "division-free"),
+    ("quantaegis-fips", "division-free"),
     ("quantaegis-core", "division-free"),
 ];
 
@@ -365,18 +366,101 @@ fn references_division_helper(insn: &Instruction) -> bool {
     })
 }
 
-/// Returns whether the mangled `symbol` contains the `path` segments in order, each encoded as
-/// `<decimal length><identifier>` as both legacy (`_ZN...E`) and v0 (`_R...`) mangling do.
-fn symbol_matches(symbol: &str, path: &[String]) -> bool {
-    let mut rest = symbol;
-    for segment in path {
-        let needle = format!("{}{segment}", segment.len());
-        match rest.find(&needle) {
-            Some(pos) => rest = &rest[pos + needle.len()..],
-            None => return false,
+fn parse_len_prefixed_segments(mut rest: &str, v0_mode: bool) -> Option<Vec<&str>> {
+    let mut segments = Vec::new();
+    while !rest.is_empty() {
+        if v0_mode {
+            // In v0 mangling, optional disambiguators (`s<base62>_`) or separator `_` may
+            // precede an identifier segment.
+            if let Some(after_s) = rest.strip_prefix('s') {
+                let end = after_s.find('_')?;
+                if !after_s[..end].bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                rest = &after_s[end + 1..];
+            }
+            if let Some(after_u) = rest.strip_prefix('_') {
+                rest = after_u;
+            }
         }
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let seg_len: usize = rest[..digits_len].parse().ok()?;
+        rest = &rest[digits_len..];
+        if rest.len() < seg_len {
+            return None;
+        }
+        let (seg, tail) = rest.split_at(seg_len);
+        segments.push(seg);
+        rest = tail;
     }
-    !path.is_empty()
+    Some(segments)
+}
+
+/// Decodes the ordered path identifier segments of a Rust legacy (`_ZN...E`) or v0 (`_R...`)
+/// mangled symbol, stripping optional leading Mach-O `_`, trailing LLVM clone suffixes (`.llvm.*`),
+/// and legacy `17h<16hex>` disambiguator hashes.
+fn decode_mangled_segments(symbol: &str) -> Option<Vec<&str>> {
+    let base = symbol.split('.').next().unwrap_or(symbol);
+    let sym = if base.starts_with("__ZN") || base.starts_with("__R") {
+        &base[1..]
+    } else {
+        base
+    };
+
+    if let Some(body) = sym.strip_prefix("_ZN") {
+        let body = body.strip_suffix('E')?;
+        let mut segments = parse_len_prefixed_segments(body, false)?;
+        if let Some(&last) = segments.last()
+            && last.len() == 17
+            && last.starts_with('h')
+            && last[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            segments.pop();
+        }
+        return (!segments.is_empty()).then_some(segments);
+    }
+
+    if let Some(mut body) = sym.strip_prefix("_R") {
+        // Skip v0 nested path tags (`Nv`, `Nt`, `NC`, `Ns`, `Nl`) down to crate root `C...`.
+        while let Some(tail) = body
+            .strip_prefix("Nv")
+            .or_else(|| body.strip_prefix("Nt"))
+            .or_else(|| body.strip_prefix("NC"))
+            .or_else(|| body.strip_prefix("Ns"))
+            .or_else(|| body.strip_prefix("Nl"))
+        {
+            body = tail;
+        }
+        if let Some(after_c) = body.strip_prefix('C') {
+            body = after_c;
+        }
+        let segments = parse_len_prefixed_segments(body, true)?;
+        return (!segments.is_empty()).then_some(segments);
+    }
+
+    None
+}
+
+/// Returns whether the decoded path of mangled `symbol` ends with the exact contiguous `path`
+/// segments. Rejects both nested inner helpers (e.g., `cast::cast_ml_dsa_44::step_keygen`) AND
+/// intervening path segments (e.g., `cast::helper::cast_ml_dsa_44`).
+fn symbol_matches(symbol: &str, path: &[String]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let Some(segments) = decode_mangled_segments(symbol) else {
+        return false;
+    };
+    if segments.len() < path.len() {
+        return false;
+    }
+    segments[segments.len() - path.len()..]
+        .iter()
+        .zip(path.iter())
+        .all(|(seg, wanted)| *seg == wanted.as_str())
 }
 
 /// Public, non-generic entry points that each audited crate always emits; a missing symbol means
@@ -429,6 +513,15 @@ fn expected_symbols(package: &str) -> Vec<Vec<String>> {
             ],
             &["keygen_internal", "sign_internal", "verify_internal"],
         ),
+        "quantaegis-fips" => vec![
+            path(&["quantaegis_fips", "cast", "run_pqc_cast"]),
+            path(&["quantaegis_fips", "cast", "cast_ml_kem_768"]),
+            path(&["quantaegis_fips", "cast", "cast_ml_dsa_44"]),
+            path(&["quantaegis_fips", "cast", "cast_ml_dsa_44_ct0"]),
+            path(&["quantaegis_fips", "cast", "cast_slh_dsa_128f"]),
+            path(&["quantaegis_fips", "self_test_fips202"]),
+            path(&["quantaegis_fips", "handles", "HandleTable", "zeroize_all"]),
+        ],
         _ => Vec::new(),
     }
 }
@@ -803,6 +896,24 @@ mod tests {
         assert!(!symbol_matches(
             "_ZN17quantaegis_ml_kem11ml_kem_10246hazmat15decaps_internal17h0123456789abcdefE",
             &wanted
+        ));
+        // Nested inner helper MUST NOT satisfy a parent symbol expectation.
+        assert!(!symbol_matches(
+            "_ZN15quantaegis_fips4cast14cast_ml_dsa_4411step_keygen17h0123456789abcdefE",
+            &path(&["cast", "cast_ml_dsa_44"])
+        ));
+        // Intervening path segment (`cast::helper::cast_ml_dsa_44`) MUST NOT match `cast::cast_ml_dsa_44`.
+        assert!(!symbol_matches(
+            "_ZN15quantaegis_fips4cast6helper14cast_ml_dsa_4417h0123456789abcdefE",
+            &path(&["cast", "cast_ml_dsa_44"])
+        ));
+        assert!(!symbol_matches(
+            "_RNvNtNtCs1a2b3c_15quantaegis_fips4cast6helper14cast_ml_dsa_44",
+            &path(&["cast", "cast_ml_dsa_44"])
+        ));
+        assert!(symbol_matches(
+            "_ZN15quantaegis_fips4cast14cast_ml_dsa_4417h0123456789abcdefE.llvm.42",
+            &path(&["cast", "cast_ml_dsa_44"])
         ));
     }
 

@@ -55,8 +55,8 @@ macro_rules! define_ml_kem_variant {
             use quantaegis_core::{CryptoRng, Error, Kem, Result, SecretBytes, SharedSecret, Zeroize};
 
             use crate::mlkem::{
-                mlkem_decaps_internal, mlkem_encaps_internal, mlkem_keygen_internal,
-                validate_decapsulation_key, validate_encapsulation_key,
+                mlkem_decaps_internal_into, mlkem_encaps_internal_into, mlkem_keygen_internal_into,
+                validate_decapsulation_key_ref, validate_encapsulation_key,
             };
             use crate::params::SEED_LEN;
 
@@ -84,6 +84,12 @@ macro_rules! define_ml_kem_variant {
                 pub const fn as_bytes(&self) -> &[u8; EK_LEN] {
                     &self.0
                 }
+
+                /// Returns an all-zero placeholder encapsulation key for in-place initialization.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self([0u8; EK_LEN])
+                }
             }
 
             impl fmt::Debug for EncapsulationKey {
@@ -93,27 +99,57 @@ macro_rules! define_ml_kem_variant {
             }
 
             #[doc = concat!("Validated ", $doc_name, " decapsulation (private) key. Automatically zeroized on drop.")]
-            pub struct DecapsulationKey(SecretBytes<DK_LEN>);
+            pub struct DecapsulationKey {
+                bytes: SecretBytes<DK_LEN>,
+                initialized: bool,
+            }
 
             impl DecapsulationKey {
                 /// Parses and validates a decapsulation key per **FIPS 203, Section 7.3**
                 /// (exact length + coefficient bounds + constant-time `H(ek)` hash check).
                 pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-                    let validated = validate_decapsulation_key::<$k, EK_LEN, DK_LEN>(bytes)?;
-                    Ok(Self(SecretBytes::new(validated)))
+                    validate_decapsulation_key_ref::<$k, EK_LEN, DK_LEN>(bytes)?;
+                    let mut dk = Self::zeroed();
+                    dk.bytes.expose_secret_mut().copy_from_slice(bytes);
+                    dk.initialized = true;
+                    Ok(dk)
+                }
+
+                /// Validates this decapsulation key in place per **FIPS 203, Section 7.3**
+                /// without creating a stack copy of the key material.
+                pub fn validate(&self) -> Result<()> {
+                    if !self.initialized {
+                        return Err(Error::InvalidDecapsulationKey);
+                    }
+                    validate_decapsulation_key_ref::<$k, EK_LEN, DK_LEN>(self.bytes.expose_secret())
                 }
 
                 /// Explicitly borrows the underlying secret key bytes.
                 #[inline]
                 pub const fn expose_bytes(&self) -> &[u8; DK_LEN] {
-                    self.0.expose_secret()
+                    self.bytes.expose_secret()
+                }
+
+                /// Returns an uninitialized all-zero placeholder decapsulation key for in-place
+                /// heap initialization without stack-to-heap secret moves.
+                ///
+                /// Uninitialized (or subsequently zeroized) placeholder keys are rejected by
+                /// [`DecapsulationKey::validate`], [`Kem::decaps`], and `decaps_into` with
+                /// [`Error::InvalidDecapsulationKey`] until populated by `keygen_into`.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self {
+                        bytes: SecretBytes::new([0u8; DK_LEN]),
+                        initialized: false,
+                    }
                 }
             }
 
             impl Zeroize for DecapsulationKey {
                 #[inline]
                 fn zeroize(&mut self) {
-                    self.0.zeroize();
+                    self.bytes.zeroize();
+                    self.initialized = false;
                 }
             }
 
@@ -146,6 +182,12 @@ macro_rules! define_ml_kem_variant {
                 pub const fn as_bytes(&self) -> &[u8; CT_LEN] {
                     &self.0
                 }
+
+                /// Returns an all-zero placeholder ciphertext for in-place initialization.
+                #[inline]
+                pub const fn zeroed() -> Self {
+                    Self([0u8; CT_LEN])
+                }
             }
 
             impl fmt::Debug for Ciphertext {
@@ -157,6 +199,72 @@ macro_rules! define_ml_kem_variant {
             #[doc = concat!($doc_name, " KEM marker type implementing [`quantaegis_core::Kem`].")]
             pub struct $kem_type;
 
+            impl $kem_type {
+                /// Generates a fresh key pair directly into caller-owned storage without creating
+                /// serialized stack copies of the decapsulation key (`FIPS 203, Algorithm 19`).
+                pub fn keygen_into<R: CryptoRng + ?Sized>(
+                    rng: &mut R,
+                    ek_out: &mut EncapsulationKey,
+                    dk_out: &mut DecapsulationKey,
+                ) -> Result<()> {
+                    dk_out.zeroize();
+                    let mut d = SecretBytes::new([0u8; SEED_LEN]);
+                    let mut z = SecretBytes::new([0u8; SEED_LEN]);
+                    rng.try_fill_bytes(d.expose_secret_mut())?;
+                    rng.try_fill_bytes(z.expose_secret_mut())?;
+
+                    mlkem_keygen_internal_into::<$k, $eta1, EK_LEN, DK_LEN>(
+                        d.expose_secret(),
+                        z.expose_secret(),
+                        &mut ek_out.0,
+                        dk_out.bytes.expose_secret_mut(),
+                    );
+                    dk_out.initialized = true;
+                    Ok(())
+                }
+
+                /// Encapsulates directly into caller-owned `ct_out` and `ss_out` without leaving
+                /// an unwiped stack copy of the shared secret (`FIPS 203, Algorithm 20`).
+                pub fn encaps_into<R: CryptoRng + ?Sized>(
+                    ek: &EncapsulationKey,
+                    rng: &mut R,
+                    ct_out: &mut Ciphertext,
+                    ss_out: &mut SharedSecret,
+                ) -> Result<()> {
+                    let mut m = SecretBytes::new([0u8; SEED_LEN]);
+                    rng.try_fill_bytes(m.expose_secret_mut())?;
+
+                    mlkem_encaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
+                        ek.as_bytes(),
+                        m.expose_secret(),
+                        &mut ct_out.0,
+                        ss_out,
+                    );
+                    Ok(())
+                }
+
+                /// Decapsulates directly into caller-owned `ss_out` without leaving an unwiped
+                /// stack copy of the shared secret (`FIPS 203, Algorithm 21`).
+                ///
+                /// Returns [`Error::InvalidDecapsulationKey`] if `dk` is an uninitialized or
+                /// zeroized placeholder.
+                pub fn decaps_into(
+                    dk: &DecapsulationKey,
+                    ct: &Ciphertext,
+                    ss_out: &mut SharedSecret,
+                ) -> Result<()> {
+                    if !dk.initialized {
+                        return Err(Error::InvalidDecapsulationKey);
+                    }
+                    mlkem_decaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
+                        dk.expose_bytes(),
+                        ct.as_bytes(),
+                        ss_out,
+                    );
+                    Ok(())
+                }
+            }
+
             impl Kem for $kem_type {
                 type EncapsulationKey = EncapsulationKey;
                 type DecapsulationKey = DecapsulationKey;
@@ -164,48 +272,56 @@ macro_rules! define_ml_kem_variant {
                 type SharedSecret = SharedSecret;
 
                 /// Generates a fresh key pair (`FIPS 203, Algorithm 19: ML-KEM.KeyGen()`).
+                ///
+                /// Note: returning secret key material by value in safe Rust can leave an
+                /// unzeroized copy in the callee's return staging slot; FIPS/zeroization-critical
+                /// callers should use `keygen_into` directly into caller-owned storage.
                 fn keygen<R: CryptoRng + ?Sized>(
                     rng: &mut R,
                 ) -> Result<(Self::EncapsulationKey, Self::DecapsulationKey)> {
-                    let mut d = SecretBytes::new([0u8; SEED_LEN]);
-                    let mut z = SecretBytes::new([0u8; SEED_LEN]);
-                    rng.try_fill_bytes(d.expose_secret_mut())?;
-                    rng.try_fill_bytes(z.expose_secret_mut())?;
-
-                    let (ek, dk) = mlkem_keygen_internal::<$k, $eta1, EK_LEN, DK_LEN>(
-                        d.expose_secret(),
-                        z.expose_secret(),
-                    );
-                    Ok((EncapsulationKey(ek), DecapsulationKey(SecretBytes::new(dk))))
+                    let mut res = Ok((EncapsulationKey::zeroed(), DecapsulationKey::zeroed()));
+                    if let Ok((ref mut ek, ref mut dk)) = res
+                        && let Err(e) = Self::keygen_into(rng, ek, dk)
+                    {
+                        res = Err(e);
+                    }
+                    res
                 }
 
                 /// Encapsulates a shared secret to `ek` (`FIPS 203, Algorithm 20: ML-KEM.Encaps()`).
+                ///
+                /// Note: returning `SharedSecret` by value in safe Rust can leave an unzeroized
+                /// copy in the callee's return staging slot; FIPS/zeroization-critical callers
+                /// should use `encaps_into` directly into caller-owned storage.
                 fn encaps<R: CryptoRng + ?Sized>(
                     ek: &Self::EncapsulationKey,
                     rng: &mut R,
                 ) -> Result<(Self::Ciphertext, Self::SharedSecret)> {
-                    let mut m = SecretBytes::new([0u8; SEED_LEN]);
-                    rng.try_fill_bytes(m.expose_secret_mut())?;
-
-                    let (ct, ss) =
-                        mlkem_encaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
-                            ek.as_bytes(),
-                            m.expose_secret(),
-                        );
-                    Ok((Ciphertext(ct), ss))
+                    let mut res = Ok((Ciphertext::zeroed(), SharedSecret::new([0u8; 32])));
+                    if let Ok((ref mut ct, ref mut ss)) = res
+                        && let Err(e) = Self::encaps_into(ek, rng, ct, ss)
+                    {
+                        res = Err(e);
+                    }
+                    res
                 }
 
                 /// Decapsulates `ct` using `dk` (`FIPS 203, Algorithm 21: ML-KEM.Decaps()`).
+                ///
+                /// Note: returning `SharedSecret` by value in safe Rust can leave an unzeroized
+                /// copy in the callee's return staging slot; FIPS/zeroization-critical callers
+                /// should use `decaps_into` directly into caller-owned storage.
                 fn decaps(
                     dk: &Self::DecapsulationKey,
                     ct: &Self::Ciphertext,
                 ) -> Result<Self::SharedSecret> {
-                    Ok(
-                        mlkem_decaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
-                            dk.expose_bytes(),
-                            ct.as_bytes(),
-                        ),
-                    )
+                    let mut res = Ok(SharedSecret::new([0u8; 32]));
+                    if let Ok(ref mut ss) = res
+                        && let Err(e) = Self::decaps_into(dk, ct, ss)
+                    {
+                        res = Err(e);
+                    }
+                    res
                 }
             }
 
@@ -223,8 +339,15 @@ macro_rules! define_ml_kem_variant {
                     d: &[u8; SEED_LEN],
                     z: &[u8; SEED_LEN],
                 ) -> (EncapsulationKey, DecapsulationKey) {
-                    let (ek, dk) = mlkem_keygen_internal::<$k, $eta1, EK_LEN, DK_LEN>(d, z);
-                    (EncapsulationKey(ek), DecapsulationKey(SecretBytes::new(dk)))
+                    let mut pair = (EncapsulationKey::zeroed(), DecapsulationKey::zeroed());
+                    mlkem_keygen_internal_into::<$k, $eta1, EK_LEN, DK_LEN>(
+                        d,
+                        z,
+                        &mut pair.0.0,
+                        pair.1.bytes.expose_secret_mut(),
+                    );
+                    pair.1.initialized = true;
+                    pair
                 }
 
                 /// `ML-KEM.Encaps_internal(ek, m)` (FIPS 203, Algorithm 17).
@@ -232,23 +355,40 @@ macro_rules! define_ml_kem_variant {
                     ek: &EncapsulationKey,
                     m: &[u8; SEED_LEN],
                 ) -> (Ciphertext, SharedSecret) {
-                    let (ct, ss) =
-                        mlkem_encaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
-                            ek.as_bytes(),
-                            m,
-                        );
-                    (Ciphertext(ct), ss)
+                    let mut pair = (Ciphertext::zeroed(), SharedSecret::new([0u8; 32]));
+                    mlkem_encaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
+                        ek.as_bytes(),
+                        m,
+                        &mut pair.0.0,
+                        &mut pair.1,
+                    );
+                    pair
                 }
 
                 /// `ML-KEM.Decaps_internal(dk, c)` (FIPS 203, Algorithm 18).
+                ///
+                /// # Preconditions
+                /// `dk` MUST be an initialized, validated [`DecapsulationKey`] produced by
+                /// [`DecapsulationKey::from_bytes`], [`Kem::keygen`], `keygen_into`, or
+                /// [`keygen_internal`] — never an uninitialized [`DecapsulationKey::zeroed`]
+                /// placeholder or a previously zeroized key. Unlike [`Kem::decaps`] and
+                /// `decaps_into`, this raw KAT entry point is infallible and relies on the caller
+                /// to uphold this precondition (checked via `debug_assert!` in debug builds).
                 pub fn decaps_internal(
                     dk: &DecapsulationKey,
                     ct: &Ciphertext,
                 ) -> SharedSecret {
-                    mlkem_decaps_internal::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
+                    debug_assert!(
+                        dk.initialized,
+                        "hazmat::decaps_internal requires an initialized DecapsulationKey"
+                    );
+                    let mut ss = SharedSecret::new([0u8; 32]);
+                    mlkem_decaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
                         dk.expose_bytes(),
                         ct.as_bytes(),
-                    )
+                        &mut ss,
+                    );
+                    ss
                 }
             }
         }
@@ -354,5 +494,48 @@ mod rng_failure_tests {
             Err(Error::RngFailure)
         ));
         assert_eq!(fail_rng.calls, 1);
+    }
+
+    #[test]
+    fn placeholder_and_zeroized_decapsulation_keys_are_rejected() {
+        use quantaegis_core::{SharedSecret, Zeroize};
+
+        let ct = ml_kem_768::Ciphertext::zeroed();
+        let placeholder = ml_kem_768::DecapsulationKey::zeroed();
+        let mut ss = SharedSecret::new([0xAA; 32]);
+
+        assert!(matches!(
+            placeholder.validate(),
+            Err(Error::InvalidDecapsulationKey)
+        ));
+        assert!(matches!(
+            MlKem768::decaps(&placeholder, &ct),
+            Err(Error::InvalidDecapsulationKey)
+        ));
+        assert!(matches!(
+            MlKem768::decaps_into(&placeholder, &ct, &mut ss),
+            Err(Error::InvalidDecapsulationKey)
+        ));
+        assert_eq!(ss.expose_secret(), &[0xAA; 32]);
+
+        let mut ok_rng = FailAfterNCalls {
+            succeed_calls: 2,
+            calls: 0,
+        };
+        let mut ek = ml_kem_768::EncapsulationKey::zeroed();
+        let mut dk = ml_kem_768::DecapsulationKey::zeroed();
+        MlKem768::keygen_into(&mut ok_rng, &mut ek, &mut dk).expect("keygen_into succeeds");
+        dk.validate().expect("generated key passes §7.3 check");
+
+        dk.zeroize();
+        assert!(matches!(dk.validate(), Err(Error::InvalidDecapsulationKey)));
+        assert!(matches!(
+            MlKem768::decaps(&dk, &ct),
+            Err(Error::InvalidDecapsulationKey)
+        ));
+        assert!(matches!(
+            MlKem768::decaps_into(&dk, &ct, &mut ss),
+            Err(Error::InvalidDecapsulationKey)
+        ));
     }
 }

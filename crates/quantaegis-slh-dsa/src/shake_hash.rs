@@ -34,20 +34,20 @@ pub(crate) fn hash_h<const N: usize>(
     out
 }
 
-/// Starts a streaming `T_l(PK.seed, ADRS, ...)` hash sponge absorbing `PK.seed || ADRS`.
+/// Initializes a caller-owned `T_l(PK.seed, ADRS, ...)` hash sponge in place without moving the
+/// sponge by value across stack frames.
 #[inline]
-pub(crate) fn start_t_l<const N: usize>(pk_seed: &[u8; N], adrs: &Adrs) -> Shake256 {
-    let mut h = Shake256::new();
+pub(crate) fn init_t_l<const N: usize>(h: &mut Shake256, pk_seed: &[u8; N], adrs: &Adrs) {
     h.update(pk_seed);
     h.update(adrs.as_bytes());
-    h
 }
 
-/// Finishes a streaming `T_l` sponge, squeezing `N` bytes.
+/// Finishes a caller-owned `T_l` sponge in place via `&mut`, squeezing `N` bytes without moving
+/// the sponge by value onto a callee's stack frame.
 #[inline]
-pub(crate) fn finish_t_l<const N: usize>(h: Shake256) -> [u8; N] {
+pub(crate) fn finish_t_l<const N: usize>(h: &mut Shake256) -> [u8; N] {
     let mut out = [0u8; N];
-    h.finalize_xof().squeeze(&mut out);
+    h.finalize_xof_into(&mut out);
     out
 }
 
@@ -55,24 +55,23 @@ pub(crate) fn finish_t_l<const N: usize>(h: Shake256) -> [u8; N] {
 ///
 /// Accepts optional Pure SLH-DSA prefix (`Some((ctx, msg))` for `0x00 || len(ctx) || ctx || msg`,
 /// or `None` when `msg` is already `M'` in `slh_sign_internal`).
+///
+/// Uses in-place [`Shake256::xof_chunks`] so the sponge absorbing `SK.prf` is never copied by
+/// value onto a callee's stack frame before zeroization.
 pub(crate) fn prf_msg<const N: usize>(
     sk_prf: &[u8; N],
     opt_rand: &[u8; N],
     pure_ctx: Option<&[u8]>,
     msg: &[u8],
 ) -> [u8; N] {
-    let mut h = Shake256::new();
-    h.update(sk_prf);
-    h.update(opt_rand);
+    let mut out = [0u8; N];
     if let Some(ctx) = pure_ctx {
         #[allow(clippy::cast_possible_truncation)]
         let prefix = [0u8, ctx.len() as u8];
-        h.update(&prefix);
-        h.update(ctx);
+        Shake256::xof_chunks(&[sk_prf, opt_rand, &prefix, ctx, msg], &mut out);
+    } else {
+        Shake256::xof_chunks(&[sk_prf, opt_rand, msg], &mut out);
     }
-    h.update(msg);
-    let mut out = [0u8; N];
-    h.finalize_xof().squeeze(&mut out);
     out
 }
 
@@ -84,18 +83,13 @@ pub(crate) fn h_msg<const N: usize, const M: usize>(
     pure_ctx: Option<&[u8]>,
     msg: &[u8],
 ) -> [u8; M] {
-    let mut h = Shake256::new();
-    h.update(r);
-    h.update(pk_seed);
-    h.update(pk_root);
+    let mut out = [0u8; M];
     if let Some(ctx) = pure_ctx {
         #[allow(clippy::cast_possible_truncation)]
         let prefix = [0u8, ctx.len() as u8];
-        h.update(&prefix);
-        h.update(ctx);
+        Shake256::xof_chunks(&[r, pk_seed, pk_root, &prefix, ctx, msg], &mut out);
+    } else {
+        Shake256::xof_chunks(&[r, pk_seed, pk_root, msg], &mut out);
     }
-    h.update(msg);
-    let mut out = [0u8; M];
-    h.finalize_xof().squeeze(&mut out);
     out
 }

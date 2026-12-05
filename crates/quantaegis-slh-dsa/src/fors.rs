@@ -1,9 +1,10 @@
 //! FIPS 205 Section 8: FORS (Forest of Random Subsets, Algorithms 14–17).
 
 use quantaegis_core::Zeroize;
+use quantaegis_sha3::Shake256;
 
 use crate::address::{Adrs, FORS_PRF, FORS_ROOTS};
-use crate::shake_hash::{finish_t_l, hash_f, hash_h, prf, start_t_l};
+use crate::shake_hash::{finish_t_l, hash_f, hash_h, init_t_l, prf};
 use crate::wots::base_2b;
 
 /// Maximum FORS tree height `a` across all FIPS 205 parameter sets (`14` for 192s / 256s).
@@ -47,7 +48,8 @@ pub(crate) fn fors_sign_and_pk<const N: usize, const A: usize, const K: usize>(
     let mut pk_adrs = *adrs;
     pk_adrs.set_type_and_clear(FORS_ROOTS);
     pk_adrs.set_key_pair_address(adrs.get_key_pair_address());
-    let mut pk_hasher = start_t_l(pk_seed, &pk_adrs);
+    let mut pk_hasher = Shake256::new();
+    init_t_l(&mut pk_hasher, pk_seed, &pk_adrs);
 
     let mut tree_adrs = *adrs;
     let leaves_per_tree = 1u32 << A;
@@ -106,7 +108,7 @@ pub(crate) fn fors_sign_and_pk<const N: usize, const A: usize, const K: usize>(
         pk_hasher.update(&stack[0]);
     }
 
-    finish_t_l(pk_hasher)
+    finish_t_l(&mut pk_hasher)
 }
 
 /// FIPS 205 Algorithm 17: `fors_pkFromSig(SIG_FORS, md, PK.seed, ADRS)`.
@@ -124,7 +126,8 @@ pub(crate) fn fors_pk_from_sig<const N: usize, const A: usize, const K: usize>(
     let mut pk_adrs = *adrs;
     pk_adrs.set_type_and_clear(FORS_ROOTS);
     pk_adrs.set_key_pair_address(adrs.get_key_pair_address());
-    let mut pk_hasher = start_t_l(pk_seed, &pk_adrs);
+    let mut pk_hasher = Shake256::new();
+    init_t_l(&mut pk_hasher, pk_seed, &pk_adrs);
 
     let mut tree_adrs = *adrs;
     let tree_sig_stride = (1 + A) * N;
@@ -160,7 +163,7 @@ pub(crate) fn fors_pk_from_sig<const N: usize, const A: usize, const K: usize>(
         pk_hasher.update(&node);
     }
 
-    finish_t_l(pk_hasher)
+    finish_t_l(&mut pk_hasher)
 }
 
 #[cfg(test)]

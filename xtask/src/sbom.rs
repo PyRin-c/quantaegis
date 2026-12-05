@@ -5,8 +5,9 @@
 //! JSON SBOM at `target/sbom/quantaegis-workspace.cdx.json`.
 //!
 //! Enforced invariants:
-//! 1. All Layer 1 primitive crates (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`,
-//!    `quantaegis-slh-dsa`) have ZERO external third-party dependencies.
+//! 1. All Layer 1 primitive crates (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-drbg`,
+//!    `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`) and the FIPS 140-3 module
+//!    core (`quantaegis-fips`) have ZERO external third-party dependencies.
 //! 2. No OpenSSL / native C TLS linkage (`openssl`, `openssl-sys`) appears anywhere.
 //! 3. Every external crate originates solely from `crates.io-index` (no unpinned git/unknown registries).
 //! 4. Every package license satisfies the workspace permissive allow-list matching `deny.toml`.
@@ -27,6 +28,7 @@ const LAYER1_CRATES: &[&str] = &[
     "quantaegis-ml-kem",
     "quantaegis-ml-dsa",
     "quantaegis-slh-dsa",
+    "quantaegis-fips",
 ];
 
 const FORBIDDEN_CRATES: &[&str] = &["openssl", "openssl-sys"];
@@ -1125,30 +1127,110 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
         });
     }
 
-    // Policy Rule 1: Layer 1 primitives must have ZERO external dependencies.
-    let mut layer1_verified = 0usize;
+    // Build maps for transitive policy checks and reproducible SBOM graph.
+    // Membership is derived strictly from Cargo's `workspace_members` IDs (so an external
+    // source-less path dependency outside the workspace can never pass as a workspace member).
+    let mut id_to_pkg: BTreeMap<&str, &Json> = BTreeMap::new();
+    let mut id_is_workspace: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut name_to_ws_id: BTreeMap<&str, &str> = BTreeMap::new();
     for pkg in packages {
-        let name = pkg.get("name").and_then(Json::as_str).unwrap_or("");
-        if !LAYER1_CRATES.contains(&name) {
-            continue;
+        if let Some(id) = pkg.get("id").and_then(Json::as_str) {
+            let is_ws = workspace_members.contains(id);
+            id_to_pkg.insert(id, pkg);
+            id_is_workspace.insert(id, is_ws);
+            if is_ws && let Some(name) = pkg.get("name").and_then(Json::as_str) {
+                name_to_ws_id.insert(name, id);
+            }
         }
+    }
+
+    // Extract normal + build dependency edges by resolved package ID from `resolve.nodes`.
+    let mut dep_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut normal_build_edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    if let Some(nodes) = meta
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Json::as_array)
+    {
+        for node in nodes {
+            if let Some(id) = node.get("id").and_then(Json::as_str) {
+                if let Some(bom_ref) = id_to_bom_ref.get(id) {
+                    let mut targets: Vec<String> = node
+                        .get("dependencies")
+                        .and_then(Json::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|d| {
+                                    d.as_str().and_then(|s| id_to_bom_ref.get(s)).cloned()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    targets.sort();
+                    targets.dedup();
+                    dep_edges.insert(bom_ref.clone(), targets);
+                }
+
+                let nb_targets: Vec<&str> = node
+                    .get("deps")
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|d| {
+                                let pkg_id = d.get("pkg").and_then(Json::as_str)?;
+                                let is_nb = d.get("dep_kinds").and_then(Json::as_array).is_none_or(
+                                    |kinds| {
+                                        kinds.is_empty()
+                                            || kinds.iter().any(|k| {
+                                                let kind = k.get("kind").and_then(|v| {
+                                                    if v.is_null() { None } else { v.as_str() }
+                                                });
+                                                kind.is_none() || kind == Some("build")
+                                            })
+                                    },
+                                );
+                                is_nb.then_some(pkg_id)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                normal_build_edges.insert(id, nb_targets);
+            }
+        }
+    }
+
+    // Policy Rule 1: Layer 1 primitives & `quantaegis-fips` must have ZERO external normal/build
+    // dependencies (both directly AND transitively), and `quantaegis-fips` must NEVER resolve any
+    // `hazmat` feature across its normal/build closure under no-default, default, or all-features.
+    let mut layer1_verified = 0usize;
+    for &root_name in LAYER1_CRATES {
+        let root_id = *name_to_ws_id.get(root_name).ok_or_else(|| {
+            format!("missing Layer 1 / FIPS crate `{root_name}` in cargo metadata")
+        })?;
         layer1_verified += 1;
-        let deps = pkg
-            .get("dependencies")
-            .and_then(Json::as_array)
-            .ok_or_else(|| format!("missing `dependencies` for {name}"))?;
-        for dep in deps {
-            let dep_name = dep.get("name").and_then(Json::as_str).unwrap_or("");
-            let dep_kind = dep
-                .get("kind")
-                .and_then(|v| if v.is_null() { None } else { v.as_str() });
-            // Check both normal (`None`) and build (`Some("build")`) dependencies.
-            if (dep_kind.is_none() || dep_kind == Some("build"))
-                && !workspace_names.contains(dep_name)
-            {
+
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec![root_id];
+        while let Some(cur_id) = stack.pop() {
+            if !visited.insert(cur_id) {
+                continue;
+            }
+            if !id_is_workspace.get(cur_id).copied().unwrap_or(false) {
+                let dep_name = id_to_pkg
+                    .get(cur_id)
+                    .and_then(|p| p.get("name"))
+                    .and_then(Json::as_str)
+                    .unwrap_or(cur_id);
                 return Err(format!(
-                    "Layer 1 crate `{name}` has forbidden external dependency `{dep_name}`"
+                    "Layer 1 / FIPS crate `{root_name}` transitively depends on forbidden external crate `{dep_name}`"
                 ));
+            }
+            if let Some(nexts) = normal_build_edges.get(cur_id) {
+                for &next_id in nexts {
+                    if !visited.contains(next_id) {
+                        stack.push(next_id);
+                    }
+                }
             }
         }
     }
@@ -1158,33 +1240,7 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
             LAYER1_CRATES.len()
         ));
     }
-
-    // Build reproducible sorted dependency graph from `resolve.nodes`.
-    let mut dep_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some(nodes) = meta
-        .get("resolve")
-        .and_then(|r| r.get("nodes"))
-        .and_then(Json::as_array)
-    {
-        for node in nodes {
-            if let Some(id) = node.get("id").and_then(Json::as_str)
-                && let Some(bom_ref) = id_to_bom_ref.get(id)
-            {
-                let mut targets: Vec<String> = node
-                    .get("dependencies")
-                    .and_then(Json::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|d| d.as_str().and_then(|s| id_to_bom_ref.get(s)).cloned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                targets.sort();
-                targets.dedup();
-                dep_edges.insert(bom_ref.clone(), targets);
-            }
-        }
-    }
+    verify_fips_resolved_no_hazmat()?;
 
     // Sort components deterministically for reproducible SBOM hashing.
     pkg_list.sort_by(|a, b| a.bom_ref.cmp(&b.bom_ref));
@@ -1311,4 +1367,106 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
     }
 
     Ok(())
+}
+
+/// Checks a `cargo tree -f "{p} [{f}]"` output for any resolved `hazmat` feature across
+/// `quantaegis-fips`'s normal/build dependency graph.
+fn check_tree_output_no_hazmat(tree_output: &str, profile: &str) -> Result<(), String> {
+    let mut saw_fips = false;
+    for raw_line in tree_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains("quantaegis-fips ") {
+            saw_fips = true;
+        }
+        let open = line.rfind('[').ok_or_else(|| {
+            format!("unexpected cargo tree line without feature brackets ({profile}): `{line}`")
+        })?;
+        let close = line[open..].find(']').ok_or_else(|| {
+            format!(
+                "unexpected cargo tree line with unclosed feature bracket ({profile}): `{line}`"
+            )
+        })? + open;
+        let feats = &line[open + 1..close];
+        if feats.split(',').map(str::trim).any(|feat| feat == "hazmat") {
+            return Err(format!(
+                "`quantaegis-fips` resolved forbidden `hazmat` feature under `{profile}`: `{line}`"
+            ));
+        }
+    }
+    if !saw_fips {
+        return Err(format!(
+            "`cargo tree` output for `{profile}` did not contain `quantaegis-fips`"
+        ));
+    }
+    Ok(())
+}
+
+/// Invokes Cargo's own feature resolver scoped strictly to `quantaegis-fips`'s normal/build graph
+/// (under `--no-default-features`, default features, and `--all-features`) so default features,
+/// forwarded `dep/hazmat` features, or transitive feature unification cannot enable `hazmat`.
+fn verify_fips_resolved_no_hazmat() -> Result<(), String> {
+    let profiles: &[(&str, &[&str])] = &[
+        ("no-default-features", &["--no-default-features"]),
+        ("default-features", &[]),
+        ("all-features", &["--all-features"]),
+    ];
+    for &(label, extra_args) in profiles {
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "tree",
+            "--locked",
+            "-p",
+            "quantaegis-fips",
+            "-e",
+            "normal,build",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "-f",
+            "{p} [{f}]",
+        ]);
+        cmd.args(extra_args);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed to run `cargo tree` ({label}): {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("`cargo tree` ({label}) failed: {stderr}"));
+        }
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|e| format!("`cargo tree` ({label}) produced non-UTF-8 output: {e}"))?;
+        check_tree_output_no_hazmat(&stdout, label)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_tree_output_no_hazmat;
+
+    #[test]
+    fn fips_resolved_feature_check_accepts_clean_graph_and_rejects_hazmat() {
+        let clean = "\
+quantaegis-fips v0.1.0-alpha.0 (/ws/crates/quantaegis-fips) [default,std]
+quantaegis-ml-kem v0.1.0-alpha.0 (/ws/crates/quantaegis-ml-kem) [std]
+quantaegis-ml-dsa v0.1.0-alpha.0 (/ws/crates/quantaegis-ml-dsa) [std] (*)
+";
+        assert!(check_tree_output_no_hazmat(clean, "all-features").is_ok());
+
+        let leaked_default = "\
+quantaegis-fips v0.1.0-alpha.0 (/ws/crates/quantaegis-fips) [default]
+quantaegis-ml-kem v0.1.0-alpha.0 (/ws/crates/quantaegis-ml-kem) [default,hazmat]
+";
+        assert!(check_tree_output_no_hazmat(leaked_default, "default-features").is_err());
+
+        let leaked_forwarded = "\
+quantaegis-fips v0.1.0-alpha.0 (/ws/crates/quantaegis-fips) [std]
+quantaegis-slh-dsa v0.1.0-alpha.0 (/ws/crates/quantaegis-slh-dsa) [hazmat,std] (*)
+";
+        assert!(check_tree_output_no_hazmat(leaked_forwarded, "all-features").is_err());
+    }
 }

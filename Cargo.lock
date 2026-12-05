@@ -379,6 +379,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quantaegis-fips"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "quantaegis-core",
+ "quantaegis-drbg",
+ "quantaegis-ml-dsa",
+ "quantaegis-ml-kem",
+ "quantaegis-sha3",
+ "quantaegis-slh-dsa",
+]
+
+[[package]]
 name = "quantaegis-hybrid"
 version = "0.1.0-alpha.0"
 dependencies = [

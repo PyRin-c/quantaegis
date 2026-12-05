@@ -4,12 +4,12 @@
 //! `K-PKE` MUST NOT be used directly as a standalone encryption scheme; it is strictly the
 //! underlying component wrapped by ML-KEM's Fujisaki-Okamoto transform (`mlkem.rs`).
 
-use quantaegis_core::Zeroize;
+use quantaegis_core::{SecretBytes, Zeroize};
 use quantaegis_sha3::Sha3_512;
 
 use crate::encoding::{
     byte_decode_12_mod, byte_encode_12, decode_decompressed, decode_decompressed_1,
-    encode_compressed, encode_compressed_1,
+    encode_compressed, encode_compressed_1_into,
 };
 use crate::ntt::{intt, multiply_ntts_acc, polyvec_dot_ntt, polyvec_intt, polyvec_ntt};
 use crate::params::{POLY_BYTES, SEED_LEN};
@@ -30,12 +30,15 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
 
     // Algorithm 13, line 1: (rho, sigma) <- G(d || k) (FIPS 203 Final domain separation!)
     let k_byte = [K as u8];
-    let mut g_out = Sha3_512::digest_chunks(&[d, &k_byte]);
+    let mut g_out = SecretBytes::new([0u8; 64]);
+    Sha3_512::digest_chunks_into(&[d, &k_byte], g_out.expose_secret_mut());
 
     let mut rho = [0u8; SEED_LEN];
-    let mut sigma = [0u8; SEED_LEN];
-    rho.copy_from_slice(&g_out[..SEED_LEN]);
-    sigma.copy_from_slice(&g_out[SEED_LEN..]);
+    let mut sigma = SecretBytes::new([0u8; SEED_LEN]);
+    rho.copy_from_slice(&g_out.expose_secret()[..SEED_LEN]);
+    sigma
+        .expose_secret_mut()
+        .copy_from_slice(&g_out.expose_secret()[SEED_LEN..]);
     g_out.zeroize();
 
     // Algorithm 13, lines 8-15: Sample secret vector s and error vector e
@@ -44,11 +47,11 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
     let mut nonce: u8 = 0;
 
     for poly in &mut s.polys {
-        *poly = sample_poly_cbd::<ETA1>(&sigma, nonce);
+        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), nonce);
         nonce += 1;
     }
     for poly in &mut e.polys {
-        *poly = sample_poly_cbd::<ETA1>(&sigma, nonce);
+        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), nonce);
         nonce += 1;
     }
     sigma.zeroize();
@@ -171,11 +174,12 @@ pub(crate) fn kpke_encrypt<
 
 /// `K-PKE.Decrypt(dk_PKE, c)` (FIPS 203, Algorithm 15).
 ///
-/// Recovers the 32-byte message `m`.
-pub(crate) fn kpke_decrypt<const K: usize, const DU: usize, const DV: usize>(
+/// Recovers the 32-byte message `m` directly into `m_out` without leaving an unwiped stack copy.
+pub(crate) fn kpke_decrypt_into<const K: usize, const DU: usize, const DV: usize>(
     dk_pke: &[u8],
     ct: &[u8],
-) -> [u8; SEED_LEN] {
+    m_out: &mut [u8; SEED_LEN],
+) {
     let c1_poly_bytes = 32 * DU;
     let c1_total_bytes = c1_poly_bytes * K;
     let c2_bytes = 32 * DV;
@@ -204,7 +208,7 @@ pub(crate) fn kpke_decrypt<const K: usize, const DU: usize, const DV: usize>(
     let mut w = v.sub(&inner);
 
     // Algorithm 15, line 7: m = ByteEncode_1(Compress_1(w))
-    let m = encode_compressed_1(&w);
+    encode_compressed_1_into(&w, m_out);
 
     // Zeroize secret intermediates
     u.zeroize();
@@ -212,6 +216,4 @@ pub(crate) fn kpke_decrypt<const K: usize, const DU: usize, const DV: usize>(
     s_hat.zeroize();
     inner.zeroize();
     w.zeroize();
-
-    m
 }
