@@ -92,6 +92,18 @@ jobs:
         run: |
           cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-fips -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
           cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-fips -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
+      - name: Feature Matrix Check (per-crate std / hazmat)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in quantaegis-core quantaegis-sha3 quantaegis-drbg quantaegis-fips; do
+            cargo check --locked -p "$pkg" --lib --no-default-features --features std
+          done
+          for pkg in quantaegis-ml-kem quantaegis-ml-dsa quantaegis-slh-dsa quantaegis-hybrid; do
+            cargo check --locked -p "$pkg" --lib --no-default-features --features hazmat --target thumbv7em-none-eabihf
+            cargo check --locked -p "$pkg" --lib --no-default-features --features std
+            cargo check --locked -p "$pkg" --lib --no-default-features --features std,hazmat
+          done
       - name: Rustdoc
         run: cargo doc --locked --no-deps
 

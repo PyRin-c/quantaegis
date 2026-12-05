@@ -19,6 +19,7 @@ as defined in [RELEASING.md](RELEASING.md).
 - Automated lockstep version verification across `Cargo.toml`, `wasm/package.json`, `pyproject.toml`, and `v*` release tags.
 - Repository contribution governance in [CONTRIBUTING.md](CONTRIBUTING.md) (Trunk-Based branching, `<type>/<kebab-case>` naming, Conventional Commits 1.0.0, Squash-and-merge policy), `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/` (with private security advisory redirection), and `.github/CODEOWNERS`.
 - Brand assets: Goddess Athena & Aegis icon (`assets/icon.png`) and 1280×640 GitHub Social Preview (`assets/social-preview.png`).
+- CI verification & local inspection tooling: per-crate feature matrix checks (`hazmat` on `thumbv7em-none-eabihf`; `std` and `std,hazmat` on host) in `.github/workflows/ci.yml`, pinned nightly Miri (`-Zmiri-strict-provenance` across `quantaegis-core`, `quantaegis-ffi`, and `quantaegis-wasm`) and Valgrind Memcheck on the C11 `smoke.c` + `libquantaegis_ffi.so` binary in `.github/workflows/nightly-security.yml`, and optional local inspection recipes (`Miri`, `cargo-llvm-cov`, `cargo-show-asm`, `bacon`) in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Changed
 - Consolidated CI macOS jobs (Rust tests, C11 smoke, Python 3.12 & 3.14t) from 4 concurrent `macos-latest` (`macos-26`) VMs onto 1 pinned `macos-15` Apple Silicon VM, pinned `release.yml` macOS arm64 builds to `macos-15`, and added docs/assets `paths-ignore` to eliminate macOS runner queue timeouts.
@@ -26,6 +27,7 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ### Security
 - Wrapped transient RNG seed, signing randomness, and composite Ed25519/ML-DSA seed buffers in `SecretBytes` drop guards across `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`, and `quantaegis-hybrid`, ensuring `Drop` invokes zeroization on early `?` error returns (such as partial or multi-call RNG failures), deferring composite Ed25519 seed extraction until after ML-DSA signing succeeds, and validating `ML-DSA` context length prior to drawing signing randomness.
+- Hardened `quantaegis-wasm` linear-memory FFI boundaries (verified under strict-provenance Miri): switched `quantaegis_wasm_alloc` to `alloc_zeroed` so output and `zeroize_free` slices always cover initialized bytes, rejected `len > isize::MAX` and wrong fixed lengths before constructing Rust slices, and ended input borrows prior to creating output references in `quantaegis_wasm_sha3_256` / `quantaegis_wasm_shake256` to safely support in-place/overlapping buffers while preserving ABI v1 status codes.
 
 ---
 
