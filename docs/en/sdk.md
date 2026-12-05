@@ -1,0 +1,80 @@
+# Use the SDK
+
+The Rust `quantaegis-sdk` crate and the Python `quantaegis` package provide application APIs for envelope encryption, signing, algorithm policies, and key rotation. Use them when your application needs to keep data readable across a change in keys or algorithms.
+
+| What do you want to do? | API to use |
+| --- | --- |
+| Encrypt a message or stored record for a recipient and bind it to an order ID | Use `Envelope.seal` and `Envelope.open` for authenticated encryption and associated data (AAD) |
+| Switch to a new key or algorithm while keeping existing data readable | Use `Envelope.open_with_keyring` and `SecurityPolicy` to control the transition and cutover |
+| Replace a release signing key and verify signatures from both periods | Use Python's `AgileSignature` or Rust's `AgileSigningKey` and `AgileVerifyingKey` |
+| Import a public key from an existing tool | Decode its SPKI with the codec for that algorithm and convert the result to an SDK key |
+| Handle capsules or signatures in a format defined by an existing protocol | Use that protocol's implementation and the raw-key or raw-signature APIs for the required algorithm |
+
+The high-level envelope and keyring APIs are available in Rust and Python. See [binding support](api.md) for the individual algorithms exposed through C and JS/WASM and the supported standard key formats.
+
+## Basic workflow
+
+For encryption, the recipient generates a key pair and shares the public key through a trusted channel. The sender passes the public key, plaintext, and optional AAD to `seal`. The recipient uses their private key and the same AAD to `open` the result. For example, a different order ID causes the receiver to reject the message. The application keeps track of the AAD. [Basic encryption example](encrypt.md)
+
+`Envelope` uses QuantAegis's `QAEN` v1 format. Use it where both sides can handle this format. `inspect` reads the algorithm from the envelope header. Use header metadata for routing and use the plaintext only after authenticated decryption succeeds. [Python errors and policies](python.md) · [Envelope format in Rustdoc](../rustdoc/quantaegis_sdk/envelope/index.html)
+
+## Migrate stored envelopes to X-Wing
+
+Suppose your service has existing orders encrypted with ML-KEM-768. By choosing policies separately for reads and writes, you can switch new writes to X-Wing while continuing to read stored data.
+
+1. Deploy both recipient keys to the readers first. During the transition, use `CRYPTREC_CATEGORY3_PLUS` to allow both ML-KEM-768 and X-Wing.
+2. Write new records with the X-Wing public key and `HYBRID_REQUIRED`.
+3. Authenticate and decrypt each stored record with its original AAD, then re-encrypt it with X-Wing. Check that you can open the replacement before writing it in place.
+4. Once you have accounted for the records and any backups you need, switch reads to `HYBRID_REQUIRED`. The original ML-KEM envelope now raises `PolicyViolationError`, even if its key is still in the ring.
+
+[Set up Python](encrypt.md#setup), then run the example from the repository root. It creates records in memory. Your application handles writes and replacement in its own data store.
+
+```sh
+python docs/examples/migrate_envelopes.py
+```
+
+```python
+{{#include ../examples/migrate_envelopes.py}}
+```
+
+### Run the same migration in Rust
+
+The Rust example uses `AgileKeyPair`, `SecurityPolicy`, and `quantaegis_core::Error`.
+
+```sh
+cargo run --locked -p quantaegis-sdk --example envelope_migration
+```
+
+```rust
+{{#include ../../crates/quantaegis-sdk/examples/envelope_migration.rs}}
+```
+
+## Rotate a release signing key
+
+This example switches a publisher from ML-DSA-65 to `MLDSA65-Ed25519-SHA512`. Distribute the new verification key through a trusted channel before publishing releases signed with it. During the transition, verifiers keep both verification keys and pass the same `ctx` when checking either signature. When signing an actual file, the publisher and verifier use the same file bytes.
+
+```sh
+python docs/examples/rotate_signing_keys.py
+```
+
+```python
+{{#include ../examples/rotate_signing_keys.py}}
+```
+
+`HYBRID_REQUIRED` restricts algorithms. To retire an earlier key for the same algorithm, remove it from the trusted keyring. If you still need to verify archived releases, retain the appropriate verification keys and policy for those releases. In this example, `AgileSignature.sign` returns a QuantAegis signature with an algorithm identifier. For raw ML-DSA signatures, see the [individual signing API example](sign.md). [Rust signing API](../rustdoc/quantaegis_sdk/signature_agility/index.html)
+
+## Import an existing public key
+
+When you receive an ML-KEM recipient key in SPKI PEM, first decode it into an algorithm name and raw public key. Then use `AgileKem.public_from_raw` to create the key representation accepted by `Envelope.seal`. This example generates a sample recipient key locally and exports the PEM that the sender would receive.
+
+```sh
+python docs/examples/import_recipient_key.py
+```
+
+```python
+{{#include ../examples/import_recipient_key.py}}
+```
+
+This example exchanges a public key. For private-key migration and the ML-DSA and SLH-DSA codecs, see [supported algorithms and key formats](api.md).
+
+This version is a prerelease. See the [security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) for API maturity, independent audit status, and verification coverage.

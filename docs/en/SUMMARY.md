@@ -6,6 +6,7 @@
 
 # Tutorials
 
+- [Use the SDK](sdk.md)
 - [Send an encrypted message](encrypt.md)
 - [Sign a release manifest](sign.md)
 

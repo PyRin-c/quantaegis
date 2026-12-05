@@ -17,7 +17,7 @@ python -m http.server 8000 --bind 127.0.0.1 --directory target/site
 
 ## 原稿を更新する
 
-章と目次は `docs/ja/` と `docs/en/` に置きます。対訳のある章には共通のファイル名を使い、各言語の `SUMMARY.md` に登録します。ビルド時に同じ章を相互にリンクし、翻訳がない章には英訳準備中と表示します。検索対象は表示中の言語の章です。チュートリアルのコードブロックは実行ファイルを mdBook の include で取り込みます。Python パッケージと pytest を入れた環境で `python -m pytest python/tests/test_documentation_examples.py` を実行すると、掲載した暗号化と署名の例を検証できます。Rust 例は `cargo run --locked -p quantaegis-sdk --example envelope` で確認します。
+章と目次は `docs/ja/` と `docs/en/` に置きます。対訳のある章には共通のファイル名を使い、各言語の `SUMMARY.md` に登録します。ビルド時に同じ章を相互にリンクし、翻訳がない章には英訳準備中と表示します。検索対象は表示中の言語の章です。チュートリアルのコードブロックは実行ファイルを mdBook の include で取り込みます。Python パッケージと pytest を入れた環境で `python -m pytest python/tests/test_documentation_examples.py` を実行すると、掲載した暗号化、署名、SDK の例を検証できます。Rust 例は `cargo run --locked -p quantaegis-sdk --example envelope` と `cargo run --locked -p quantaegis-sdk --example envelope_migration` で確認します。
 
 ## GitHub Pages
 

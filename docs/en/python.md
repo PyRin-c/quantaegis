@@ -11,6 +11,8 @@ Import names from the public `quantaegis` module. Keys, packets, messages and si
 | `MlDsa65.sign(signing_key, message, ctx=...)` | Signature bytes |
 | `MlDsa65.verify(verify_key, message, signature, ctx=...)` | `None` on success. A mismatched signature raises `VerificationError` |
 
+See the [SDK examples](sdk.md) for migrating stored envelopes, rotating signing keys, and importing recipient keys from PEM.
+
 ## Receiving packets and rotating keys
 
 Before checking the authentication tag, `open` checks the KEM declared in the header against the policy and recipient key. A forbidden KEM raises `PolicyViolationError`. An allowed KEM that differs from the key's algorithm raises `InvalidKeyError`. An AAD mismatch or failed tag check raises `DecryptionError`. Even `inspect` can raise `DecryptionError` for an unreadable header. After validating local keys and arguments, a receiver can catch the common base `QuantAegisError` to reject an incoming packet.

@@ -16,6 +16,8 @@
 | 署名と検証 | [quantaegis_ml_dsa](../rustdoc/quantaegis_ml_dsa/index.html) · [quantaegis_slh_dsa](../rustdoc/quantaegis_slh_dsa/index.html) · [複合署名](../rustdoc/quantaegis_hybrid/mldsa65_ed25519/index.html) |
 | ハッシュ、XOF、疑似乱数生成 | [quantaegis_sha3](../rustdoc/quantaegis_sha3/index.html) · [quantaegis_drbg](../rustdoc/quantaegis_drbg/index.html) |
 
+X-Wing への移行とポリシーの切り替えは[Rust の SDK 使用例](sdk.md#rust-で同じ移行を試す)を参照してください。
+
 個別のプリミティブで乱数を必要とする操作には `CryptoRng` 実装を渡します。上の SDK 例では鍵生成とカプセル化の乱数を SDK が OS から取得します。
 
 `Envelope::open` は本文の認証前に、ヘッダの KEM とポリシー・受信鍵を照合します。この段階で `Error::PolicyViolation` または `Error::InvalidDecapsulationKey` が返ることがあります。
