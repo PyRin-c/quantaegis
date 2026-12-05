@@ -2,6 +2,10 @@
 
 <!-- Describe what this PR changes and why. Link related issues (e.g., Closes #123). -->
 
+## Documentation impact
+
+<!-- Describe what changes for users and link the updated documentation. If the guides need no update, explain why in one sentence. -->
+
 ## Affected Layers & Components
 
 - [ ] Layer 1 — Core Primitives (`quantaegis-core`, `sha3`, `ml-kem`, `ml-dsa`, `slh-dsa`)
@@ -42,4 +46,3 @@
 - [ ] `cargo fmt`, `cargo clippy -D warnings`, and relevant test suites pass locally
 - [ ] If dependencies changed: `cargo deny check` passes and `THIRD_PARTY_NOTICES.txt` is synced via `xtask sbom`
 - [ ] [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` updated (or N/A for internal-only changes)
-- [ ] Documentation / Rustdoc / `SECURITY.md` updated if public APIs or verification claims changed

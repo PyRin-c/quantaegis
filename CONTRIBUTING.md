@@ -102,7 +102,7 @@ Before marking a PR ready for review, verify:
 - [ ] `cargo run --release --locked -p xtask -- asm-audit` reports **0 divisions** and **6/6 zeroize stores** when touching Layer 1 code
 - [ ] Constant-time & zeroization review completed for any code touching secret data (`dudect` / `ctgrind` if secret-handling paths changed)
 - [ ] Dependency changes verified with `cargo deny check` and `cargo run --release --locked -p xtask -- sbom` (`THIRD_PARTY_NOTICES.txt` clean)
-- [ ] Documentation updated (`README*.md`, Rustdoc, `SECURITY.md`, or `CHANGELOG.md`) when public APIs, security properties, or behavior change
+- [ ] For changes to public behavior or security guarantees, follow [Keeping the guides current](#keeping-the-guides-current) and describe the documentation impact in the PR.
 
 ### 5.1 Optional Local Inspection & Coverage Tools / ローカル開発・検査向け補助ツール
 
@@ -133,6 +133,14 @@ These tools are optional locally (not required to contribute) and complement CI:
 * **Top-level README**: Maintained in both English ([README.md](README.md)) and Japanese ([README.ja.md](README.ja.md)).
 * **Governance & Policies** (`SECURITY.md`, `RELEASING.md`, `CHANGELOG.md`, `CONTRIBUTING.md`): Written in clear English (with Japanese section titles where helpful) for global OSS & audit readiness.
 * **Rustdoc & Code Comments**: Written in clear English for global OSS publication (`docs.rs`).
+
+### Keeping the guides current
+
+When changing behavior that a caller can observe, update the affected documentation in the same PR. A change in the exceptions raised by `Envelope.open`, for example, affects the Python error-handling guide even if the function signature and successful decryption example still work.
+
+1. Search for the **previous** public name, value, error or behavior in `docs/ja/`, `docs/en/`, `README.md` and `README.ja.md`. Check the affected binding's declarations and rustdoc as well. For changes to security guarantees or verification coverage, check [SECURITY.md](SECURITY.md).
+2. Update the affected chapters and their existing translations together. For a changed default or supported algorithm, check the binding support tables and policy tables in both languages. Edit the source declaration or shared example when the guides include it directly.
+3. Run each changed example through its normal entry point. For a change in failure behavior, verify the documented error using the affected public API. Build the guides and check the affected pages using the [documentation build instructions](docs/README.md).
 
 ---
 
