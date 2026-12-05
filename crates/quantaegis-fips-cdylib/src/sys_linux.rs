@@ -16,10 +16,24 @@
     target_pointer_width = "64"
 ))]
 
+use core::cmp::Ordering;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::{offset_of, size_of};
 #[cfg(not(feature = "dev-os-getrandom"))]
 use core::ptr;
+use core::sync::atomic::AtomicU64;
+
+#[inline]
+#[allow(clippy::cast_possible_wrap)]
+const fn usize_arg(v: usize) -> c_long {
+    v as c_long
+}
+
+#[inline]
+#[allow(clippy::cast_possible_wrap)]
+const fn u64_arg(v: u64) -> c_long {
+    v as c_long
+}
 
 // Linux `x86_64` (`<asm/unistd_64.h>`) syscall numbers.
 const SYS_READ: c_long = 0;
@@ -99,6 +113,7 @@ const EINTR: c_int = 4;
 /// `<linux/if_alg.h>` `struct sockaddr_alg`.
 #[cfg(not(feature = "dev-os-getrandom"))]
 #[repr(C)]
+#[allow(clippy::struct_field_names)]
 struct SockAddrAlg {
     salg_family: u16,
     salg_type: [u8; 14],
@@ -189,6 +204,7 @@ const _: () = assert!(offset_of!(Statx, stx_dev_minor) == 140);
 /// `<elf.h>` `Elf64_Phdr` (56 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct Elf64Phdr {
     pub(crate) p_type: u32,
     pub(crate) p_flags: u32,
@@ -204,6 +220,7 @@ const _: () = assert!(size_of::<Elf64Phdr>() == 56);
 
 /// `<link.h>` prefix of `struct dl_phdr_info`.
 #[repr(C)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct DlPhdrInfo {
     pub(crate) dlpi_addr: usize,
     pub(crate) dlpi_name: *const c_char,
@@ -213,6 +230,7 @@ pub(crate) struct DlPhdrInfo {
 
 /// `<dlfcn.h>` `Dl_info`.
 #[repr(C)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct DlInfo {
     pub(crate) dli_fname: *const c_char,
     pub(crate) dli_fbase: *mut c_void,
@@ -285,14 +303,14 @@ pub(crate) fn current_pid() -> i32 {
 /// Allocates a single 4 KiB private anonymous page marked `MADV_WIPEONFORK` so any child process
 /// (including across `CLONE_NEWPID` namespaces) atomically observes zeroed memory immediately on
 /// `fork()`/`clone()`.
-pub(crate) fn alloc_wipeonfork_page() -> Result<*mut u8, c_int> {
+pub(crate) fn alloc_wipeonfork_page() -> Result<*mut AtomicU64, c_int> {
     // SAFETY: `SYS_mmap` with `NULL` addr, `MAP_PRIVATE | MAP_ANONYMOUS`, `fd = -1` allocates a
     // fresh 4 KiB zeroed page or returns `-1` (`MAP_FAILED`).
     let rc = unsafe {
         syscall(
             SYS_MMAP,
             0 as c_long,
-            PAGE_SIZE as c_long,
+            usize_arg(PAGE_SIZE),
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             -1 as c_long,
@@ -307,25 +325,25 @@ pub(crate) fn alloc_wipeonfork_page() -> Result<*mut u8, c_int> {
     let madv_rc = unsafe {
         syscall(
             SYS_MADVISE,
-            addr as c_long,
-            PAGE_SIZE as c_long,
+            usize_arg(addr),
+            usize_arg(PAGE_SIZE),
             MADV_WIPEONFORK,
         )
     };
     if madv_rc != 0 {
         let err = last_errno();
-        munmap_page(addr as *mut u8);
+        munmap_page(addr as *mut AtomicU64);
         return Err(err);
     }
-    Ok(addr as *mut u8)
+    Ok(addr as *mut AtomicU64)
 }
 
 /// Unmaps a 4 KiB page previously returned by [`alloc_wipeonfork_page`].
-pub(crate) fn munmap_page(ptr: *mut u8) {
+pub(crate) fn munmap_page(ptr: *mut AtomicU64) {
     if !ptr.is_null() {
         // SAFETY: `ptr` is a 4 KiB page mapping allocated by `alloc_wipeonfork_page`.
         unsafe {
-            let _ = syscall(SYS_MUNMAP, ptr as c_long, PAGE_SIZE as c_long);
+            let _ = syscall(SYS_MUNMAP, ptr as c_long, usize_arg(PAGE_SIZE));
         }
     }
 }
@@ -368,18 +386,20 @@ pub(crate) fn read_self_memory_exact(remote_addr: usize, dest: &mut [u8]) -> Res
                 0 as c_long,
             )
         };
-        if rc > 0 {
-            let n = usize::try_from(rc).map_err(|_| 5)?;
-            if n > remaining {
-                return Err(5);
+        match rc.cmp(&0) {
+            Ordering::Greater => {
+                let n = usize::try_from(rc).map_err(|_| 5)?;
+                if n > remaining {
+                    return Err(5);
+                }
+                done += n;
             }
-            done += n;
-        } else if rc == 0 {
-            return Err(14); // EFAULT
-        } else {
-            let err = last_errno();
-            if err != EINTR {
-                return Err(err);
+            Ordering::Equal => return Err(14), // EFAULT
+            Ordering::Less => {
+                let err = last_errno();
+                if err != EINTR {
+                    return Err(err);
+                }
             }
         }
     }
@@ -410,7 +430,7 @@ pub(crate) fn open_ro_cloexec(
                 SYS_OPENAT,
                 AT_FDCWD,
                 path_nul.as_ptr().cast::<c_char>() as c_long,
-                flags as c_long,
+                u64_arg(flags),
                 0 as c_long,
             )
         };
@@ -432,8 +452,8 @@ fn open_verified_proc_root() -> Result<OwnedFd, c_int> {
             syscall(
                 SYS_OPENAT,
                 AT_FDCWD,
-                b"/proc\0".as_ptr().cast::<c_char>() as c_long,
-                flags as c_long,
+                c"/proc".as_ptr() as c_long,
+                u64_arg(flags),
                 0 as c_long,
             )
         };
@@ -467,7 +487,7 @@ fn open_beneath_proc_root(proc_dir: &OwnedFd, rel_path_nul: &[u8]) -> Result<Own
                 c_long::from(proc_dir.as_raw()),
                 rel_path_nul.as_ptr().cast::<c_char>() as c_long,
                 (&raw const how) as c_long,
-                size_of::<OpenHow>() as c_long,
+                usize_arg(size_of::<OpenHow>()),
             )
         };
         if rc >= 0 {
@@ -505,9 +525,9 @@ pub(crate) fn open_verified_proc_self_maps() -> Result<OwnedFd, c_int> {
         syscall(
             SYS_READLINKAT,
             c_long::from(proc_dir.as_raw()),
-            b"self\0".as_ptr().cast::<c_char>() as c_long,
+            c"self".as_ptr() as c_long,
             link_buf.as_mut_ptr() as c_long,
-            link_buf.len() as c_long,
+            usize_arg(link_buf.len()),
         )
     };
     if rc <= 0 {
@@ -559,7 +579,7 @@ pub(crate) fn read_retry_eintr(fd: &OwnedFd, buf: &mut [u8]) -> Result<usize, c_
                 SYS_READ,
                 c_long::from(fd.as_raw()),
                 buf.as_mut_ptr() as c_long,
-                buf.len() as c_long,
+                usize_arg(buf.len()),
             )
         };
         if rc >= 0 {
@@ -587,23 +607,25 @@ pub(crate) fn pread_exact_retry_eintr(
                 SYS_PREAD64,
                 c_long::from(fd.as_raw()),
                 buf.as_mut_ptr() as c_long,
-                buf.len() as c_long,
+                usize_arg(buf.len()),
                 off_i64 as c_long,
             )
         };
-        if rc > 0 {
-            let n = usize::try_from(rc).map_err(|_| 5)?;
-            if n > buf.len() {
-                return Err(5);
+        match rc.cmp(&0) {
+            Ordering::Greater => {
+                let n = usize::try_from(rc).map_err(|_| 5)?;
+                if n > buf.len() {
+                    return Err(5);
+                }
+                offset = offset.checked_add(n as u64).ok_or(75)?;
+                buf = &mut buf[n..];
             }
-            offset = offset.checked_add(n as u64).ok_or(75)?;
-            buf = &mut buf[n..];
-        } else if rc == 0 {
-            return Err(5);
-        } else {
-            let err = last_errno();
-            if err != EINTR {
-                return Err(err);
+            Ordering::Equal => return Err(5),
+            Ordering::Less => {
+                let err = last_errno();
+                if err != EINTR {
+                    return Err(err);
+                }
             }
         }
     }
@@ -704,7 +726,7 @@ pub(crate) fn af_alg_open_rng(alg_name: &[u8]) -> Result<(OwnedFd, OwnedFd), c_i
             SYS_BIND,
             c_long::from(tfm_fd.as_raw()),
             (&raw const addr) as c_long,
-            size_of::<SockAddrAlg>() as c_long,
+            usize_arg(size_of::<SockAddrAlg>()),
         )
     };
     if bind_rc != 0 {
@@ -760,22 +782,24 @@ pub(crate) fn getrandom_exact(mut dest: &mut [u8]) -> Result<(), c_int> {
             syscall(
                 SYS_GETRANDOM,
                 dest.as_mut_ptr() as c_long,
-                dest.len() as c_long,
+                usize_arg(dest.len()),
                 0 as c_long,
             )
         };
-        if rc > 0 {
-            let n = usize::try_from(rc).map_err(|_| 5)?;
-            if n > dest.len() {
-                return Err(5);
+        match rc.cmp(&0) {
+            Ordering::Greater => {
+                let n = usize::try_from(rc).map_err(|_| 5)?;
+                if n > dest.len() {
+                    return Err(5);
+                }
+                dest = &mut dest[n..];
             }
-            dest = &mut dest[n..];
-        } else if rc == 0 {
-            return Err(5);
-        } else {
-            let err = last_errno();
-            if err != EINTR {
-                return Err(err);
+            Ordering::Equal => return Err(5),
+            Ordering::Less => {
+                let err = last_errno();
+                if err != EINTR {
+                    return Err(err);
+                }
             }
         }
     }

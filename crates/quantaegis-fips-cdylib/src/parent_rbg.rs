@@ -13,7 +13,7 @@
 //!   [`Error::PolicyViolation`].
 
 use quantaegis_core::{Error, Result};
-use quantaegis_fips::{ParentRbgSource, REQUIRED_PARENT_SECURITY_STRENGTH_BITS};
+use quantaegis_fips::REQUIRED_PARENT_SECURITY_STRENGTH_BITS;
 
 /// Maximum single-read seed length matching Linux `crypto/algif_rng.c` (`MAXSIZE = 128`).
 pub(crate) const MAX_PARENT_READ_BYTES: usize = 128;
@@ -229,7 +229,7 @@ pub(crate) struct UnsupportedPlatformParentRbg;
     target_env = "gnu",
     target_pointer_width = "64"
 )))]
-impl ParentRbgSource for UnsupportedPlatformParentRbg {
+impl quantaegis_fips::ParentRbgSource for UnsupportedPlatformParentRbg {
     fn fill_seed(
         &mut self,
         dest: &mut [u8],

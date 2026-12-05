@@ -136,6 +136,8 @@ pub(crate) const fn static_version_info() -> StaticVersionInfo {
     }
 }
 
+// Singleton static held behind `MODULE`; boxing `Active` adds indirection with no memory gain.
+#[allow(clippy::large_enum_variant)]
 enum ModuleSlot {
     Uninitialized,
     ZeroizedBeforeInit,
@@ -220,7 +222,7 @@ fn ensure_wipeonfork_guard() -> BoundaryResult<()> {
     let page = crate::sys_linux::alloc_wipeonfork_page()
         .map_err(|_| BoundaryError::Fips(Error::SelfTestFailed))?;
     // SAFETY: `page` is a freshly mapped 4 KiB page-aligned anonymous buffer.
-    unsafe { &*(page as *const AtomicU64) }.store(FORK_GUARD_SENTINEL, Ordering::Release);
+    unsafe { &*page }.store(FORK_GUARD_SENTINEL, Ordering::Release);
 
     match FORK_GUARD_ADDR.compare_exchange(0, page as usize, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(()),
@@ -523,7 +525,7 @@ mod tests {
         assert_eq!(ver.security_level, 1);
         assert_eq!(ver.name, MODULE_NAME);
         assert_eq!(ver.version, MODULE_VERSION);
-        assert!(!ver.rbg_profile.is_empty());
+        assert_ne!(ver.rbg_profile, "");
 
         let mut observed = None;
         let status = show_status_with(|st| observed = Some(st));

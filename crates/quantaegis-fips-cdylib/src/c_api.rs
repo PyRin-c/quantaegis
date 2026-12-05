@@ -369,9 +369,15 @@ pub extern "C" fn quantaegis_fips_init() -> i32 {
 /// `status_out` must be a valid, aligned, writable pointer to `QuantaegisFipsStatus`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quantaegis_fips_show_status(status_out: *mut QuantaegisFipsStatus) -> i32 {
+    if status_out.is_null() || !status_out.is_aligned() {
+        return QUANTAEGIS_FIPS_ERR_INVALID_ARG;
+    }
     if validate_typed_out(status_out).is_err() {
         return QUANTAEGIS_FIPS_ERR_INVALID_ARG;
     }
+    let Some(out_ptr) = ptr::NonNull::new(status_out) else {
+        return QUANTAEGIS_FIPS_ERR_INVALID_ARG;
+    };
     map_result(show_status_with(|st| {
         let wire = QuantaegisFipsStatus {
             state: map_state(st.state),
@@ -379,10 +385,10 @@ pub unsafe extern "C" fn quantaegis_fips_show_status(status_out: *mut Quantaegis
             reserved: [0u8; 3],
             active_handles: st.active_handles,
         };
-        // SAFETY: `status_out` was validated non-null, aligned, and caller guarantees valid
+        // SAFETY: `out_ptr` was validated non-null, aligned, and caller guarantees valid
         // writable storage; committed inside `MODULE.lock()` (or lock-free fast path).
         unsafe {
-            status_out.write(wire);
+            out_ptr.write(wire);
         }
     }))
 }
@@ -396,9 +402,15 @@ pub unsafe extern "C" fn quantaegis_fips_show_status(status_out: *mut Quantaegis
 pub unsafe extern "C" fn quantaegis_fips_show_version(
     version_out: *mut QuantaegisFipsVersion,
 ) -> i32 {
+    if version_out.is_null() || !version_out.is_aligned() {
+        return QUANTAEGIS_FIPS_ERR_INVALID_ARG;
+    }
     if validate_typed_out(version_out).is_err() {
         return QUANTAEGIS_FIPS_ERR_INVALID_ARG;
     }
+    let Some(out_ptr) = ptr::NonNull::new(version_out) else {
+        return QUANTAEGIS_FIPS_ERR_INVALID_ARG;
+    };
     let info = static_version_info();
     let mut wire = QuantaegisFipsVersion {
         abi_version: QUANTAEGIS_FIPS_ABI_VERSION,
@@ -412,9 +424,9 @@ pub unsafe extern "C" fn quantaegis_fips_show_version(
     copy_c_str(info.name, &mut wire.name);
     copy_c_str(info.version, &mut wire.version);
     copy_c_str(info.rbg_profile, &mut wire.rbg_profile);
-    // SAFETY: `version_out` was validated non-null, aligned, and caller guarantees valid storage.
+    // SAFETY: `out_ptr` was validated non-null, aligned, and caller guarantees valid storage.
     unsafe {
-        version_out.write(wire);
+        out_ptr.write(wire);
     }
     QUANTAEGIS_FIPS_OK
 }

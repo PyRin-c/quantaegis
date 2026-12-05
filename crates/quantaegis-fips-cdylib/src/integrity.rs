@@ -21,8 +21,7 @@
 use core::mem::size_of;
 use core::ptr;
 
-use quantaegis_core::{Error, Result};
-use quantaegis_fips::IntegrityVerifier;
+use quantaegis_core::Result;
 
 /// 16-byte magic header matching `xtask/src/fips_seal.rs`.
 pub const INTEGRITY_BLOB_MAGIC: [u8; 16] = *b"QAEGIS_FIPS_HMAC";
@@ -575,10 +574,10 @@ pub(crate) struct UnsupportedPlatformIntegrityVerifier;
     target_env = "gnu",
     target_pointer_width = "64"
 )))]
-impl IntegrityVerifier for UnsupportedPlatformIntegrityVerifier {
+impl quantaegis_fips::IntegrityVerifier for UnsupportedPlatformIntegrityVerifier {
     fn verify_integrity(&mut self) -> Result<()> {
         let _ = read_integrity_blob_volatile();
-        Err(Error::PolicyViolation)
+        Err(quantaegis_core::Error::PolicyViolation)
     }
 }
 
@@ -720,7 +719,8 @@ mod linux_verifier {
             state.failed = true;
             return 1;
         };
-        let Some((blob_pstart, blob_pend)) = page_range_usize(state.blob_addr, INTEGRITY_BLOB_SIZE)
+        let Some((blob_page_start, blob_page_end)) =
+            page_range_usize(state.blob_addr, INTEGRITY_BLOB_SIZE)
         else {
             state.failed = true;
             return 1;
@@ -811,11 +811,12 @@ mod linux_verifier {
             }
 
             if memsz_usize > 0 {
-                let Some((seg_pstart, seg_pend)) = page_range_usize(seg_start, memsz_usize) else {
+                let Some((seg_page_start, seg_page_end)) = page_range_usize(seg_start, memsz_usize)
+                else {
                     state.failed = true;
                     return 1;
                 };
-                if seg_pstart < blob_pend && blob_pstart < seg_pend {
+                if seg_page_start < blob_page_end && blob_page_start < seg_page_end {
                     blob_covering_count += 1;
                     if blob_covering_count != 1
                         || (ph.p_flags & PF_R) == 0
@@ -899,12 +900,12 @@ mod linux_verifier {
             state.failed = true;
             return 1;
         };
-        let dyn_addr = dl.dlpi_addr.wrapping_add(dyn_vaddr);
-        if dyn_addr.checked_add(dyn_len).is_none() {
+        let dyn_runtime_addr = dl.dlpi_addr.wrapping_add(dyn_vaddr);
+        if dyn_runtime_addr.checked_add(dyn_len).is_none() {
             state.failed = true;
             return 1;
         }
-        state.dyn_addr = dyn_addr;
+        state.dyn_addr = dyn_runtime_addr;
         state.dyn_len = dyn_len;
         state.found = true;
         1
