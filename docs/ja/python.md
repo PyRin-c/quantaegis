@@ -14,6 +14,8 @@
 
 `AgileKem` と `AgileSignature` は方式識別子付きの鍵を扱います。公開鍵を標準形式で交換する場合は、たとえば `ml_kem_public_to_spki_pem("ml-kem-768", ek)` に素の公開鍵を渡します。SPKI は公開鍵、PKCS#8 は秘密鍵を格納する形式で、DER はバイナリ、PEM はテキスト表現です。
 
+保存した暗号文の移行、署名鍵の更新、PEM 公開鍵の取り込みは[SDK の使用例](sdk.md)を参照してください。
+
 ## 受信時のエラーと鍵のローテーション
 
 `open` は認証タグを検証する前に、ヘッダが指定する KEM とポリシー・受信鍵を照合します。禁止された方式なら `PolicyViolationError`、許可された方式でも受信鍵の方式と異なれば `InvalidKeyError` になります。AAD の不一致やタグ検証失敗は `DecryptionError` です。`inspect` も解釈できないヘッダには `DecryptionError` を返します。外部から受け取ったパケットを拒否する処理では、アプリ側の鍵・引数を確認した上で基底例外 `QuantAegisError` を扱えます。

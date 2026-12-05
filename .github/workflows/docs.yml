@@ -27,8 +27,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/docs-venv"
           "$RUNNER_TEMP/docs-venv/bin/pip" install -r docs/requirements.txt
           "$RUNNER_TEMP/docs-venv/bin/python" docs/build.py
-      - name: Exercise Rust tutorial
-        run: cargo run --locked -p quantaegis-sdk --example envelope
+      - name: Exercise Rust tutorials
+        run: |
+          cargo run --locked -p quantaegis-sdk --example envelope
+          cargo run --locked -p quantaegis-sdk --example envelope_migration
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

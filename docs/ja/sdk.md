@@ -1,0 +1,80 @@
+# SDK を使う
+
+Rust の `quantaegis-sdk` と Python の `quantaegis` は、本文の暗号化、署名、方式の制限、鍵の更新をアプリケーションから扱うための API を提供します。新旧の鍵や方式が共存する期間を設けたいときに使えます。
+
+| やりたいこと | 使う API |
+| --- | --- |
+| 受信者向けのメッセージや保存レコードを保護し、注文 ID などに結び付ける | `Envelope.seal` と `Envelope.open`。本文の暗号化と追加認証データ（AAD）の照合をまとめて扱えます |
+| 既存データを読みながら新しい方式や鍵に切り替える | `Envelope.open_with_keyring` と `SecurityPolicy`。新旧の鍵で復号できる期間と、古い方式を拒否する時点を決められます |
+| 配布物の署名鍵を更新し、更新前後の署名を検証する | `AgileSignature`（Python）、`AgileSigningKey` と `AgileVerifyingKey`（Rust） |
+| 既存のツールから公開鍵を受け取る | 対象方式の SPKI コーデックで読み込み、SDK の鍵型に変換します |
+| 既存のプロトコルが定める形式で鍵カプセルや署名を扱う | プロトコルの実装と、各方式の生の鍵・署名を扱う API を使います |
+
+高水準のエンベロープと鍵リングの API は Rust と Python で使えます。C ABI と JS/WASM で使える個別方式や、標準鍵形式の対応範囲は[言語別の対応表](api.md)を参照してください。
+
+## 基本操作
+
+暗号化では、受信者が生成した公開鍵を送信者が信頼できる経路で受け取ります。送信者は `seal` に公開鍵、本文、必要に応じて AAD を渡し、受信者は自分の秘密鍵と同じ AAD で `open` します。たとえば別の注文 ID を指定すると、受信側は本文を受け付けません。AAD はアプリケーション側で管理します。[暗号化の基本例](encrypt.md)
+
+例の `Envelope` が作るエンベロープは QuantAegis の `QAEN` v1 形式です。送受信側がこの形式を扱える構成で使います。`inspect` は暗号文ヘッダから方式を取り出すための API です。受信したヘッダの値は振り分けに使い、本文を利用するのは認証付き復号が成功した後にします。[エンベロープの構成](architecture.md) · [Python の例外とポリシー](python.md)
+
+## 保存済みの暗号文を X-Wing に切り替える
+
+ML-KEM-768 で暗号化済みの注文レコードを保存しているサービスを想定します。新規書き込みと読み込みに別々のポリシーを渡すと、保存済みデータを読み続けながら新規書き込みを先に X-Wing へ切り替えられます。
+
+1. 先に読み込み側へ新旧の秘密鍵を配備します。移行中は、ML-KEM-768 と X-Wing の両方を許可する `CRYPTREC_CATEGORY3_PLUS` で読み込みます。
+2. 新規書き込みには X-Wing の公開鍵と `HYBRID_REQUIRED` を指定します。
+3. 保存済みレコードを元の AAD で認証付き復号し、X-Wing で再暗号化します。置換前に新しい暗号文を読み戻せることを確認します。
+4. 移行対象と必要なバックアップの扱いを確認してから、読み込み側も `HYBRID_REQUIRED` に切り替えます。旧鍵が鍵リングに残っていても、元の ML-KEM エンベロープは `PolicyViolationError` で拒否されます。
+
+[Python 環境を準備](encrypt.md#準備)し、リポジトリのルートで実行します。例はレコードをメモリ上で作ります。実際の保管先への書き込みと置換はアプリケーションが担当します。
+
+```sh
+python docs/examples/migrate_envelopes.py
+```
+
+```python
+{{#include ../examples/migrate_envelopes.py}}
+```
+
+### Rust で同じ移行を試す
+
+Rust では `AgileKeyPair` と `SecurityPolicy` を使い、結果を `quantaegis_core::Error` で判定します。
+
+```sh
+cargo run --locked -p quantaegis-sdk --example envelope_migration
+```
+
+```rust
+{{#include ../../crates/quantaegis-sdk/examples/envelope_migration.rs}}
+```
+
+## 配布物の署名鍵を更新する
+
+配布元が ML-DSA-65 から `MLDSA65-Ed25519-SHA512` に切り替える例です。新方式で署名した配布物を出す前に、利用者へ信頼できる経路で新しい検証鍵を配ります。移行中の利用者は新旧の検証鍵を保持し、同じ `ctx` を指定して両方の署名を検証します。署名対象が実ファイルなら、配布元と利用者は同じファイルのバイト列を使います。
+
+```sh
+python docs/examples/rotate_signing_keys.py
+```
+
+```python
+{{#include ../examples/rotate_signing_keys.py}}
+```
+
+`HYBRID_REQUIRED` が制限するのは方式です。同じ方式で旧鍵の受け付けを終了する場合は、信頼する鍵リングからその鍵を外します。過去の配布物を引き続き検証する運用では、その配布物用の検証鍵とポリシーを維持してください。この例の `AgileSignature.sign` は方式識別子付きの QuantAegis 署名を返します。生の ML-DSA 署名が必要な場合は、個別 API の[署名の例](sign.md)を使えます。[Rust の署名 API](../rustdoc/quantaegis_sdk/signature_agility/index.html)
+
+## 既存の公開鍵を SDK に取り込む
+
+受信者の ML-KEM 公開鍵を SPKI PEM で受け取った場合は、まずコーデックで方式名と生の公開鍵を取り出します。次に `AgileKem.public_from_raw` で `Envelope.seal` が受け取る鍵形式に変換します。例では受信者が手元でサンプル鍵を作り、送信者に渡す PEM を用意します。
+
+```sh
+python docs/examples/import_recipient_key.py
+```
+
+```python
+{{#include ../examples/import_recipient_key.py}}
+```
+
+この例は公開鍵を交換する手順です。秘密鍵の移行や、ML-DSA・SLH-DSA のコーデックを選ぶときは、[対応方式と鍵形式の注意点](api.md)を確認してください。
+
+この版はプレリリースです。公開 API の成熟度、独立監査、検証の範囲は[セキュリティ方針](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)で確認できます。

@@ -4,6 +4,7 @@ QuantAegis is a Rust toolkit for post-quantum key establishment and digital sign
 
 | What do you want to do? | Start here |
 | --- | --- |
+| Add encryption and signing to an application and plan a key or algorithm change | [Use the SDK](sdk.md) |
 | Encrypt an order for a recipient and recover its contents | [Send an encrypted message](encrypt.md) |
 | Check the publisher and contents of a release manifest | [Sign a release manifest](sign.md) |
 | Choose a binding and look up its public types | [Binding support](api.md) |
