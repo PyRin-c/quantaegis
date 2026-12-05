@@ -2,6 +2,24 @@
 
 請求書の金額は隠したい。一方、配送システムが読む伝票番号は見えていてよいものの、別の請求書に付け替えられると困ります。GCM では、金額を本文、番号を追加認証データ（AAD）に入れられます。受信者は、暗号文と AAD の組に対する短い値（認証タグ）を鍵で照合してから、金額を受け取ります。[GCM の仕様](https://doi.org/10.6028/NIST.SP.800-38D)
 
+<figure class="crypto-flow" id="aes-gcm-diagram">
+<figcaption>AES-256-GCM で請求書の金額を守る</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>双方が使う入力</strong> 送信者と受信者は秘密の鍵を共有する。鍵ごとに一意の 96 ビットの nonce と伝票番号（AAD）は公開情報で、双方がプロトコルに従って得る。</li>
+<li class="flow-pair">
+<div><strong>送信者が金額を暗号化</strong> nonce に 32 ビットで表した 1 を連結して <code>J₀</code> を作る。<code>inc32(J₀)</code> から順にカウンタブロックを AES で暗号化し、その出力と金額を XOR して暗号文 <code>C</code> を作る。</div>
+<div><strong>送信者がタグ用の値を準備</strong> ゼロブロックを AES で暗号化して GHASH の鍵 <code>H</code> を、<code>J₀</code> を AES で暗号化してタグのマスクを作る。</div>
+</li>
+<li class="flow-stage"><strong>送信者がタグを作成</strong> 所定の形式に整えた AAD と <code>C</code> に <code>H</code> で GHASH を計算し、結果とタグのマスクを XOR する。</li>
+<li class="flow-stage"><strong>受信者へ</strong> 送信者が <code>C</code> とタグを送る。</li>
+<li class="flow-stage"><strong>受信者がタグを照合</strong> <code>J₀</code>、<code>H</code>、マスクを再現する。AAD と <code>C</code> からタグを計算し直し、届いたタグと定数時間で照合する。</li>
+<li class="flow-pair">
+<div><strong>タグが一致</strong> <code>inc32(J₀)</code> から鍵ストリームを再現する。<code>C</code> と XOR して金額を返す。</div>
+<div><strong>タグが不一致</strong> 認証エラーを返す。</div>
+</li>
+</ol>
+</figure>
+
 ## ブロック暗号を長い本文に使う
 
 AES-256 は、256 ビットの鍵で 16 バイトを別の 16 バイトに写すブロック暗号です。内部ではバイトを 4 行 4 列に置き、最初のラウンド鍵を XOR します。続いて、値の置換、行のシフト、列内の混合、ラウンド鍵との XOR を組み合わせて 14 ラウンド処理します。最後のラウンドでは列内の混合を省きます。すべてのラウンド鍵は元の鍵から生成します。[FIPS 197](https://doi.org/10.6028/NIST.FIPS.197-upd1)

@@ -12,8 +12,9 @@ Alice wants to send Bob an invoice. How can they establish a key that only they 
 <li class="kem-message kem-left"><span class="kem-reader">From Bob to Alice — </span>Send the public key<svg aria-hidden="true" width="100%" height="12"><line x1="0" x2="100%" y1="6" y2="6"/><svg x="100%" overflow="visible" width="1" height="12"><path d="M0 6 L-9 1 V11 Z"/></svg></svg></li>
 <li class="kem-note kem-alice"><span class="kem-reader">Alice — </span>Use Bob’s public key to create a ciphertext and a shared secret. Keep the shared secret.</li>
 <li class="kem-message"><span class="kem-reader">From Alice to Bob — </span>Send the ciphertext<svg aria-hidden="true" width="100%" height="12"><line x1="0" x2="100%" y1="6" y2="6"/><svg x="100%" overflow="visible" width="1" height="12"><path d="M0 6 L-9 1 V11 Z"/></svg></svg></li>
-<li class="kem-note kem-bob"><span class="kem-reader">Bob — </span>Use the received ciphertext and the private key to recover the shared secret.</li>
-<li class="kem-outcome">Alice and Bob now hold the same 32-byte shared secret.</li>
+<li class="kem-note kem-bob"><span class="kem-reader">Bob — </span>Use the private key to decode the expected-length ciphertext. Derive a candidate shared secret and re-encrypt the decoded value.</li>
+<li class="kem-note kem-bob"><span class="kem-reader">Bob — </span>Compare the received and regenerated ciphertexts in constant time. Select the candidate if they match, or a fallback derived from a private value and the received ciphertext otherwise. The result of the check stays with Bob.</li>
+<li class="kem-outcome">With an unaltered ciphertext and the corresponding key, Alice and Bob obtain the same 32-byte shared secret.</li>
 </ol>
 <div class="kem-actors" aria-hidden="true">
 <span><strong>Alice</strong><small>Sender</small></span>
@@ -47,4 +48,4 @@ In the last row, `(A·s)ᵀ·r` from v equals `sᵀ·Aᵀ·r` from the term bein
 
 ## Why encrypt again after decoding?
 
-Alice derives the shared secret and the randomness for the internal encryption from a fresh random value and the hash of Bob's public key. Bob repeats the derivation using the value he decoded. He regenerates the ciphertext and compares it with the one he received. If they match, he uses the candidate shared secret. If the ciphertext has the correct length but fails this comparison, he derives a fallback from a separate secret value stored in the private key and the received ciphertext. This lets Bob handle the ciphertext without revealing the outcome of the internal decryption check to the sender. In the usage example, the 32 bytes returned by `decaps` are the result of this full process, including the comparison. [Key generation and encapsulation example](ml-kem.md) · [FIPS 203 §§4–7](https://doi.org/10.6028/NIST.FIPS.203)
+Alice derives the shared secret and the randomness for the internal encryption from a fresh random value and the hash of Bob's public key. Bob repeats the derivation using the value he decoded. He also derives a fallback from a separate secret value stored in the private key and the received ciphertext. He regenerates the ciphertext and compares it with the one he received in constant time. For a ciphertext of the expected length, a match selects the candidate shared secret, and a mismatch selects the fallback. In the usage example, `decaps` returns only the selected 32-byte value in either case. The comparison result stays private. [Key generation and encapsulation example](ml-kem.md) · [FIPS 203 §§4–7](https://doi.org/10.6028/NIST.FIPS.203)

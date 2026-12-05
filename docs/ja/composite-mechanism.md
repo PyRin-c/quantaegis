@@ -17,3 +17,25 @@
 ## 複合署名を受理する条件
 
 受信した 3373 バイトの先頭 3309 バイトは ML-DSA-65、残り 64 バイトは Ed25519 の署名です。検証者は手元の本文と用途名から M′ を作り直し、対応する二つの公開鍵成分で検証します。両方が通ったときだけ受理するため、偽造するには同じ署名対象について両方の検査を通す必要があります。単独署名と複合署名の用途を分けるため、成分鍵もこの組み合わせ専用に生成します。[複合署名の使い方](composite.md)・[ML-DSA 側の検証](ml-dsa-mechanism.md)
+
+<figure class="crypto-flow" id="composite-diagram">
+<figcaption>MLDSA65-Ed25519-SHA512 による複合署名の生成と検証</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>署名者：本文をハッシュする</strong>SHA-512 で 64 バイトのダイジェストを求める。</li>
+<li class="flow-stage"><strong>方式と用途を結び付ける</strong><var>M′</var> = 固定の接頭辞 || 方式ラベル || 用途名の長さ（1 バイト） || 用途名 || SHA-512(本文)</li>
+<li class="flow-pair">
+<div><strong>ML-DSA-65 の鍵で署名する</strong>ML-DSA-65 の秘密鍵で <var>M′</var> に署名し、内部コンテキストには方式ラベルを使う。</div>
+<div><strong>Ed25519 の鍵で署名する</strong>Ed25519 の秘密鍵で <var>M′</var> に署名する。</div>
+</li>
+<li class="flow-stage"><strong>本文と複合署名を公開する</strong>3373 バイトの署名は、ML-DSA-65 の署名（3309 バイト）に Ed25519 の署名（64 バイト）を連結したもの。</li>
+<li class="flow-pair">
+<div><strong>検証者：<var>M′</var> を作り直す</strong>受け取った本文を SHA-512 でハッシュし、同じ接頭辞、方式ラベル、検証に使う用途名を結び付ける。</div>
+<div><strong>検証者：二つの成分を取り出す</strong>受け取った署名と信頼した複合公開鍵を、それぞれ ML-DSA-65 と Ed25519 の成分に分ける。</div>
+</li>
+<li class="flow-pair">
+<div><strong>ML-DSA-65 の署名を検証する</strong>ML-DSA-65 の公開鍵で <var>M′</var> に対する署名を検証し、内部コンテキストには方式ラベルを使う。</div>
+<div><strong>Ed25519 の署名を検証する</strong>Ed25519 の公開鍵で <var>M′</var> に対する署名を検証する。</div>
+</li>
+<li class="flow-stage flow-result"><strong>両方が通ったときだけ受理する</strong>どちらか一方でも検証に失敗したら拒否する。</li>
+</ol>
+</figure>

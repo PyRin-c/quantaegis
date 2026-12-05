@@ -2,6 +2,16 @@
 
 二つのサービスが「注文 42 を発送した」という通知をやり取りするとします。SHA-256 で通知を要約するだけなら誰でも新しい本文と要約を作れます。HMAC は、秘密鍵を共有するサービスだけが本文に対応する認証タグを作れるように、既存のハッシュ関数を組み合わせた方式です。受信側は自分でもタグを作って照合します。[RFC 2104](https://www.rfc-editor.org/rfc/rfc2104.html)
 
+<figure class="crypto-flow" id="hmac-diagram">
+<figcaption>HMAC-SHA-256：タグの生成と検証</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>共有鍵を整える</strong>鍵が64バイトより長ければハッシュします。得られた鍵が短ければ末尾をゼロで埋め、64バイトの K とします。</li>
+<li class="flow-stage"><strong>送信者が内側のハッシュを計算</strong>K の各バイトに <code>0x36</code> を XOR します。本文を続けて SHA-256 に入力し、32バイトの要約を得ます。</li>
+<li class="flow-stage"><strong>送信者が外側のハッシュを計算</strong>K の各バイトに <code>0x5c</code> を XOR します。内側の要約を続けて SHA-256 に入力し、得られた32バイトのタグを本文と一緒に送ります。</li>
+<li class="flow-stage flow-result"><strong>受信者が照合</strong>同じ K と届いた本文で、内側、外側の順にハッシュを計算します。タグ 32 バイトすべてを定時間で比較し、一致した場合だけ受理します。</li>
+</ol>
+</figure>
+
 ## 内側で本文を読み、外側で結果を包む
 
 1. 秘密鍵を SHA-256 のブロック長 64 バイトにそろえます。長ければまず SHA-256 で要約し、短い分は末尾をゼロで埋めます。この値を K とします。

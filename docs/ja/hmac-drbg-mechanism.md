@@ -4,13 +4,30 @@
 
 ## 48 バイト欲しいとき、内部では何回計算するか
 
-HMAC_DRBG(SHA-256) は、32 バイトずつの秘密の鍵 K と値 V を保持します。初期化ではゼロの並びの K と、各バイトが `0x01` の V から始め、エントロピーなどの初期材料を使って両方を更新します。以下は初期化後、追加入力も再シードもなしに 48 バイトを生成するときの手順です。
+HMAC_DRBG(SHA-256) は、32 バイトずつの秘密の鍵 K と値 V を保持します。初期化ではゼロの並びの K と、各バイトが `0x01` の V から始め、エントロピーなどの初期材料を使って両方を更新します。
 
-| 順序 | 状態で行う計算 | 呼び出し側に渡す部分 |
-| --- | --- | --- |
-| 1 | `V₁ = HMAC(K, V)` | V₁ の全 32 バイト |
-| 2 | `V₂ = HMAC(K, V₁)` | V₂ の先頭 16 バイト |
-| 3 | 最後の V₂ を使って K と V を更新 | 次の要求に備えて内部に保持 |
+<figure class="crypto-flow" id="hmac-drbg-diagram">
+<figcaption>HMAC_DRBG で 48 バイトを一度に生成する手順</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-pair">
+<div><strong>秘密の状態</strong> 初期化で得た 32 バイトずつの <code>K</code> と <code>V</code>。</div>
+<div><strong>生成要求</strong> 追加入力も再シードもなしに 48 バイトを求める。</div>
+</li>
+<li class="flow-stage"><strong>最初のブロックを生成する</strong> <code>V₁ = HMAC(K, V)</code></li>
+<li class="flow-stage"><strong>次のブロックを生成する</strong> <code>V₂ = HMAC(K, V₁)</code></li>
+<li class="flow-pair">
+<div><strong>出力する 48 バイトを取り出す</strong> <code>V₁</code> の全 32 バイトと <code>V₂</code> の先頭 16 バイトを連結する。</div>
+<div><strong>秘密の状態を進める</strong> <code>V₂</code> の全 32 バイトを使う。
+<ol>
+<li>鍵を更新する。<code>K′ = HMAC(K, V₂ || 0x00)</code></li>
+<li>新しい鍵で値を更新する。<code>V′ = HMAC(K′, V₂)</code></li>
+</ol>
+</div>
+</li>
+<li class="flow-stage"><strong>カウンタを進める</strong> 要求回数に 1 を加える。QuantAegis では、初期化または直近の再シードからの累積出力にも 48 バイトを加える。</li>
+<li class="flow-stage flow-result"><strong>48 バイトを返す</strong> 取り出したバイト列を呼び出し側に渡し、<code>K′</code> と <code>V′</code> は次の要求に備えて内部に保持する。</li>
+</ol>
+</figure>
 
 HMAC の計算は合計 4 回です。出力の生成に 2 回、生成後の K と V の更新に 1 回ずつ使います。
 
