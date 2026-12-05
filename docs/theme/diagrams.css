@@ -1,0 +1,46 @@
+.kem-sequence {
+    max-width: 56rem;
+    margin: 2rem auto;
+    padding: clamp(1rem, 3%, 2.4rem);
+    border: 1px solid var(--table-border-color, currentColor);
+    border-radius: 0.8rem;
+    break-inside: avoid;
+}
+
+.kem-sequence svg {
+    display: block;
+    fill: currentColor;
+    font-family: inherit;
+    font-size: 16px;
+}
+
+.kem-sequence .actors { font-size: 20px; font-weight: 650; }
+.kem-sequence .roles { font-size: 14px; }
+.kem-sequence .secrets { font-size: 15px; font-weight: 600; }
+
+.kem-sequence .lifelines {
+    stroke: currentColor;
+    stroke-opacity: 0.5;
+    stroke-dasharray: 3 5;
+}
+
+.kem-sequence .messages { font-weight: 600; }
+.kem-sequence .messages line { stroke: var(--links, currentColor); stroke-width: 2; }
+.kem-sequence marker path { fill: var(--links, currentColor); }
+
+.kem-sequence figcaption {
+    margin-top: 1.4rem;
+    padding-top: 1.4rem;
+    border-top: 1px solid var(--table-border-color, currentColor);
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+}
+
+@media print {
+    .kem-sequence {
+        color: #171717;
+        background: white;
+        --links: currentColor;
+        --table-border-color: #aaa;
+    }
+}

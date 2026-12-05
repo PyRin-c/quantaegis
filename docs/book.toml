@@ -10,7 +10,7 @@ create-missing = false
 [output.html]
 git-repository-url = "https://github.com/PyRin-c/quantaegis"
 no-section-label = true
-additional-css = ["theme/languages.css"]
+additional-css = ["theme/languages.css", "theme/diagrams.css"]
 
 [output.html.search]
 enable = false
