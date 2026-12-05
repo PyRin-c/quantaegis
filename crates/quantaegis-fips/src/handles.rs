@@ -235,11 +235,19 @@ impl HandleTable {
         slots
             .try_reserve_exact(capacity)
             .map_err(|_| Error::PolicyViolation)?;
-        let table_id = NEXT_TABLE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                cur.checked_add(1)
-            })
-            .map_err(|_| Error::PolicyViolation)?;
+        let mut cur = NEXT_TABLE_ID.load(Ordering::Relaxed);
+        let table_id = loop {
+            let next = cur.checked_add(1).ok_or(Error::PolicyViolation)?;
+            match NEXT_TABLE_ID.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break cur,
+                Err(observed) => cur = observed,
+            }
+        };
         for _ in 0..capacity {
             slots.push(Slot {
                 generation: 0,

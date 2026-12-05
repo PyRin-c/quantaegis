@@ -41,18 +41,18 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
         .copy_from_slice(&g_out.expose_secret()[SEED_LEN..]);
     g_out.zeroize();
 
-    // Algorithm 13, lines 8-15: Sample secret vector s and error vector e
+    // Algorithm 13, lines 8-15: Sample secret vector s and error vector e with FIPS 203 counter N
     let mut s = PolyVec::<K>::zero();
     let mut e = PolyVec::<K>::zero();
-    let mut nonce: u8 = 0;
+    let mut domain_counter: u8 = 0;
 
     for poly in &mut s.polys {
-        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), nonce);
-        nonce += 1;
+        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), domain_counter);
+        domain_counter += 1;
     }
     for poly in &mut e.polys {
-        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), nonce);
-        nonce += 1;
+        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), domain_counter);
+        domain_counter += 1;
     }
     sigma.zeroize();
 
@@ -117,20 +117,20 @@ pub(crate) fn kpke_encrypt<
     let mut rho = [0u8; SEED_LEN];
     rho.copy_from_slice(&ek_pke[POLY_BYTES * K..]);
 
-    // Algorithm 14, lines 9-17: Sample y, e1, e2 using randomness r
+    // Algorithm 14, lines 9-17: Sample y, e1, e2 using randomness r and FIPS 203 counter N
     let mut y = PolyVec::<K>::zero();
     let mut e1 = PolyVec::<K>::zero();
-    let mut nonce: u8 = 0;
+    let mut domain_counter: u8 = 0;
 
     for poly in &mut y.polys {
-        *poly = sample_poly_cbd::<ETA1>(r, nonce);
-        nonce += 1;
+        *poly = sample_poly_cbd::<ETA1>(r, domain_counter);
+        domain_counter += 1;
     }
     for poly in &mut e1.polys {
-        *poly = sample_poly_cbd::<ETA2>(r, nonce);
-        nonce += 1;
+        *poly = sample_poly_cbd::<ETA2>(r, domain_counter);
+        domain_counter += 1;
     }
-    let mut e2 = sample_poly_cbd::<ETA2>(r, nonce);
+    let mut e2 = sample_poly_cbd::<ETA2>(r, domain_counter);
 
     // Algorithm 14, line 18: y_hat = NTT(y)
     polyvec_ntt(&mut y);

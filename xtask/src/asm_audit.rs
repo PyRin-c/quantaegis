@@ -366,23 +366,9 @@ fn references_division_helper(insn: &Instruction) -> bool {
     })
 }
 
-fn parse_len_prefixed_segments(mut rest: &str, v0_mode: bool) -> Option<Vec<&str>> {
+fn parse_legacy_segments(mut rest: &str) -> Option<Vec<&str>> {
     let mut segments = Vec::new();
     while !rest.is_empty() {
-        if v0_mode {
-            // In v0 mangling, optional disambiguators (`s<base62>_`) or separator `_` may
-            // precede an identifier segment.
-            if let Some(after_s) = rest.strip_prefix('s') {
-                let end = after_s.find('_')?;
-                if !after_s[..end].bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    return None;
-                }
-                rest = &after_s[end + 1..];
-            }
-            if let Some(after_u) = rest.strip_prefix('_') {
-                rest = after_u;
-            }
-        }
         let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
         if digits_len == 0 {
             return None;
@@ -399,6 +385,103 @@ fn parse_len_prefixed_segments(mut rest: &str, v0_mode: bool) -> Option<Vec<&str
     Some(segments)
 }
 
+/// Decodes an RFC 2603 base-62 integer (`_` = 0, `<base62>_` = value + 1).
+fn parse_v0_base62(rest: &str) -> Option<(usize, &str)> {
+    let end = rest.find('_')?;
+    let digits = &rest[..end];
+    let after = &rest[end + 1..];
+    if digits.is_empty() {
+        return Some((0, after));
+    }
+    let mut val = 0usize;
+    for b in digits.bytes() {
+        let d = match b {
+            b'0'..=b'9' => usize::from(b - b'0'),
+            b'a'..=b'z' => usize::from(b - b'a') + 10,
+            b'A'..=b'Z' => usize::from(b - b'A') + 36,
+            _ => return None,
+        };
+        val = val.checked_mul(62)?.checked_add(d)?;
+    }
+    Some((val.checked_add(1)?, after))
+}
+
+/// Parses an RFC 2603 v0 `<identifier>` (`[s<base62>_][u]<decimal_len>[_]<ident>`).
+fn parse_v0_ident(mut rest: &str) -> Option<(&str, &str)> {
+    if let Some(after_s) = rest.strip_prefix('s') {
+        let (_, tail) = parse_v0_base62(after_s)?;
+        rest = tail;
+    }
+    if let Some(after_u) = rest.strip_prefix('u') {
+        rest = after_u;
+    }
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let seg_len: usize = rest[..digits_len].parse().ok()?;
+    rest = &rest[digits_len..];
+    if let Some(after_sep) = rest.strip_prefix('_') {
+        rest = after_sep;
+    }
+    if rest.len() < seg_len {
+        return None;
+    }
+    let (ident, tail) = rest.split_at(seg_len);
+    Some((ident, tail))
+}
+
+/// Parses an RFC 2603 v0 `<path>` starting at `pos` inside `body` (the slice after `_R`),
+/// resolving inherent `impl` blocks (`M`) and backreferences (`B<base62>_`).
+fn parse_v0_path(body: &str, pos: usize, depth: usize) -> Option<(Vec<&str>, usize)> {
+    if depth > 32 || pos >= body.len() {
+        return None;
+    }
+    let rest = &body[pos..];
+    let tag = rest.as_bytes()[0];
+    match tag {
+        // Crate root: `C <identifier>`
+        b'C' => {
+            let (ident, tail) = parse_v0_ident(&rest[1..])?;
+            let next_pos = body.len() - tail.len();
+            Some((vec![ident], next_pos))
+        }
+        // Nested path: `N <ns> <path> <identifier>`
+        b'N' => {
+            if rest.len() < 2 || !rest.as_bytes()[1].is_ascii_alphabetic() {
+                return None;
+            }
+            let (mut segments, mid_pos) = parse_v0_path(body, pos + 2, depth + 1)?;
+            let (ident, tail) = parse_v0_ident(&body[mid_pos..])?;
+            segments.push(ident);
+            let next_pos = body.len() - tail.len();
+            Some((segments, next_pos))
+        }
+        // Inherent impl: `M [s<base62>_] <impl-path> <type>`
+        b'M' => {
+            let mut cur = &rest[1..];
+            if let Some(after_s) = cur.strip_prefix('s') {
+                let (_, tail) = parse_v0_base62(after_s)?;
+                cur = tail;
+            }
+            let impl_path_pos = body.len() - cur.len();
+            let (_, type_pos) = parse_v0_path(body, impl_path_pos, depth + 1)?;
+            parse_v0_path(body, type_pos, depth + 1)
+        }
+        // Backreference: `B <base62>_` pointing to an earlier byte offset in `body`
+        b'B' => {
+            let (target_offset, tail) = parse_v0_base62(&rest[1..])?;
+            if target_offset >= pos {
+                return None;
+            }
+            let (segments, _) = parse_v0_path(body, target_offset, depth + 1)?;
+            let next_pos = body.len() - tail.len();
+            Some((segments, next_pos))
+        }
+        _ => None,
+    }
+}
+
 /// Decodes the ordered path identifier segments of a Rust legacy (`_ZN...E`) or v0 (`_R...`)
 /// mangled symbol, stripping optional leading Mach-O `_`, trailing LLVM clone suffixes (`.llvm.*`),
 /// and legacy `17h<16hex>` disambiguator hashes.
@@ -412,7 +495,7 @@ fn decode_mangled_segments(symbol: &str) -> Option<Vec<&str>> {
 
     if let Some(body) = sym.strip_prefix("_ZN") {
         let body = body.strip_suffix('E')?;
-        let mut segments = parse_len_prefixed_segments(body, false)?;
+        let mut segments = parse_legacy_segments(body)?;
         if let Some(&last) = segments.last()
             && last.len() == 17
             && last.starts_with('h')
@@ -423,21 +506,17 @@ fn decode_mangled_segments(symbol: &str) -> Option<Vec<&str>> {
         return (!segments.is_empty()).then_some(segments);
     }
 
-    if let Some(mut body) = sym.strip_prefix("_R") {
-        // Skip v0 nested path tags (`Nv`, `Nt`, `NC`, `Ns`, `Nl`) down to crate root `C...`.
-        while let Some(tail) = body
-            .strip_prefix("Nv")
-            .or_else(|| body.strip_prefix("Nt"))
-            .or_else(|| body.strip_prefix("NC"))
-            .or_else(|| body.strip_prefix("Ns"))
-            .or_else(|| body.strip_prefix("Nl"))
-        {
-            body = tail;
+    if let Some(body) = sym.strip_prefix("_R") {
+        let (segments, end_pos) = parse_v0_path(body, 0, 0)?;
+        // Reject symbols with unconsumed trailing path tokens (e.g. generic args or extra items)
+        // except optional instantiating-crate backref `B..._` or crate root suffix.
+        let trailing = &body[end_pos..];
+        let valid_tail = trailing.is_empty()
+            || (trailing.starts_with('B')
+                && parse_v0_base62(&trailing[1..]).is_some_and(|(_, t)| t.is_empty()));
+        if !valid_tail {
+            return None;
         }
-        if let Some(after_c) = body.strip_prefix('C') {
-            body = after_c;
-        }
-        let segments = parse_len_prefixed_segments(body, true)?;
         return (!segments.is_empty()).then_some(segments);
     }
 
@@ -914,6 +993,23 @@ mod tests {
         assert!(symbol_matches(
             "_ZN15quantaegis_fips4cast14cast_ml_dsa_4417h0123456789abcdefE.llvm.42",
             &path(&["cast", "cast_ml_dsa_44"])
+        ));
+        // Real RFC 2603 v0 inherent-impl symbols (`M` + backref `B<base62>_`, default in Rust 1.100+).
+        assert!(symbol_matches(
+            "_RNvMCs4ZhKvSGSst4_15quantaegis_sha3NtB2_8Sha3_2568finalize",
+            &path(&["Sha3_256", "finalize"])
+        ));
+        assert!(symbol_matches(
+            "_RNvMs9_Cs4ZhKvSGSst4_15quantaegis_sha3NtB5_8Shake25612finalize_xof",
+            &path(&["Shake256", "finalize_xof"])
+        ));
+        assert!(symbol_matches(
+            "_RNvMs3_NtCs1HVD0ef9PBr_15quantaegis_fips7handlesNtB5_11HandleTable11zeroize_all",
+            &path(&["quantaegis_fips", "handles", "HandleTable", "zeroize_all"])
+        ));
+        assert!(!symbol_matches(
+            "_RNvNvNtCs1HVD0ef9PBr_15quantaegis_fips4cast14cast_ml_dsa_4411step_keygen",
+            &path(&["quantaegis_fips", "cast", "cast_ml_dsa_44"])
         ));
     }
 
