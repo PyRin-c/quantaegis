@@ -2,7 +2,7 @@
 
 # QuantAegis for Python
 
-Pure-Rust **Post-Quantum Cryptography (PQC)** toolkit and crypto-agility migration SDK for Python — built on a `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency cryptographic core with pre-built wheels across Linux, macOS, and Windows.
+Pure-Rust **Post-Quantum Cryptography (PQC)** toolkit and crypto-agility migration SDK for Python — built on a `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency Layer 1 PQC core with pre-built wheels across Linux, macOS, and Windows.
 
 [User Guide (EN)](https://pyrin-c.github.io/quantaegis/en/) · [Python API Guide (EN)](https://pyrin-c.github.io/quantaegis/en/python.html) · [日本語ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [GitHub](https://github.com/PyRin-c/quantaegis) · [Security Policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md) · [Changelog](https://github.com/PyRin-c/quantaegis/blob/main/CHANGELOG.md)
 
@@ -26,10 +26,9 @@ uv add --prerelease=allow quantaegis
 
 | Dimension | Supported Targets |
 | :--- | :--- |
-| **Python runtimes** | CPython 3.10–3.15 (`cp310-abi3`), Free-threaded CPython `3.14t` & `3.15t` (`abi3t`), PyPy 3.11 |
-| **Linux** | `manylinux` (`x86_64`, `aarch64`), `musllinux` / Alpine (`x86_64`, `aarch64`) |
-| **macOS** | Apple Silicon (`arm64`) and Intel (`x86_64`) |
-| **Windows** | `x64` (CPython + PyPy 3.11) and `arm64` (CPython) |
+| **CPython (GIL)** | CPython 3.10–3.15 (`cp310-abi3`) on Linux (`manylinux`, `musllinux` — `x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`, `arm64`) |
+| **CPython (Free-threaded)** | `3.14t` (version-specific `cp314-cp314t`) and `3.15t+` (`abi3t` / `cp315-abi3.abi3t`) on Linux (`manylinux`, `musllinux` — `x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`, `arm64`) |
+| **PyPy** | PyPy 3.11 on Linux `manylinux` (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows `x64` only (no `musllinux` or Windows `arm64` wheels) |
 | **Typing** | PEP 561 inline type stubs (`py.typed` / `_native.pyi`) |
 
 ## Quick Start
@@ -115,11 +114,11 @@ assert algorithm == "ML-KEM-768" and decoded_ek == ek
 
 ## Security & Memory Hygiene Notes
 
-- **Verified Core:** All algorithms execute in a pure-Rust Layer 1 core (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external runtime dependencies) verified against 5,776 official NIST ACVP, Wycheproof v1, X-Wing, and RFC 10073 vectors, 4-target release assembly audits, and live Go stdlib interoperability tests. See [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage) for full verification details.
+- **Verified Core & Layered Architecture:** Layer 1 core primitives (`SHA-3`/`SHAKE`, `ML-KEM`, `ML-DSA`, and `SLH-DSA`) are implemented in pure Rust with `#![no_std]`, `#![forbid(unsafe_code)]`, zero external runtime dependencies, and a 4-target release assembly audit (`x86_64`, `aarch64`, `wasm32`, `thumbv7em`). Layer 2 builds hybrid schemes (`XWing`, `MlDsa65Ed25519`) and crypto-agile `Envelope` encryption on top of Layer 1. Verification across Layers 1–2 includes 5,776 official NIST ACVP, Wycheproof v1, X-Wing (`draft-11`), and RFC 10073 vectors plus bidirectional Go standard library interoperability checks for ML-KEM and ML-DSA. See [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage) for full verification scope.
 - **Python Secret Lifetime:** The native Rust layer zeroizes its own copies of secret material on every exit path, including errors. However, secret values held in Python `bytes` or `str` objects (secret keys, seeds, shared secrets, decrypted plaintexts, private-key PEM text) are immutable and owned by the Python allocator, so the library cannot zeroize them. Keep their lifetime short and avoid logging or unnecessary copies.
 - **Policy Defaults:** `SecurityPolicy.CRYPTREC_CATEGORY3_PLUS` is the default for SDK key generation, decryption, and key decoding (excluding Category 1/2 algorithms such as `ml-kem-512` and `ml-dsa-44` unless an explicit `policy` is passed).
 - **Hazardous APIs:** Deterministic caller-randomness (`*_derand`) functions for KAT verification are isolated in `quantaegis.hazmat` and should not be used in production code.
-- **Structured Exceptions:** All library errors inherit from `QuantAegisError(ValueError)` (`VerificationError`, `DecryptionError`, `InvalidKeyError`, `InvalidCiphertextError`, `PolicyViolationError`, `SerializationError`, `UnsupportedAlgorithmError`).
+- **Structured Exceptions:** Cryptographic, policy, and serialization failures raise exceptions inheriting from `QuantAegisError(ValueError)` (`VerificationError`, `DecryptionError`, `InvalidKeyError`, `InvalidCiphertextError`, `PolicyViolationError`, `SerializationError`, `UnsupportedAlgorithmError`).
 
 ## Documentation & Resources
 
