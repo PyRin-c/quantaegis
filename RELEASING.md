@@ -92,7 +92,7 @@ Every release MUST pass through all three gates in order.
 
 ### Gate 1 — Release Dry-Run (`publish_target=none`)
 Trigger **Release** (`release.yml`) via GitHub Actions `workflow_dispatch` on `main` with `publish_target = none`:
-- Passes the full 22-job `CI Quality Gate`.
+- Passes the full `CI Quality Gate` (`full_native_kats: true`: static analysis/lint/`no_std`/rustdoc, MSRV 1.88, full Rust + C11 + `--release -- --ignored` KAT suites across Ubuntu, Windows `x86_64`, and macOS `arm64`, full Python PyO3 + C ABI + `mypy --strict`/`stubtest` coverage, WebAssembly, 4-target assembly audit/Go interop/SBOM/`cargo-deny`, and nightly libFuzzer smoke).
 - Builds and smoke-tests all wheels (`manylinux`, `musllinux`, `macOS`, `Windows`) and `sdist`.
 - Passes `twine check --strict`, per-artifact CycloneDX 1.5 SBOM generation, and `SHA256SUMS.txt` / `SHA3-256SUMS.txt` verification.
 - Confirms all three publish jobs (`testpypi`, `pypi`, `github-release`) are skipped.

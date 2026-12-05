@@ -22,6 +22,11 @@ on:
       - ".github/PULL_REQUEST_TEMPLATE.md"
       - ".github/ISSUE_TEMPLATE/**"
   workflow_call:
+    inputs:
+      full_native_kats:
+        description: "Run full --release -- --ignored KAT suites on Windows and macOS in addition to Ubuntu"
+        type: boolean
+        required: true
 
 permissions:
   contents: read
@@ -36,16 +41,22 @@ env:
   RUSTDOCFLAGS: "-D warnings"
 
 jobs:
-  fmt:
-    name: Format
+  # ---------------------------------------------------------------------------
+  # 1. Consolidated static analysis: rustfmt, lockstep versions, clippy, no_std, rustdoc
+  # ---------------------------------------------------------------------------
+  lint:
+    name: Lint, Format, no_std & Rustdoc
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-          components: rustfmt
-      - run: cargo fmt --all -- --check
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown,thumbv7em-none-eabihf
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
       - name: Verify lockstep versions across Cargo.toml, wasm/package.json, and pyproject.toml
         run: |
           python3 - <<'PY'
@@ -66,27 +77,31 @@ jobs:
           )
           print(f"Verified lockstep versions: SemVer={cargo_ver}, PEP440={py_ver}")
           PY
-
-  clippy:
-    name: Clippy (Rust + C ABI + PyO3 + WASM)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-          components: clippy
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked -p xtask --all-targets -- -D warnings
-      - run: cargo clippy --locked -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
-      - run: cargo clippy --locked -p quantaegis-wasm --all-targets -- -D warnings
-      - run: cargo clippy --locked -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
+        with:
+          prefix-key: lint
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Clippy (Rust + C ABI + PyO3 + WASM)
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked -p xtask --all-targets -- -D warnings
+          cargo clippy --locked -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
+          cargo clippy --locked -p quantaegis-wasm --all-targets -- -D warnings
+          cargo clippy --locked -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: no_std Check (thumbv7em + wasm32)
+        run: |
+          cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
+          cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
+      - name: Rustdoc
+        run: cargo doc --locked --no-deps
 
+  # ---------------------------------------------------------------------------
+  # 2. Minimum Supported Rust Version check
+  # ---------------------------------------------------------------------------
   msrv:
     name: MSRV Check (Rust 1.88.0)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -98,108 +113,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: msrv-1.88
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets --locked
 
-  test:
-    name: Rust & C ABI Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --doc
-      - run: cargo test --locked -p xtask
-      - run: cargo test --locked --release -- --ignored
-
-  c-abi-smoke:
-    name: C11 Smoke Test (ubuntu-latest)
+  # ---------------------------------------------------------------------------
+  # 3. Ubuntu Rust workspace, C11 smoke, and full release ignored KAT suite
+  # ---------------------------------------------------------------------------
+  ubuntu-test:
+    name: Rust & C11 Test (ubuntu-latest)
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked -p quantaegis-ffi --release
-      - name: Compile and run C11 smoke test against libquantaegis_ffi
-        run: |
-          cc -std=c11 -Wall -Wextra -Werror \
-            -I crates/quantaegis-ffi/include \
-            crates/quantaegis-ffi/examples/smoke.c \
-            -L target/release -lquantaegis_ffi \
-            -Wl,-rpath,target/release \
-            -o target/release/quantaegis_smoke
-          ./target/release/quantaegis_smoke
-
-  python:
-    name: Python PyO3 + maturin (${{ matrix.os }} / ${{ matrix.python }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            python: "3.10"
-          - os: ubuntu-latest
-            python: "3.12"
-          - os: ubuntu-latest
-            python: "3.14t"
-          - os: ubuntu-latest
-            python: "3.15"
-          - os: ubuntu-latest
-            python: "pypy-3.11"
-          - os: windows-latest
-            python: "3.12"
-          - os: windows-latest
-            python: "3.14t"
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: ${{ matrix.python }}
-          allow-prereleases: true
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install pinned maturin and pytest
-        run: python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0
-      - name: Install pinned cffi and mypy on CPython targets
-        if: "!startsWith(matrix.python, 'pypy')"
-        run: python -m pip install cffi==2.1.1 mypy==2.4.1
-      - name: Build C ABI shared library for cross-binding tests
-        run: cargo build --locked -p quantaegis-ffi --release
-      - name: Build and install PyO3 wheel via maturin
-        shell: bash
-        run: |
-          maturin build --release --locked --out dist -i python
-          python -m pip install --force-reinstall dist/*.whl
-      - name: Run full Python + C ABI pytest suite (C ABI mandatory)
-        env:
-          QUANTAEGIS_REQUIRE_C_ABI: "1"
-        run: |
-          python -c "import cffi; print('cffi', cffi.__version__)"
-          python -m pytest -v python/tests/test_c_abi.py
-          python -m pytest -v
-      - name: Verify PEP 561 type stubs with mypy --strict & stubtest
-        if: "!startsWith(matrix.python, 'pypy')"
-        run: |
-          mypy --strict python/quantaegis
-          python -m mypy.stubtest quantaegis._native
-
-  # Consolidated macOS Apple Silicon job: reduces macOS runner acquisitions per CI run
-  # from 4 concurrent VMs on congested `macos-latest` (`macos-26`) to 1 VM on `macos-15`,
-  # while keeping 100% of Rust, C11, and Python 3.12 / 3.14t coverage intact.
-  macos:
-    name: macOS (Rust, C11, Python 3.12 & 3.14t)
-    runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -207,16 +130,17 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          prefix-key: macos-15
-      - name: Run Rust workspace, doctest, xtask, and release ignored tests
+          prefix-key: ubuntu-test
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets
           cargo test --locked --doc
           cargo test --locked -p xtask
-          cargo test --locked --release -- --ignored
-      - name: Build C ABI shared library and run C11 smoke test
+      - name: Build C ABI shared library (release) and run C11 smoke test
         run: |
           cargo build --locked -p quantaegis-ffi --release
+          test -f target/release/libquantaegis_ffi.so
           cc -std=c11 -Wall -Wextra -Werror \
             -I crates/quantaegis-ffi/include \
             crates/quantaegis-ffi/examples/smoke.c \
@@ -224,43 +148,463 @@ jobs:
             -Wl,-rpath,target/release \
             -o target/release/quantaegis_smoke
           ./target/release/quantaegis_smoke
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - name: Run full release ignored KAT suite (30,000-cycle ML-KEM + 228 SLH-DSA ACVP + small roundtrips)
+        run: cargo test --locked --release -- --ignored
+
+  # ---------------------------------------------------------------------------
+  # 4. Consolidated Ubuntu Python verification (3.10, 3.12, 3.15 via single cp310-abi3
+  #    wheel, plus dedicated 3.14t free-threaded and PyPy 3.11 builds)
+  # ---------------------------------------------------------------------------
+  python-ubuntu:
+    name: Python PyO3 + C ABI (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          python-version: "3.12"
-      - name: Build and verify Python 3.12 wheel + C ABI + type stubs
-        env:
-          QUANTAEGIS_REQUIRE_C_ABI: "1"
-        run: |
-          python -VV
-          python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
-          maturin build --release --locked --out dist-312 -i python
-          python -m pip install --force-reinstall dist-312/*.whl
-          python -c "import cffi; print('cffi', cffi.__version__)"
-          python -m pytest -v python/tests/test_c_abi.py
-          python -m pytest -v
-          mypy --strict python/quantaegis
-          python -m mypy.stubtest quantaegis._native
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+          toolchain: stable
+      - id: py310
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.10"
+      - id: py315
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.15"
+          allow-prereleases: true
+      - id: py314t
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14t"
           allow-prereleases: true
-      - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
-        env:
-          QUANTAEGIS_REQUIRE_C_ABI: "1"
+      - id: pypy311
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "pypy-3.11"
+      - id: py312
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: python-ubuntu
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build C ABI shared library (release) once for all Ubuntu Python targets
         run: |
-          python -VV
-          python -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
-          maturin build --release --locked --out dist-314t -i python
-          python -m pip install --force-reinstall dist-314t/*.whl
-          python -c "import sys, cffi, quantaegis; assert not sys._is_gil_enabled(); print('free-threaded OK, cffi', cffi.__version__)"
-          python -m pytest -v python/tests/test_c_abi.py
-          python -m pytest -v
-          mypy --strict python/quantaegis
-          python -m mypy.stubtest quantaegis._native
+          cargo build --locked -p quantaegis-ffi --release
+          test -f target/release/libquantaegis_ffi.so
+          ls -lh target/release/libquantaegis_ffi.so
+      - name: Install pinned maturin in isolated build venv
+        run: |
+          "${{ steps.py312.outputs.python-path }}" -m venv .venv-maturin
+          .venv-maturin/bin/python -m pip install pip==26.3 maturin==1.16.0
+          .venv-maturin/bin/maturin --version
+      - name: Build cp310-abi3 wheel (Python 3.10) and verify on CPython 3.10, 3.12, and 3.15
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv-maturin/bin/maturin build --release --locked --out dist-abi3 -i "${{ steps.py310.outputs.python-path }}"
+          shopt -s nullglob
+          whls=(dist-abi3/quantaegis-*-cp310-abi3-*.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single cp310-abi3 wheel: $whl"
 
+          verify_cpython() {
+            local label="$1"
+            local base_py="$2"
+            local venv=".venv-${label}"
+            echo "=== Verifying CPython ${label} (${base_py}) ==="
+            "$base_py" -m venv "$venv"
+            local vpy="${venv}/bin/python"
+            "$vpy" -VV
+            "$vpy" -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+            "$vpy" -m pip install --force-reinstall "$whl"
+            "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/libquantaegis_ffi.so").resolve()
+          assert lib_path.is_file(), f"missing release C ABI library: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          print(f"OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '
+            QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v python/tests/test_c_abi.py
+            QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v
+            "$vpy" -m mypy --strict python/quantaegis
+            "$vpy" -m mypy.stubtest quantaegis._native
+            rm -rf "$venv"
+          }
+
+          verify_cpython "310" "${{ steps.py310.outputs.python-path }}"
+          verify_cpython "312" "${{ steps.py312.outputs.python-path }}"
+          verify_cpython "315" "${{ steps.py315.outputs.python-path }}"
+      - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv-maturin/bin/maturin build --release --locked --out dist-314t -i "${{ steps.py314t.outputs.python-path }}"
+          shopt -s nullglob
+          whls=(dist-314t/quantaegis-*-cp314-cp314t-*.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single cp314t wheel: $whl"
+
+          "${{ steps.py314t.outputs.python-path }}" -m venv .venv-314t
+          vpy=".venv-314t/bin/python"
+          "$vpy" -VV
+          "$vpy" -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          "$vpy" -m pip install --force-reinstall "$whl"
+          "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/libquantaegis_ffi.so").resolve()
+          assert lib_path.is_file(), f"missing release C ABI library: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          assert not sys._is_gil_enabled(), "GIL was unexpectedly enabled after loading _native and cffi"
+          print(f"free-threaded OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v python/tests/test_c_abi.py
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v
+          "$vpy" -m mypy --strict python/quantaegis
+          "$vpy" -m mypy.stubtest quantaegis._native
+          rm -rf .venv-314t
+      - name: Build and verify PyPy 3.11 wheel + C ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv-maturin/bin/maturin build --release --locked --out dist-pypy311 -i "${{ steps.pypy311.outputs.python-path }}"
+          shopt -s nullglob
+          whls=(dist-pypy311/quantaegis-*-pp311-pypy311_pp*-*.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single PyPy 3.11 wheel: $whl"
+
+          "${{ steps.pypy311.outputs.python-path }}" -m venv .venv-pypy311
+          vpy=".venv-pypy311/bin/python"
+          "$vpy" -VV
+          "$vpy" -m pip install pip==26.3 pytest==9.2.0
+          "$vpy" -m pip install --force-reinstall "$whl"
+          "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/libquantaegis_ffi.so").resolve()
+          assert lib_path.is_file(), f"missing release C ABI library: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          print(f"PyPy OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v python/tests/test_c_abi.py
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v
+          rm -rf .venv-pypy311
+
+  # ---------------------------------------------------------------------------
+  # 5. Consolidated Windows job (Rust + release smoke/full KATs + Python 3.12 & 3.14t)
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows (Rust, Python 3.12 & 3.14t)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - id: py314t
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+      - id: py312
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: windows
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Run Rust workspace, doctest, and xtask tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --all-targets
+          cargo test --locked --doc
+          cargo test --locked -p xtask
+      - name: Run fast release smoke tests (Thin LTO + default stack)
+        if: inputs.full_native_kats != true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release -p quantaegis-ml-kem --test fips203_vectors
+          cargo test --locked --release -p quantaegis-slh-dsa --test fips205_vectors -- --ignored
+      - name: Run full release ignored KAT suite (release gate)
+        if: inputs.full_native_kats == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release -- --ignored
+      - name: Build C ABI shared library (release) once
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked -p quantaegis-ffi --release
+          if (-not (Test-Path -Path "target/release/quantaegis_ffi.dll" -PathType Leaf)) {
+            throw "Missing target/release/quantaegis_ffi.dll"
+          }
+          Get-Item target/release/quantaegis_ffi.dll
+      - name: Build and verify Python 3.12 wheel + C ABI + type stubs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $basePy = "${{ steps.py312.outputs.python-path }}"
+          & $basePy -m venv .venv-312
+          $vpy = (Resolve-Path ".venv-312\Scripts\python.exe").Path
+          & $vpy -VV
+          & $vpy -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          $maturin = (Resolve-Path ".venv-312\Scripts\maturin.exe").Path
+          & $maturin build --release --locked --out dist-312 -i $basePy
+          $whls = @(Get-ChildItem -Path "dist-312" -Filter "quantaegis-*-cp310-abi3-win_amd64.whl")
+          if ($whls.Count -ne 1) {
+            throw "Expected exactly 1 cp310-abi3 wheel in dist-312, found $($whls.Count)"
+          }
+          Write-Host "Verified single Windows cp310-abi3 wheel: $($whls[0].FullName)"
+          & $vpy -m pip install --force-reinstall $whls[0].FullName
+          @'
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/quantaegis_ffi.dll").resolve()
+          assert lib_path.is_file(), f"missing release C ABI DLL: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          print(f"OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '@ | & $vpy -
+          $env:QUANTAEGIS_REQUIRE_C_ABI = "1"
+          $env:QUANTAEGIS_C_ABI_PROFILE = "release"
+          & $vpy -m pytest -v python/tests/test_c_abi.py
+          & $vpy -m pytest -v
+          & $vpy -m mypy --strict python/quantaegis
+          & $vpy -m mypy.stubtest quantaegis._native
+      - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $basePy = "${{ steps.py314t.outputs.python-path }}"
+          $maturin = (Resolve-Path ".venv-312\Scripts\maturin.exe").Path
+          & $maturin build --release --locked --out dist-314t -i $basePy
+          $whls = @(Get-ChildItem -Path "dist-314t" -Filter "quantaegis-*-cp314-cp314t-win_amd64.whl")
+          if ($whls.Count -ne 1) {
+            throw "Expected exactly 1 cp314t wheel in dist-314t, found $($whls.Count)"
+          }
+          Write-Host "Verified single Windows cp314t wheel: $($whls[0].FullName)"
+          & $basePy -m venv .venv-314t
+          $vpy = (Resolve-Path ".venv-314t\Scripts\python.exe").Path
+          & $vpy -VV
+          & $vpy -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          & $vpy -m pip install --force-reinstall $whls[0].FullName
+          @'
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/quantaegis_ffi.dll").resolve()
+          assert lib_path.is_file(), f"missing release C ABI DLL: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          assert not sys._is_gil_enabled(), "GIL was unexpectedly enabled after loading _native and cffi"
+          print(f"free-threaded OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '@ | & $vpy -
+          $env:QUANTAEGIS_REQUIRE_C_ABI = "1"
+          $env:QUANTAEGIS_C_ABI_PROFILE = "release"
+          & $vpy -m pytest -v python/tests/test_c_abi.py
+          & $vpy -m pytest -v
+          & $vpy -m mypy --strict python/quantaegis
+          & $vpy -m mypy.stubtest quantaegis._native
+
+  # ---------------------------------------------------------------------------
+  # 6. Consolidated macOS Apple Silicon job (Rust + C11 + release smoke/full KATs + Python 3.12 & 3.14t)
+  # ---------------------------------------------------------------------------
+  macos:
+    name: macOS (Rust, C11, Python 3.12 & 3.14t)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - id: py314t
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+      - id: py312
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: macos-15
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Run Rust workspace, doctest, and xtask tests
+        run: |
+          cargo test --locked --all-targets
+          cargo test --locked --doc
+          cargo test --locked -p xtask
+      - name: Build C ABI shared library (release) and run Apple Clang C11 smoke test
+        run: |
+          cargo build --locked -p quantaegis-ffi --release
+          test -f target/release/libquantaegis_ffi.dylib
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I crates/quantaegis-ffi/include \
+            crates/quantaegis-ffi/examples/smoke.c \
+            -L target/release -lquantaegis_ffi \
+            -Wl,-rpath,target/release \
+            -o target/release/quantaegis_smoke
+          ./target/release/quantaegis_smoke
+      - name: Run fast release smoke tests (Thin LTO + default stack)
+        if: inputs.full_native_kats != true
+        run: |
+          cargo test --locked --release -p quantaegis-ml-kem --test fips203_vectors
+          cargo test --locked --release -p quantaegis-slh-dsa --test fips205_vectors -- --ignored
+      - name: Run full release ignored KAT suite (release gate)
+        if: inputs.full_native_kats == true
+        run: cargo test --locked --release -- --ignored
+      - name: Build and verify Python 3.12 wheel + C ABI + type stubs
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_py="${{ steps.py312.outputs.python-path }}"
+          "$base_py" -m venv .venv-312
+          vpy=".venv-312/bin/python"
+          "$vpy" -VV
+          "$vpy" -m pip install pip==26.3 maturin==1.16.0 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          .venv-312/bin/maturin build --release --locked --out dist-312 -i "$base_py"
+          shopt -s nullglob
+          whls=(dist-312/quantaegis-*-cp310-abi3-macosx_*_arm64.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single macOS cp310-abi3 wheel: $whl"
+          "$vpy" -m pip install --force-reinstall "$whl"
+          "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/libquantaegis_ffi.dylib").resolve()
+          assert lib_path.is_file(), f"missing release C ABI dylib: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          print(f"OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v python/tests/test_c_abi.py
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v
+          "$vpy" -m mypy --strict python/quantaegis
+          "$vpy" -m mypy.stubtest quantaegis._native
+      - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_py="${{ steps.py314t.outputs.python-path }}"
+          .venv-312/bin/maturin build --release --locked --out dist-314t -i "$base_py"
+          shopt -s nullglob
+          whls=(dist-314t/quantaegis-*-cp314-cp314t-macosx_*_arm64.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single macOS cp314t wheel: $whl"
+          "$base_py" -m venv .venv-314t
+          vpy=".venv-314t/bin/python"
+          "$vpy" -VV
+          "$vpy" -m pip install pip==26.3 pytest==9.2.0 cffi==2.1.1 mypy==2.4.1
+          "$vpy" -m pip install --force-reinstall "$whl"
+          "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import cffi, quantaegis, quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          pkg_dir = Path(quantaegis.__file__).resolve().parent
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          assert (pkg_dir / "_native.pyi").is_file(), f"missing _native.pyi in {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"missing py.typed in {pkg_dir}"
+          lib_path = Path("target/release/libquantaegis_ffi.dylib").resolve()
+          assert lib_path.is_file(), f"missing release C ABI dylib: {lib_path}"
+          ffi = cffi.FFI()
+          ffi.cdef("uint32_t quantaegis_abi_version(void);")
+          lib = ffi.dlopen(str(lib_path))
+          assert lib.quantaegis_abi_version() == 1
+          assert not sys._is_gil_enabled(), "GIL was unexpectedly enabled after loading _native and cffi"
+          print(f"free-threaded OK {sys.version.split()[0]} | _native={native_path} | cffi={cffi.__version__} | abi={lib_path}")
+          '
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v python/tests/test_c_abi.py
+          QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v
+          "$vpy" -m mypy --strict python/quantaegis
+          "$vpy" -m mypy.stubtest quantaegis._native
+
+  # ---------------------------------------------------------------------------
+  # 7. WebAssembly (wasm32 + Node.js)
+  # ---------------------------------------------------------------------------
   wasm:
     name: WebAssembly (wasm32 + Node.js)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -271,14 +615,21 @@ jobs:
         with:
           node-version: "22"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: wasm
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build standalone quantaegis_wasm.wasm binary
         run: cargo build --locked -p quantaegis-wasm --target wasm32-unknown-unknown --release
       - name: Run Node.js WebAssembly test suite
         run: node --test wasm/test/quantaegis.test.mjs
 
+  # ---------------------------------------------------------------------------
+  # 8. Hardening, Interop & SBOM
+  # ---------------------------------------------------------------------------
   hardening:
     name: Hardening, Interop & SBOM
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -290,6 +641,9 @@ jobs:
           go-version: "1.27.4"
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: hardening
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Release assembly audit across x86_64, aarch64, wasm32 and thumbv7em
         run: |
           cargo run --locked --release -p xtask -- asm-audit
@@ -312,9 +666,13 @@ jobs:
           manifest-path: ./fuzz/Cargo.toml
           arguments: --all-features --locked --config ./deny.toml
 
+  # ---------------------------------------------------------------------------
+  # 9. Fuzz Targets Build & Smoke (nightly)
+  # ---------------------------------------------------------------------------
   fuzz-smoke:
     name: Fuzz Targets Build & Smoke (nightly)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -324,6 +682,7 @@ jobs:
         with:
           workspaces: "fuzz -> target"
           prefix-key: fuzz-nightly
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build all six libFuzzer targets (--locked) and execute smoke runs
         env:
           RUSTFLAGS: "--cfg fuzzing -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares"
@@ -343,27 +702,3 @@ jobs:
             echo "=== Fuzz smoke (-runs=200): $bin ==="
             "./fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -runs=200 "${corpus[@]}"
           done
-
-  no-std:
-    name: no_std Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-          targets: thumbv7em-none-eabihf,wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-hybrid --no-default-features --target wasm32-unknown-unknown
-
-  doc:
-    name: Rustdoc
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo doc --locked --no-deps

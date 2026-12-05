@@ -22,6 +22,7 @@ _REQUIRE_C_ABI = os.environ.get("QUANTAEGIS_REQUIRE_C_ABI", "").strip().lower() 
     "true",
     "yes",
 }
+_REQUIRED_C_ABI_PROFILE = os.environ.get("QUANTAEGIS_C_ABI_PROFILE", "").strip().lower()
 
 # `cffi` is a dev-only dependency. Skip this module instead of failing collection when it is
 # absent, so `pytest -k "not test_c_abi"` still works in wheel/sdist smoke-test environments.
@@ -46,12 +47,23 @@ def _find_shared_lib() -> Path:
     else:
         lib_name = "libquantaegis_ffi.so"
 
-    for profile in ("release", "debug"):
+    if _REQUIRED_C_ABI_PROFILE:
+        if _REQUIRED_C_ABI_PROFILE not in {"release", "debug"}:
+            pytest.fail(
+                f"Unsupported QUANTAEGIS_C_ABI_PROFILE={_REQUIRED_C_ABI_PROFILE!r}; "
+                "expected 'release' or 'debug'"
+            )
+        profiles: tuple[str, ...] = (_REQUIRED_C_ABI_PROFILE,)
+    else:
+        profiles = ("release", "debug")
+
+    for profile in profiles:
         candidate = REPO_ROOT / "target" / profile / lib_name
         if candidate.exists():
             return candidate
-    msg = f"Compiled C ABI runtime `{lib_name}` not found in target/{{release,debug}}"
-    if _REQUIRE_C_ABI:
+    searched = ",".join(profiles)
+    msg = f"Compiled C ABI runtime `{lib_name}` not found in target/{{{searched}}}"
+    if _REQUIRE_C_ABI or _REQUIRED_C_ABI_PROFILE:
         pytest.fail(msg)
     pytest.skip(msg)
 

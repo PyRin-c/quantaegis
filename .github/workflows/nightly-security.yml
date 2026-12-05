@@ -18,6 +18,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: nightly-security-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -25,26 +30,36 @@ jobs:
   ct-check:
     name: Constant-Time Timing Check (dudect Welch t-test)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: nightly-ct-check
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
       - name: Run xtask ct-check (10 experiments across ML-KEM, X-Wing, SLH-DSA, core)
         env:
           QUANTAEGIS_CT_SAMPLES: ${{ inputs.ct_samples || '100000' }}
-        run: cargo run --locked --release -p xtask -- ct-check
+        run: |
+          echo "=== Audit provenance: event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF} sha=${GITHUB_SHA} ct_samples=${QUANTAEGIS_CT_SAMPLES} ==="
+          cargo run --locked --release -p xtask -- ct-check
 
   ctgrind:
     name: Constant-Time Taint Analysis (Valgrind ctgrind)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: nightly-ctgrind
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
       - name: Install Valgrind
         run: |
           sudo apt-get update
@@ -52,12 +67,14 @@ jobs:
           valgrind --version
       - name: Build xtask (release) and run deterministic ctgrind taint verification
         run: |
+          echo "=== Audit provenance: event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF} sha=${GITHUB_SHA} ==="
           cargo build --locked --release -p xtask
           valgrind --error-exitcode=1 --leak-check=no --track-origins=yes ./target/release/xtask ctgrind
 
   fuzz-extended:
     name: Extended libFuzzer Run (all 6 targets)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -66,12 +83,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "fuzz -> target"
-          prefix-key: fuzz-nightly
+          prefix-key: nightly-fuzz
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
       - name: Build and fuzz all six targets
         env:
           FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '30' }}
           RUSTFLAGS: "--cfg fuzzing -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares"
         run: |
+          echo "=== Audit provenance: event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF} sha=${GITHUB_SHA} fuzz_seconds=${FUZZ_SECONDS} ==="
           cargo build --manifest-path fuzz/Cargo.toml --bins --locked --release --target x86_64-unknown-linux-gnu
           for bin in \
             ml_kem_parse_decaps \
