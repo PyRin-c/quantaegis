@@ -98,11 +98,33 @@ Before marking a PR ready for review, verify:
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - [ ] `cargo test --workspace --all-targets --locked` (including official ACVP / Wycheproof / hybrid KATs)
-- [ ] `#![no_std]` check passes for all Layer 1 + `quantaegis-hybrid` crates (`thumbv7em-none-eabihf` and `wasm32-unknown-unknown`)
+- [ ] `#![no_std]` (`thumbv7em-none-eabihf` and `wasm32-unknown-unknown`) and per-crate feature matrix checks (`hazmat` on `thumbv7em-none-eabihf`; `std` and `std,hazmat` on host) pass for Layer 1 + `quantaegis-hybrid` crates
 - [ ] `cargo run --release --locked -p xtask -- asm-audit` reports **0 divisions** and **6/6 zeroize stores** when touching Layer 1 code
 - [ ] Constant-time & zeroization review completed for any code touching secret data (`dudect` / `ctgrind` if secret-handling paths changed)
 - [ ] Dependency changes verified with `cargo deny check` and `cargo run --release --locked -p xtask -- sbom` (`THIRD_PARTY_NOTICES.txt` clean)
 - [ ] Documentation updated (`README*.md`, Rustdoc, `SECURITY.md`, or `CHANGELOG.md`) when public APIs, security properties, or behavior change
+
+### 5.1 Optional Local Inspection & Coverage Tools / ローカル開発・検査向け補助ツール
+
+These tools are optional locally (not required to contribute) and complement CI:
+
+* **Miri (UB & strict-provenance check on FFI/WASM/core)** — also enforced weekly in [`.github/workflows/nightly-security.yml`](.github/workflows/nightly-security.yml):
+  ```bash
+  rustup toolchain install nightly-2026-12-05 --component miri,rust-src --profile minimal
+  MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-12-05 miri test --locked -p quantaegis-core --lib
+  MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-12-05 miri test --locked -p quantaegis-ffi --lib
+  MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-12-05 miri test --locked -p quantaegis-wasm --lib
+  ```
+* **Native Rust line/region coverage (`cargo-llvm-cov`)** — inspect uncovered error and guard paths locally (stable reports line and region coverage; branch coverage requires nightly with `--branch`; C, Python, Node/WASM, and doctest coverage require separate collection):
+  ```bash
+  rustup component add llvm-tools-preview
+  cargo +stable llvm-cov --locked -p quantaegis-ffi -p quantaegis-wasm --html
+  ```
+* **Interactive assembly inspection (`cargo-show-asm`)** — inspect generated release assembly for a single function while optimizing (use `xtask asm-audit` for enforced release evidence):
+  ```bash
+  cargo asm --locked -p quantaegis-core --lib zeroize_bytes
+  ```
+* **Background watch loop (`bacon`)** — run package-scoped `cargo check --locked` or targeted tests automatically on save during local iteration.
 
 ---
 
