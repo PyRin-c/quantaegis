@@ -1417,6 +1417,8 @@ fn verify_fips_resolved_no_hazmat() -> Result<(), String> {
         let mut cmd = Command::new("cargo");
         cmd.args([
             "tree",
+            "--color",
+            "never",
             "--locked",
             "-p",
             "quantaegis-fips",
