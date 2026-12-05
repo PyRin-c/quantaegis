@@ -211,8 +211,8 @@ impl Sha256 {
         self.block[Self::BLOCK_LEN - 8..].copy_from_slice(&bit_len.to_be_bytes());
         compress_block(&mut self.state, &self.block);
 
-        for (chunk, &word) in out.chunks_exact_mut(4).zip(self.state.iter()) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        for (chunk, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
+            *chunk = word.to_be_bytes();
         }
         self.zeroize();
         self.finalized = true;
