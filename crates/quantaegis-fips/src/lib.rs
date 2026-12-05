@@ -51,6 +51,13 @@ pub const TARGET_SECURITY_LEVEL: u8 = 1;
 /// RBG construction profile descriptor (`CMVP IG D.U Case 4`).
 pub const RBG_PROFILE: &str = "SP 800-90C RBGC (CMVP IG D.U Case 4, non-root HMAC_DRBG(SHA-256))";
 
+/// Fixed 256-bit `HMAC-SHA-256` software integrity key (`FIPS 140-3 AS05.05` / `CMVP IG 10.2.A`).
+///
+/// Shared canonically between `xtask fips-seal` and `quantaegis-fips-cdylib` so the sealed binary
+/// and runtime ELF verifier always compute the exact same MAC. Per FIPS 140-3 software integrity
+/// guidance, this embedded integrity MAC key is a public non-secret check key (not a CSP/SSP).
+pub const MODULE_INTEGRITY_HMAC_KEY: [u8; 32] = *b"QuantAegis-FIPS140-3-IntegrityK1";
+
 /// Finite state of [`FipsModule`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum FipsModuleState {
@@ -129,22 +136,25 @@ pub(crate) enum FaultTarget {
 }
 
 /// `#![no_std]` fail-closed scope guard that latches [`FipsModuleState::ErrorState`] and wipes all
-/// SSPs on any early return OR panic unwind unless explicitly disarmed after success.
-pub(crate) struct FailClosedGuard<'a> {
+/// SSPs (and releases any persistent parent RBGC session) on any early return OR panic unwind
+/// unless explicitly disarmed after success.
+pub(crate) struct FailClosedGuard<'a, P: ParentRbgSource> {
     pub(crate) state: &'a mut FipsModuleState,
     pub(crate) handles: &'a mut HandleTable,
     pub(crate) drbg: &'a mut OperationalDrbg,
+    pub(crate) parent_rbg: &'a mut P,
     pub(crate) cast_tracker: &'a mut CastTracker,
     pub(crate) ops_since_periodic: &'a mut u64,
     armed: bool,
 }
 
-impl<'a> FailClosedGuard<'a> {
+impl<'a, P: ParentRbgSource> FailClosedGuard<'a, P> {
     #[inline]
     pub(crate) fn arm(
         state: &'a mut FipsModuleState,
         handles: &'a mut HandleTable,
         drbg: &'a mut OperationalDrbg,
+        parent_rbg: &'a mut P,
         cast_tracker: &'a mut CastTracker,
         ops_since_periodic: &'a mut u64,
     ) -> Self {
@@ -152,6 +162,7 @@ impl<'a> FailClosedGuard<'a> {
             state,
             handles,
             drbg,
+            parent_rbg,
             cast_tracker,
             ops_since_periodic,
             armed: true,
@@ -164,14 +175,15 @@ impl<'a> FailClosedGuard<'a> {
     }
 }
 
-impl Drop for FailClosedGuard<'_> {
+impl<P: ParentRbgSource> Drop for FailClosedGuard<'_, P> {
     fn drop(&mut self) {
         if self.armed {
+            *self.state = FipsModuleState::ErrorState;
+            *self.ops_since_periodic = 0;
+            self.cast_tracker.reset();
             self.handles.zeroize_all();
             self.drbg.zeroize();
-            self.cast_tracker.reset();
-            *self.ops_since_periodic = 0;
-            *self.state = FipsModuleState::ErrorState;
+            self.parent_rbg.reset_parent();
         }
     }
 }
@@ -252,6 +264,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             &mut self.state,
             &mut self.handles,
             &mut self.drbg,
+            &mut self.parent_rbg,
             &mut self.cast_tracker,
             &mut self.ops_since_periodic,
         );
@@ -261,7 +274,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             #[cfg(test)]
             fault,
         )?;
-        guard.drbg.init_from_parent(&mut self.parent_rbg)?;
+        guard.drbg.init_from_parent(guard.parent_rbg)?;
         guard.cast_tracker.reset();
         *guard.ops_since_periodic = 0;
         *guard.state = FipsModuleState::OperationalApproved;
@@ -298,14 +311,18 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
     /// zeroized, remains permanently locked in `ErrorState`, and returns
     /// [`Error::ModuleInErrorState`].
     pub fn zeroize_all(&mut self) -> Result<()> {
+        let was_error = self.state == FipsModuleState::ErrorState;
+        if !was_error {
+            self.state = FipsModuleState::Zeroized;
+        }
+        self.ops_since_periodic = 0;
+        self.cast_tracker.reset();
         self.handles.zeroize_all();
         self.drbg.zeroize();
-        self.cast_tracker.reset();
-        self.ops_since_periodic = 0;
-        if self.state == FipsModuleState::ErrorState {
+        self.parent_rbg.reset_parent();
+        if was_error {
             return Err(Error::ModuleInErrorState);
         }
-        self.state = FipsModuleState::Zeroized;
         Ok(())
     }
 
@@ -338,6 +355,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             &mut self.state,
             &mut self.handles,
             &mut self.drbg,
+            &mut self.parent_rbg,
             &mut self.cast_tracker,
             &mut self.ops_since_periodic,
         );
@@ -376,6 +394,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             &mut self.state,
             &mut self.handles,
             &mut self.drbg,
+            &mut self.parent_rbg,
             &mut self.cast_tracker,
             &mut self.ops_since_periodic,
         );
@@ -414,6 +433,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             &mut self.state,
             &mut self.handles,
             &mut self.drbg,
+            &mut self.parent_rbg,
             &mut self.cast_tracker,
             &mut self.ops_since_periodic,
         );
@@ -483,12 +503,11 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             &mut self.state,
             &mut self.handles,
             &mut self.drbg,
+            &mut self.parent_rbg,
             &mut self.cast_tracker,
             &mut self.ops_since_periodic,
         );
-        guard
-            .drbg
-            .fill_bytes(&mut self.parent_rbg, dest_guard.slice)?;
+        guard.drbg.fill_bytes(guard.parent_rbg, dest_guard.slice)?;
         guard.disarm();
         dest_guard.armed = false;
         Ok(())
@@ -507,11 +526,12 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
 
     #[cfg(test)]
     pub(crate) fn enter_error_state(&mut self) {
+        self.state = FipsModuleState::ErrorState;
+        self.ops_since_periodic = 0;
+        self.cast_tracker.reset();
         self.handles.zeroize_all();
         self.drbg.zeroize();
-        self.cast_tracker.reset();
-        self.ops_since_periodic = 0;
-        self.state = FipsModuleState::ErrorState;
+        self.parent_rbg.reset_parent();
     }
 
     #[cfg(test)]
@@ -578,9 +598,12 @@ fn run_pqc_cast_checked(slot: PqcCastSlot, #[cfg(test)] fault: FaultTarget) -> R
 
 impl<I: IntegrityVerifier, P: ParentRbgSource> Drop for FipsModule<I, P> {
     fn drop(&mut self) {
+        self.state = FipsModuleState::ErrorState;
+        self.ops_since_periodic = 0;
+        self.cast_tracker.reset();
         self.handles.zeroize_all();
         self.drbg.zeroize();
-        self.cast_tracker.reset();
+        self.parent_rbg.reset_parent();
     }
 }
 

@@ -23,6 +23,7 @@ mod asm_audit;
 mod bench;
 mod ct_check;
 mod ctgrind;
+mod fips_seal;
 mod interop;
 mod sbom;
 
@@ -42,6 +43,13 @@ Commands:
   bench                          Release benchmarks (alongside Go when available)
   sbom [--release-dir <dir>]     Supply-chain gates, CycloneDX SBOM, THIRD_PARTY_NOTICES.txt
        [--release-out <dir>]     and (with --release-dir) per-artifact SBOMs & SHA-256/SHA3-256 sums
+  fips-seal <path>               Seal or verify an x86_64 ELF libquantaegis_fips.so artifact
+       [--out <path>]            Write sealed output to a separate path (default: atomic replace)
+       [--verify-only]           Verify existing HMAC-SHA-256 seal without modifying the file
+       [--require-production]    Reject dev-os-getrandom non-submission builds (flags != 0)
+  fips-verify <path>             Verify sealed ELF layout, HMAC-SHA-256, 26-symbol .dynsym allowlist,
+       [--production]            DT_NEEDED (0 OpenSSL), and Cargo --target all graph (0 external / 0 hazmat)
+       [--skip-cargo-tree]       Skip `cargo tree` check (inspect only the ELF artifact)
   all [--strict]                 asm-audit (host), interop, ct-check, bench and sbom
   help                           Print this message
 
@@ -50,12 +58,18 @@ Environment:
   QUANTAEGIS_INTEROP_STRICT=1    interop: treat every SKIP as a failure (same as --strict)";
 
 /// Options accepted after the subcommand.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct Options {
     target: Option<String>,
     strict: bool,
     release_dir: Option<String>,
     release_out: Option<String>,
+    fips_path: Option<String>,
+    fips_out: Option<String>,
+    verify_only: bool,
+    require_production: bool,
+    skip_cargo_tree: bool,
 }
 
 fn parse_options(cmd: &str, args: &[String]) -> Result<Options, String> {
@@ -97,6 +111,33 @@ fn parse_options(cmd: &str, args: &[String]) -> Result<Options, String> {
                     return Err(format!("unexpected argument `{arg}` for `{cmd}`"));
                 }
             }
+            ("fips-seal", "--out") => {
+                let out = iter
+                    .next()
+                    .ok_or_else(|| String::from("`--out` requires an output path"))?;
+                if out.starts_with('-') {
+                    return Err(format!(
+                        "`--out` requires an output path, got flag `{out}` (use `--out=<path>` for dash-prefixed names)"
+                    ));
+                }
+                opts.fips_out = Some(out.clone());
+            }
+            ("fips-seal", "--verify-only") => opts.verify_only = true,
+            ("fips-seal", "--require-production") | ("fips-verify", "--production") => {
+                opts.require_production = true;
+            }
+            ("fips-verify", "--skip-cargo-tree") => opts.skip_cargo_tree = true,
+            ("fips-seal" | "fips-verify", flag) => {
+                if cmd == "fips-seal"
+                    && let Some(out) = flag.strip_prefix("--out=")
+                {
+                    opts.fips_out = Some(out.to_owned());
+                } else if !flag.starts_with('-') && opts.fips_path.is_none() {
+                    opts.fips_path = Some(flag.to_owned());
+                } else {
+                    return Err(format!("unexpected argument `{arg}` for `{cmd}`"));
+                }
+            }
             _ => return Err(format!("unexpected argument `{arg}` for `{cmd}`")),
         }
     }
@@ -111,6 +152,19 @@ fn parse_options(cmd: &str, args: &[String]) -> Result<Options, String> {
     }
     if opts.release_out.is_some() && opts.release_dir.is_none() {
         return Err(String::from("`--release-out` requires `--release-dir`"));
+    }
+    if opts.fips_out.as_deref() == Some("") {
+        return Err(String::from("`--out` requires an output path"));
+    }
+    if opts.verify_only && opts.fips_out.is_some() {
+        return Err(String::from(
+            "`--verify-only` cannot be combined with `--out`",
+        ));
+    }
+    if matches!(cmd, "fips-seal" | "fips-verify") && opts.fips_path.is_none() {
+        return Err(format!(
+            "`{cmd}` requires a path to `libquantaegis_fips.so`"
+        ));
     }
     Ok(opts)
 }
@@ -129,7 +183,15 @@ fn main() -> ExitCode {
     }
     if !matches!(
         cmd,
-        "asm-audit" | "interop" | "ct-check" | "ctgrind" | "bench" | "sbom" | "all"
+        "asm-audit"
+            | "interop"
+            | "ct-check"
+            | "ctgrind"
+            | "bench"
+            | "sbom"
+            | "fips-seal"
+            | "fips-verify"
+            | "all"
     ) {
         eprintln!("error: unknown command `{cmd}`\n\n{USAGE}");
         return ExitCode::from(2);
@@ -149,6 +211,17 @@ fn main() -> ExitCode {
         "ctgrind" => ctgrind::run(),
         "bench" => bench::run(),
         "sbom" => sbom::run(opts.release_dir.as_deref(), opts.release_out.as_deref()),
+        "fips-seal" => fips_seal::run_seal(
+            opts.fips_path.as_deref().unwrap_or_default(),
+            opts.fips_out.as_deref(),
+            opts.verify_only,
+            opts.require_production,
+        ),
+        "fips-verify" => fips_seal::run_verify(
+            opts.fips_path.as_deref().unwrap_or_default(),
+            opts.require_production,
+            opts.skip_cargo_tree,
+        ),
         _ => asm_audit::run(None)
             .and_then(|()| interop::run(opts.strict))
             .and_then(|()| ct_check::run())
@@ -184,6 +257,26 @@ mod tests {
         let opts =
             parse_options("interop", &args(&["--strict"])).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(opts.strict);
+        let opts = parse_options(
+            "fips-seal",
+            &args(&[
+                "libquantaegis_fips.so",
+                "--out",
+                "sealed.so",
+                "--require-production",
+            ]),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(opts.fips_path.as_deref(), Some("libquantaegis_fips.so"));
+        assert_eq!(opts.fips_out.as_deref(), Some("sealed.so"));
+        assert!(opts.require_production);
+        let opts = parse_options(
+            "fips-verify",
+            &args(&["libquantaegis_fips.so", "--production", "--skip-cargo-tree"]),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(opts.require_production);
+        assert!(opts.skip_cargo_tree);
     }
 
     #[test]
@@ -194,5 +287,14 @@ mod tests {
         assert!(parse_options("interop", &args(&["--target", "x"])).is_err());
         assert!(parse_options("sbom", &args(&["--verbose"])).is_err());
         assert!(parse_options("ct-check", &args(&["10"])).is_err());
+        assert!(parse_options("fips-seal", &args(&[])).is_err());
+        assert!(
+            parse_options(
+                "fips-seal",
+                &args(&["a.so", "--verify-only", "--out", "b.so"])
+            )
+            .is_err()
+        );
+        assert!(parse_options("fips-verify", &args(&[])).is_err());
     }
 }

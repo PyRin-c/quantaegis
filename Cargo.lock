@@ -391,6 +391,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quantaegis-fips-cdylib"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "quantaegis-core",
+ "quantaegis-drbg",
+ "quantaegis-fips",
+]
+
+[[package]]
 name = "quantaegis-hybrid"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -607,6 +616,8 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "getrandom",
  "quantaegis-core",
+ "quantaegis-drbg",
+ "quantaegis-fips",
  "quantaegis-hybrid",
  "quantaegis-ml-dsa",
  "quantaegis-ml-kem",

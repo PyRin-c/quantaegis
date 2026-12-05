@@ -1,0 +1,47 @@
+[package]
+name = "quantaegis-fips-cdylib"
+description = "FIPS 140-3 Level 1 cryptographic module shared-library boundary (libquantaegis_fips.so) with ELF HMAC-SHA-256 integrity verification, Linux AF_ALG IG D.U Case 4 parent RBGC adapter, pre-lock fork guard, and 26-symbol C11 ABI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "quantaegis_fips"
+crate-type = ["cdylib"]
+doc = false
+
+[features]
+# Default profile: Production FIPS 140-3 IG D.U Case 4 Linux AF_ALG parent RBGC (`drbg_nopr_hmac_sha256`).
+default = []
+# Opt-in non-submission development/CI testing profile backed by Linux `getrandom(2)`.
+# Never approved for CMVP submission: forces `approved_mode = 0`, `fips_submission_build = 0`,
+# and sets integrity blob flag bit 0 (`xtask fips-verify --production` rejects it).
+dev-os-getrandom = []
+
+[dependencies]
+quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core", default-features = false, features = ["std"] }
+quantaegis-drbg = { version = "0.1.0-alpha.0", path = "../quantaegis-drbg", default-features = false, features = ["std"] }
+quantaegis-fips = { version = "0.1.0-alpha.0", path = "../quantaegis-fips", default-features = false, features = ["std"] }
+
+# Cryptographic module C/OS boundary: `unsafe` is strictly scoped to validated Linux syscall /
+# glibc loader FFI and C ABI pointer conversions, while Layer 1 core crates remain `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

@@ -29,6 +29,7 @@ const LAYER1_CRATES: &[&str] = &[
     "quantaegis-ml-dsa",
     "quantaegis-slh-dsa",
     "quantaegis-fips",
+    "quantaegis-fips-cdylib",
 ];
 
 const FORBIDDEN_CRATES: &[&str] = &["openssl", "openssl-sys"];
@@ -470,8 +471,9 @@ fn json_escape(s: &str) -> String {
 
 fn layer_for_crate(name: &str) -> Option<&'static str> {
     match name {
-        "quantaegis-core" | "quantaegis-sha3" | "quantaegis-ml-kem" | "quantaegis-ml-dsa"
-        | "quantaegis-slh-dsa" => Some("layer-1-primitives"),
+        "quantaegis-core" | "quantaegis-sha3" | "quantaegis-drbg" | "quantaegis-ml-kem"
+        | "quantaegis-ml-dsa" | "quantaegis-slh-dsa" => Some("layer-1-primitives"),
+        "quantaegis-fips" | "quantaegis-fips-cdylib" => Some("fips-140-3-module"),
         "quantaegis-hybrid" | "quantaegis-sdk" => Some("layer-2-migration-sdk"),
         "quantaegis-ffi" | "quantaegis-python" | "quantaegis-wasm" => Some("layer-3-bindings"),
         "xtask" => Some("verification-harness"),
@@ -1013,6 +1015,61 @@ fn emit_release_artifact_sboms(
     Ok(())
 }
 
+/// Returns the map of `workspace_member_name -> (version, canonical_manifest_dir)` derived
+/// strictly from Cargo's `workspace_members` package IDs (`cargo metadata --format-version 1 --locked`).
+pub(crate) fn workspace_member_specs() -> Result<BTreeMap<String, (String, PathBuf)>, String> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`cargo metadata --locked` failed:\n{stderr}"));
+    }
+    let raw_json = String::from_utf8(output.stdout)
+        .map_err(|e| format!("`cargo metadata` output is not valid UTF-8: {e}"))?;
+    let meta = parse_json(&raw_json)?;
+    let workspace_members: BTreeSet<String> = meta
+        .get("workspace_members")
+        .and_then(Json::as_array)
+        .ok_or_else(|| String::from("missing `workspace_members` in cargo metadata"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    let packages = meta
+        .get("packages")
+        .and_then(Json::as_array)
+        .ok_or_else(|| String::from("missing `packages` in cargo metadata"))?;
+
+    let mut out = BTreeMap::new();
+    for pkg in packages {
+        let Some(id) = pkg.get("id").and_then(Json::as_str) else {
+            continue;
+        };
+        if !workspace_members.contains(id) {
+            continue;
+        }
+        let name = pkg
+            .get("name")
+            .and_then(Json::as_str)
+            .ok_or_else(|| String::from("workspace package missing `name`"))?;
+        let version = pkg
+            .get("version")
+            .and_then(Json::as_str)
+            .ok_or_else(|| String::from("workspace package missing `version`"))?;
+        let manifest_path = pkg
+            .get("manifest_path")
+            .and_then(Json::as_str)
+            .ok_or_else(|| String::from("workspace package missing `manifest_path`"))?;
+        let dir = Path::new(manifest_path)
+            .parent()
+            .ok_or_else(|| format!("invalid manifest_path `{manifest_path}`"))?;
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        out.insert(name.to_owned(), (version.to_owned(), canon));
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Result<(), String> {
     println!("=== [Supply Chain] Verification & CycloneDX 1.5 SBOM ===");
@@ -1370,78 +1427,89 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
 }
 
 /// Checks a `cargo tree -f "{p} [{f}]"` output for any resolved `hazmat` feature across
-/// `quantaegis-fips`'s normal/build dependency graph.
-fn check_tree_output_no_hazmat(tree_output: &str, profile: &str) -> Result<(), String> {
-    let mut saw_fips = false;
+/// `pkg_name`'s normal/build dependency graph.
+fn check_tree_output_no_hazmat(
+    tree_output: &str,
+    pkg_name: &str,
+    profile: &str,
+) -> Result<(), String> {
+    let mut saw_root = false;
+    let root_prefix = format!("{pkg_name} ");
     for raw_line in tree_output.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        if line.contains("quantaegis-fips ") {
-            saw_fips = true;
+        if line.contains(&root_prefix) {
+            saw_root = true;
         }
         let open = line.rfind('[').ok_or_else(|| {
-            format!("unexpected cargo tree line without feature brackets ({profile}): `{line}`")
+            format!("unexpected cargo tree line without feature brackets ({pkg_name} {profile}): `{line}`")
         })?;
         let close = line[open..].find(']').ok_or_else(|| {
             format!(
-                "unexpected cargo tree line with unclosed feature bracket ({profile}): `{line}`"
+                "unexpected cargo tree line with unclosed feature bracket ({pkg_name} {profile}): `{line}`"
             )
         })? + open;
         let feats = &line[open + 1..close];
         if feats.split(',').map(str::trim).any(|feat| feat == "hazmat") {
             return Err(format!(
-                "`quantaegis-fips` resolved forbidden `hazmat` feature under `{profile}`: `{line}`"
+                "`{pkg_name}` resolved forbidden `hazmat` feature under `{profile}`: `{line}`"
             ));
         }
     }
-    if !saw_fips {
+    if !saw_root {
         return Err(format!(
-            "`cargo tree` output for `{profile}` did not contain `quantaegis-fips`"
+            "`cargo tree` output for `{pkg_name}` ({profile}) did not contain `{pkg_name}`"
         ));
     }
     Ok(())
 }
 
-/// Invokes Cargo's own feature resolver scoped strictly to `quantaegis-fips`'s normal/build graph
-/// (under `--no-default-features`, default features, and `--all-features`) so default features,
-/// forwarded `dep/hazmat` features, or transitive feature unification cannot enable `hazmat`.
+/// Invokes Cargo's own feature resolver scoped strictly to `quantaegis-fips` and
+/// `quantaegis-fips-cdylib`'s normal/build graphs (under `--no-default-features`, default
+/// features, and `--all-features`) so default features, forwarded `dep/hazmat` features, or
+/// transitive feature unification cannot enable `hazmat`.
 fn verify_fips_resolved_no_hazmat() -> Result<(), String> {
     let profiles: &[(&str, &[&str])] = &[
         ("no-default-features", &["--no-default-features"]),
         ("default-features", &[]),
         ("all-features", &["--all-features"]),
     ];
-    for &(label, extra_args) in profiles {
-        let mut cmd = Command::new("cargo");
-        cmd.args([
-            "tree",
-            "--color",
-            "never",
-            "--locked",
-            "-p",
-            "quantaegis-fips",
-            "-e",
-            "normal,build",
-            "--target",
-            "all",
-            "--prefix",
-            "none",
-            "-f",
-            "{p} [{f}]",
-        ]);
-        cmd.args(extra_args);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to run `cargo tree` ({label}): {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("`cargo tree` ({label}) failed: {stderr}"));
+    for &pkg_name in &["quantaegis-fips", "quantaegis-fips-cdylib"] {
+        for &(label, extra_args) in profiles {
+            let mut cmd = Command::new("cargo");
+            cmd.args([
+                "tree",
+                "--color",
+                "never",
+                "--locked",
+                "-p",
+                pkg_name,
+                "-e",
+                "normal,build",
+                "--target",
+                "all",
+                "--prefix",
+                "none",
+                "-f",
+                "{p} [{f}]",
+            ]);
+            cmd.args(extra_args);
+            let output = cmd
+                .output()
+                .map_err(|e| format!("failed to run `cargo tree` ({pkg_name} {label}): {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!(
+                    "`cargo tree` ({pkg_name} {label}) failed: {stderr}"
+                ));
+            }
+            let stdout = String::from_utf8(output.stdout).map_err(|e| {
+                format!("`cargo tree` ({pkg_name} {label}) produced non-UTF-8 output: {e}")
+            })?;
+            check_tree_output_no_hazmat(&stdout, pkg_name, label)?;
         }
-        let stdout = String::from_utf8(output.stdout)
-            .map_err(|e| format!("`cargo tree` ({label}) produced non-UTF-8 output: {e}"))?;
-        check_tree_output_no_hazmat(&stdout, label)?;
     }
     Ok(())
 }
@@ -1457,18 +1525,24 @@ quantaegis-fips v0.1.0-alpha.0 (/ws/crates/quantaegis-fips) [default,std]
 quantaegis-ml-kem v0.1.0-alpha.0 (/ws/crates/quantaegis-ml-kem) [std]
 quantaegis-ml-dsa v0.1.0-alpha.0 (/ws/crates/quantaegis-ml-dsa) [std] (*)
 ";
-        assert!(check_tree_output_no_hazmat(clean, "all-features").is_ok());
+        assert!(check_tree_output_no_hazmat(clean, "quantaegis-fips", "all-features").is_ok());
 
         let leaked_default = "\
 quantaegis-fips v0.1.0-alpha.0 (/ws/crates/quantaegis-fips) [default]
 quantaegis-ml-kem v0.1.0-alpha.0 (/ws/crates/quantaegis-ml-kem) [default,hazmat]
 ";
-        assert!(check_tree_output_no_hazmat(leaked_default, "default-features").is_err());
+        assert!(
+            check_tree_output_no_hazmat(leaked_default, "quantaegis-fips", "default-features")
+                .is_err()
+        );
 
         let leaked_forwarded = "\
-quantaegis-fips v0.1.0-alpha.0 (/ws/crates/quantaegis-fips) [std]
+quantaegis-fips-cdylib v0.1.0-alpha.0 (/ws/crates/quantaegis-fips-cdylib) [dev-os-getrandom]
 quantaegis-slh-dsa v0.1.0-alpha.0 (/ws/crates/quantaegis-slh-dsa) [hazmat,std] (*)
 ";
-        assert!(check_tree_output_no_hazmat(leaked_forwarded, "all-features").is_err());
+        assert!(
+            check_tree_output_no_hazmat(leaked_forwarded, "quantaegis-fips-cdylib", "all-features")
+                .is_err()
+        );
     }
 }
