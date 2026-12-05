@@ -2,6 +2,17 @@
 
 Suppose you want to compare a digest authenticated by the publisher's signature with one you compute as you read your local copy of a file. With SHA3-256, you compare 32 bytes whether the file is one byte or 1 GB. The algorithm is public, so anyone can recompute the digest. Deliberately producing another file with the same digest is believed to be hard. [Using hashes](sha3.md)
 
+<figure class="crypto-flow" id="sha3-diagram">
+<figcaption>SHA3-256: absorb a 140-byte message</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>Start with zero state</strong>Keccak-f[1600] state: 200 bytes; rate (input/output area): 136 bytes; capacity (hidden mixing area): 64 bytes.
+<svg class="byte-map" viewBox="0 0 200 1" preserveAspectRatio="none" aria-hidden="true"><rect x="0" width="136" height="1"/><rect x="136" width="64" height="1"/></svg></li>
+<li class="flow-stage"><strong>Absorb block 1</strong>XOR message bytes 0–135 into the rate; permute the entire state.</li>
+<li class="flow-stage"><strong>Absorb block 2</strong>Append SHA-3 domain-separation bits and final padding to the remaining 4 message bytes; XOR this padded rate block into state; permute again.</li>
+<li class="flow-stage"><strong>Read digest</strong>Read 32 bytes from the rate. Output: the SHA3-256 digest; capacity is never read directly.</li>
+</ol>
+</figure>
+
 ## What does the sponge do when it absorbs data?
 
 Keccak keeps a fixed-size internal state. It takes input through one part of the state and repeatedly mixes the entire state. This is called a *sponge construction* because it absorbs input and then squeezes out output. The SHA3-256 state is 200 bytes. It uses 136 bytes for input and output (the rate) and reserves the other 64 bytes for internal mixing (the capacity). The capacity is never read or written directly by the absorb or squeeze operations. [FIPS 202 §§3–6](https://doi.org/10.6028/NIST.FIPS.202)

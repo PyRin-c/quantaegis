@@ -20,4 +20,36 @@ WOTS+ の鎖は「一方向にだけ進みやすい」というハッシュの�
 
 純粋版の SLH-DSA では、署名者は本文に用途名（コンテキスト）などを前置し、メッセージごとの値 R、公開鍵、整形した本文からダイジェストを作ります。R は署名に含まれるので、検証者も同じダイジェストを計算できます。そのビットで FORS の葉とハイパーツリー内の位置を選びます。秘密シードと位置から必要な秘密値を再生成できるので、巨大な木全体や使用済み番号の台帳を持ち歩かずに済みます。位置が重なる可能性も考慮して、木の大きさなどが設計されています。検証の終点は、あらかじめ信頼した公開鍵に含まれる根です。
 
+<figure class="crypto-flow" id="slh-dsa-diagram">
+<figcaption>SLH-DSA の署名生成と検証</figcaption>
+<p>FORS、WOTS+、XMSS のハッシュには、公開シードと、処理の種類や位置を示すアドレスを使う。</p>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>署名者：<var>R</var> を作る</strong>秘密値 <var>SK.prf</var>、新しい乱数（決定的な署名では公開シード）、コンテキストを含めて整形した本文を <var>PRF<sub>msg</sub></var> に渡す。</li>
+<li class="flow-stage"><strong>ダイジェストを計算して位置を選ぶ</strong><var>R</var>、公開シードと根、整形した本文を <var>H<sub>msg</sub></var> でハッシュし、FORS の葉とハイパーツリー内の位置を選ぶ。</li>
+<li class="flow-stage"><strong>FORS 署名を作る</strong>選んだ葉の秘密値を秘密シードから導き、認証経路とともに記録する。FORS 公開鍵を求める。</li>
+<li class="flow-stage"><strong>ハイパーツリー署名を作る</strong>最下層では FORS 公開鍵、上の各層では直下の根に署名する。各層の WOTS+ 署名と認証経路を含める。</li>
+<li class="flow-stage"><strong>署名を組み立てる</strong><var>R</var> || FORS 署名 || ハイパーツリー署名</li>
+<li class="flow-pair">
+<div><strong>検証者：本文とコンテキスト</strong>純粋版 SLH-DSA の形式に整える。</div>
+<div><strong>検証者：受け取った署名</strong>署名の長さが規定と違えば拒否する。正しければ <var>R</var>、FORS 署名、ハイパーツリー署名を読み出す。</div>
+</li>
+<li class="flow-stage"><strong>ダイジェストを再計算する</strong><var>R</var>、信頼した公開鍵のシードと根、整形した本文を <var>H<sub>msg</sub></var> でハッシュする。</li>
+<li class="flow-pair">
+<div><strong>FORS の葉の番号</strong>ダイジェストの先頭部分から、FORS の木ごとに葉を一つ選ぶ。</div>
+<div><strong>ハイパーツリー内の位置</strong>ダイジェストの残りから木と葉の番号を読み取り、最下層の XMSS の葉と対応する FORS の木の位置を決める。</div>
+</li>
+<li class="flow-stage"><strong>選ばれた FORS の葉を復元する</strong>FORS 署名に含まれる葉の秘密値をハッシュする。</li>
+<li class="flow-stage"><strong>FORS の各木の根を復元する</strong>各段でノードの番号の最下位ビットが 0 ならそのノードを、1 なら認証経路の兄弟ノードを先に置いてハッシュする。</li>
+<li class="flow-stage"><strong>FORS 公開鍵を求める</strong>FORS の各根をまとめてハッシュする。得られた鍵を最下層の WOTS+ の入力とする。</li>
+<li class="flow-stage"><strong>この層の WOTS+ の鎖を終点まで進める</strong>入力とチェックサムの各桁に従い、署名に含まれる途中の値から残りの回数だけハッシュする。</li>
+<li class="flow-pair">
+<div><strong>XMSS の葉</strong>WOTS+ の鎖の終点をまとめてハッシュして、この葉の公開鍵を求める。</div>
+<div><strong>XMSS の認証経路</strong>この層の署名から、木の段ごとに一つの兄弟ノードを取り出す。</div>
+</li>
+<li class="flow-stage"><strong>XMSS の根を復元する</strong>葉から始め、各段でノードの番号の最下位ビットからハッシュの左右の入力を決める。</li>
+<li class="flow-stage"><strong>ハイパーツリーの上の層へ進む</strong>上の各層で、直下の根を次の WOTS+ の入力にして、公開鍵の復元と認証経路の計算を繰り返す。</li>
+<li class="flow-stage flow-result"><strong>最上層の根を照合する</strong>復元した根が信頼した公開鍵に含まれる根と一致すれば受理し、一致しなければ拒否する。</li>
+</ol>
+</figure>
+
 QuantAegis の SHAKE 系では、同じ強度でも木の高さや層数の配分が異なります。`s` は署名を小さくする設定、`f` は署名生成を速くする設定です。サイズ表の差は、署名に含める鎖や経路の本数に由来します。[対応するパラメータと使い方](slh-dsa.md)・[FIPS 205 §11 表2](https://doi.org/10.6028/NIST.FIPS.205)

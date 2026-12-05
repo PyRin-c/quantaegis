@@ -2,6 +2,24 @@
 
 You want to keep the amount on an invoice private. The shipping system needs to see the tracking number, and that number needs to stay associated with the right invoice. With GCM, you can put the amount in the message body and the tracking number in the additional authenticated data (AAD). Before accepting the decrypted amount, the recipient uses the key to verify a short value called an authentication tag that covers both the ciphertext and the AAD. [GCM specification](https://doi.org/10.6028/NIST.SP.800-38D)
 
+<figure class="crypto-flow" id="aes-gcm-diagram">
+<figcaption>Protect an invoice amount with AES-256-GCM</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>Shared inputs</strong> Both parties hold the secret key. The protocol provides both with the public 96-bit nonce (unique per key) and tracking number (AAD).</li>
+<li class="flow-pair">
+<div><strong>Sender encrypts the amount</strong> Form <code>J₀</code> by appending 1 as 32 bits to the nonce. From <code>inc32(J₀)</code> onward, encrypt counter blocks with AES and XOR the output with the amount to get ciphertext <code>C</code>.</div>
+<div><strong>Sender prepares tag inputs</strong> Encrypt the zero block with AES to get the GHASH key <code>H</code>. Encrypt <code>J₀</code> to get the tag mask.</div>
+</li>
+<li class="flow-stage"><strong>Sender makes the tag</strong> Run GHASH with <code>H</code> over the formatted AAD and <code>C</code>. XOR the result with the tag mask.</li>
+<li class="flow-stage"><strong>To the recipient</strong> The sender sends <code>C</code> and the tag.</li>
+<li class="flow-stage"><strong>Recipient checks the tag</strong> Rebuild <code>J₀</code>, <code>H</code>, and the mask. Recompute the tag from the AAD and <code>C</code> and compare it with the received tag in constant time.</li>
+<li class="flow-pair">
+<div><strong>Tags match</strong> Reproduce the keystream from <code>inc32(J₀)</code> onward. XOR it with <code>C</code> and return the amount.</div>
+<div><strong>Tags differ</strong> Return an authentication error.</div>
+</li>
+</ol>
+</figure>
+
 ## Using a block cipher for a long message
 
 AES-256 is a block cipher that uses a 256-bit key to map a 16-byte block to another 16-byte block. It arranges the bytes in a four-by-four grid and XORs in the first round key. It then runs 14 rounds that combine byte substitution, row shifts, mixing within columns, and XOR with another round key. The final round skips column mixing. AES derives all the round keys from the original key. [FIPS 197](https://doi.org/10.6028/NIST.FIPS.197-upd1)

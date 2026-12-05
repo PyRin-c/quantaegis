@@ -17,3 +17,25 @@ Start with the base point B. The public key is the point A obtained by multiplyi
 ## When the composite signature is accepted
 
 Of the 3,373 bytes received, the first 3,309 are the ML-DSA-65 signature and the last 64 are the Ed25519 signature. The verifier reconstructs M′ from the message and context it has and verifies each signature with its corresponding public key component. Acceptance requires both checks to pass, so a forgery must satisfy both checks for the same signing input. Generate component keys specifically for this combination to keep standalone and composite signing separate. [How to use composite signatures](composite.md) · [How ML-DSA verifies signatures](ml-dsa-mechanism.md)
+
+<figure class="crypto-flow" id="composite-diagram">
+<figcaption>MLDSA65-Ed25519-SHA512 composite signature generation and verification</figcaption>
+<ol class="flow-steps" role="list">
+<li class="flow-stage"><strong>Signer · Hash the message</strong>Compute the 64-byte SHA-512 digest.</li>
+<li class="flow-stage"><strong>Bind the algorithm and context</strong><var>M′</var> = fixed prefix || algorithm label || context length (1 byte) || context || SHA-512(message)</li>
+<li class="flow-pair">
+<div><strong>Sign with the ML-DSA-65 key</strong>Sign <var>M′</var> with the ML-DSA-65 private key and the algorithm label as the internal context.</div>
+<div><strong>Sign with the Ed25519 key</strong>Sign <var>M′</var> with the Ed25519 private key.</div>
+</li>
+<li class="flow-stage"><strong>Publish the message and composite signature</strong>The 3,373-byte signature is the ML-DSA-65 signature (3,309 bytes) followed by the Ed25519 signature (64 bytes).</li>
+<li class="flow-pair">
+<div><strong>Verifier · Rebuild <var>M′</var></strong>Hash the received message with SHA-512 and bind the same prefix, algorithm label, and expected context.</div>
+<div><strong>Verifier · Read the two components</strong>Split the received signature and the trusted composite public key into their ML-DSA-65 and Ed25519 components.</div>
+</li>
+<li class="flow-pair">
+<div><strong>Check the ML-DSA-65 signature</strong>Verify against <var>M′</var> with the ML-DSA-65 public key and the algorithm label as the internal context.</div>
+<div><strong>Check the Ed25519 signature</strong>Verify against <var>M′</var> with the Ed25519 public key.</div>
+</li>
+<li class="flow-stage flow-result"><strong>Accept only if both checks pass</strong>Reject if either signature fails verification.</li>
+</ol>
+</figure>

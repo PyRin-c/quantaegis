@@ -12,8 +12,9 @@
 <li class="kem-message kem-left"><span class="kem-reader">ボブからアリスへ — </span>公開鍵を渡す<svg aria-hidden="true" width="100%" height="12"><line x1="0" x2="100%" y1="6" y2="6"/><svg x="100%" overflow="visible" width="1" height="12"><path d="M0 6 L-9 1 V11 Z"/></svg></svg></li>
 <li class="kem-note kem-alice"><span class="kem-reader">アリス — </span>ボブの公開鍵でカプセルと共有秘密を作り、共有秘密は手元に残す。</li>
 <li class="kem-message"><span class="kem-reader">アリスからボブへ — </span>カプセルを送る<svg aria-hidden="true" width="100%" height="12"><line x1="0" x2="100%" y1="6" y2="6"/><svg x="100%" overflow="visible" width="1" height="12"><path d="M0 6 L-9 1 V11 Z"/></svg></svg></li>
-<li class="kem-note kem-bob"><span class="kem-reader">ボブ — </span>届いたカプセルと自分の秘密鍵から、共有秘密を取り出す。</li>
-<li class="kem-outcome">二人の手元に同じ32バイトの共有秘密がある。</li>
+<li class="kem-note kem-bob"><span class="kem-reader">ボブ — </span>規定の長さのカプセルを秘密鍵で復号する。復号した値から共有秘密の候補を導き、カプセルを作り直す。</li>
+<li class="kem-note kem-bob"><span class="kem-reader">ボブ — </span>届いたカプセルと作り直したものを定数時間で比べる。一致すれば候補を、違えば秘密値と届いたカプセルから導いた代替値を選ぶ。判定結果はボブの手元にとどめる。</li>
+<li class="kem-outcome">カプセルがそのまま届き、対応する鍵で処理すれば、二人は同じ 32 バイトの共有秘密を得る。</li>
 </ol>
 <div class="kem-actors" aria-hidden="true">
 <span><strong>アリス</strong><small>送信者</small></span>
@@ -47,4 +48,4 @@
 
 ## 読み取った後、なぜもう一度暗号化するのか
 
-アリスは新しい乱数とボブの公開鍵のハッシュから、共有秘密と内部の暗号化に使う乱数を導きます。ボブも読み取った値から同じ計算を再現し、作り直したカプセルを受信値と照合します。一致すれば候補の共有秘密を採用します。正しい長さでも内部で一致しなければ、秘密鍵に保持した別の秘密値と受信カプセルから代替値を導きます。こうして細かな復号結果を相手に知らせずに処理できます。使い方の例で `decaps` が返す 32 バイトには、この照合までの計算が含まれます。[鍵生成・カプセル化の API 例](ml-kem.md)・[FIPS 203 §§4–7](https://doi.org/10.6028/NIST.FIPS.203)
+アリスは新しい乱数とボブの公開鍵のハッシュから、共有秘密と内部の暗号化に使う乱数を導きます。ボブも復号した値から同じ計算を再現します。また、秘密鍵に保持した別の秘密値と受信カプセルから代替値を導きます。カプセルを作り直して受信値と定数時間で照合します。規定の長さのカプセルでは、一致すれば候補の共有秘密を、一致しなければ代替値を選びます。使い方の例の `decaps` は、どちらの場合も選んだ 32 バイトだけを返します。照合結果は内部にとどめます。[鍵生成・カプセル化の API 例](ml-kem.md)・[FIPS 203 §§4–7](https://doi.org/10.6028/NIST.FIPS.203)
