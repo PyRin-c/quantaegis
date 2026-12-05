@@ -2,41 +2,23 @@
 
 Alice wants to send Bob an invoice. How can they establish a key that only they know, even if someone can see everything they send? The arrows show what travels between them.
 
-<figure class="kem-sequence">
-<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title" aria-describedby="kem-desc" text-anchor="middle">
-<title id="kem-title">How ML-KEM establishes a shared secret</title>
-<desc id="kem-desc">Bob sends his public key to Alice. Alice sends a ciphertext back to Bob. Each ends up with the same shared secret.</desc>
-<defs>
-  <marker id="kem-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
-    <path d="M0 0 L9 4.5 L0 9 Z"/>
-  </marker>
-</defs>
-<g class="actors">
-  <text x="24%" y="27">Alice</text>
-  <text x="76%" y="27">Bob</text>
-</g>
-<g class="roles">
-  <text x="24%" y="49">Sender</text>
-  <text x="76%" y="49">Recipient</text>
-</g>
-<g class="lifelines">
-  <line x1="24%" y1="64" x2="24%" y2="223"/>
-  <line x1="76%" y1="64" x2="76%" y2="223"/>
-</g>
-<g class="messages">
-  <text x="50%" y="98">Public key</text>
-  <line x1="76%" y1="115" x2="24%" y2="115" marker-end="url(#kem-arrow)"/>
-  <text x="50%" y="170">Ciphertext</text>
-  <line x1="24%" y1="187" x2="76%" y2="187" marker-end="url(#kem-arrow)"/>
-</g>
-<g class="secrets">
-  <circle cx="24%" cy="223" r="3"/>
-  <circle cx="76%" cy="223" r="3"/>
-  <text x="24%" y="248">Shared secret</text>
-  <text x="76%" y="248">Shared secret</text>
-</g>
-</svg>
-<figcaption>Bob keeps his private key. Alice uses his public key to create a ciphertext and a shared secret, then sends him the ciphertext. Bob uses his private key and the ciphertext to recover the same 32-byte shared secret that Alice holds.</figcaption>
+<figure id="kem-exchange" class="kem-sequence" aria-label="How ML-KEM establishes a shared secret">
+<div class="kem-actors">
+<span><strong>Alice</strong><small>Sender</small></span>
+<span><strong>Bob</strong><small>Recipient</small></span>
+</div>
+<ol class="kem-events" role="list">
+<li class="kem-note kem-bob"><span class="kem-reader">Bob — </span>Generate a public key and a private key. Keep the private key.</li>
+<li class="kem-message kem-left"><span class="kem-reader">From Bob to Alice — </span>Send the public key<svg aria-hidden="true" width="100%" height="12"><line x1="0" x2="100%" y1="6" y2="6"/><svg x="100%" overflow="visible" width="1" height="12"><path d="M0 6 L-9 1 V11 Z"/></svg></svg></li>
+<li class="kem-note kem-alice"><span class="kem-reader">Alice — </span>Use Bob’s public key to create a ciphertext and a shared secret. Keep the shared secret.</li>
+<li class="kem-message"><span class="kem-reader">From Alice to Bob — </span>Send the ciphertext<svg aria-hidden="true" width="100%" height="12"><line x1="0" x2="100%" y1="6" y2="6"/><svg x="100%" overflow="visible" width="1" height="12"><path d="M0 6 L-9 1 V11 Z"/></svg></svg></li>
+<li class="kem-note kem-bob"><span class="kem-reader">Bob — </span>Use the received ciphertext and the private key to recover the shared secret.</li>
+<li class="kem-outcome">Alice and Bob now hold the same 32-byte shared secret.</li>
+</ol>
+<div class="kem-actors" aria-hidden="true">
+<span><strong>Alice</strong><small>Sender</small></span>
+<span><strong>Bob</strong><small>Recipient</small></span>
+</div>
 </figure>
 
 Alice can now encrypt the invoice with a key derived from their shared secret. [Envelope example](encrypt.md)

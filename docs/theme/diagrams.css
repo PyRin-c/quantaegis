@@ -1,46 +1,95 @@
+/* Keep each lifeline at the centre of its actor's half of the diagram. */
 .kem-sequence {
-    max-width: 56rem;
+    --lane: color-mix(in srgb, #8c6ac7 75%, var(--fg));
+    --actor-fill: color-mix(in srgb, var(--bg) 87%, #9274d0);
+    --note-fill: color-mix(in srgb, var(--bg) 81%, #edc151);
+    --note-edge: color-mix(in srgb, var(--bg) 35%, #ac8525);
+    max-width: 68rem;
     margin: 2rem auto;
-    padding: clamp(1rem, 3%, 2.4rem);
-    border: 1px solid var(--table-border-color, currentColor);
-    border-radius: 0.8rem;
+    color: var(--fg);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
     break-inside: avoid;
 }
 
-.kem-sequence svg {
-    display: block;
-    fill: currentColor;
-    font-family: inherit;
-    font-size: 16px;
+.kem-actors {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    justify-items: center;
 }
 
-.kem-sequence .actors { font-size: 20px; font-weight: 650; }
-.kem-sequence .roles { font-size: 14px; }
-.kem-sequence .secrets { font-size: 15px; font-weight: 600; }
-
-.kem-sequence .lifelines {
-    stroke: currentColor;
-    stroke-opacity: 0.5;
-    stroke-dasharray: 3 5;
+.kem-actors > span {
+    box-sizing: border-box;
+    width: min(92%, 19rem);
+    padding: 0.6em;
+    border: 1px solid var(--lane);
+    border-radius: 0.4rem;
+    background: var(--actor-fill);
+    text-align: center;
 }
 
-.kem-sequence .messages { font-weight: 600; }
-.kem-sequence .messages line { stroke: var(--links, currentColor); stroke-width: 2; }
-.kem-sequence marker path { fill: var(--links, currentColor); }
+.kem-actors small { display: block; }
 
-.kem-sequence figcaption {
-    margin-top: 1.4rem;
-    padding-top: 1.4rem;
-    border-top: 1px solid var(--table-border-color, currentColor);
-    line-height: 1.7;
-    overflow-wrap: anywhere;
+.kem-events {
+    position: relative;
+    isolation: isolate;
+    display: grid;
+    gap: 1.6rem;
+    margin: 0;
+    padding: 1.6rem 0;
+    list-style: none;
+}
+
+.kem-events::before, .kem-events::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset-block: 0;
+    border-left: 2px solid var(--lane);
+}
+
+.kem-events::before { left: 25%; }
+.kem-events::after { left: 75%; }
+
+.kem-note, .kem-outcome {
+    box-sizing: border-box;
+    padding: 0.65em 1em;
+    border: 1px solid var(--note-edge);
+    border-radius: 0.4rem;
+    background: var(--note-fill);
+}
+
+.kem-note { width: fit-content; max-width: 68%; }
+.kem-bob { justify-self: end; margin-right: 2%; }
+.kem-alice { justify-self: start; margin-left: 2%; }
+.kem-outcome { justify-self: center; max-width: 90%; text-align: center; font-weight: 600; }
+
+.kem-message {
+    justify-self: center;
+    width: 50%;
+    text-align: center;
+    font-weight: 600;
+}
+
+.kem-message svg { display: block; margin-top: 0.25em; fill: currentColor; }
+.kem-message line { stroke: currentColor; stroke-width: 2; }
+.kem-left > svg { transform: scaleX(-1); }
+
+.kem-reader {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
 }
 
 @media print {
     .kem-sequence {
-        color: #171717;
+        --bg: white;
+        --fg: #171717;
+        --lane: #555;
+        --note-edge: #777;
         background: white;
-        --links: currentColor;
-        --table-border-color: #aaa;
     }
 }
