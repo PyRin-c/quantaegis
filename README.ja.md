@@ -8,7 +8,23 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/PyRin-c/quantaegis/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyRin-c/quantaegis/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0B1124" alt="CI" /></a>
+  <a href="https://github.com/PyRin-c/quantaegis/actions/workflows/nightly-security.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyRin-c/quantaegis/nightly-security.yml?style=flat-square&label=Security%20Checks&labelColor=0B1124" alt="Security Checks" /></a>
+  <a href="https://pyrin-c.github.io/quantaegis/ja/"><img src="https://img.shields.io/github/actions/workflow/status/PyRin-c/quantaegis/docs.yml?branch=main&style=flat-square&label=Docs&labelColor=0B1124" alt="ドキュメント" /></a>
+  <a href="https://github.com/PyRin-c/quantaegis/releases"><img src="https://img.shields.io/github/v/release/PyRin-c/quantaegis?include_prereleases&style=flat-square&label=Release&color=22D3EE&labelColor=0B1124" alt="GitHub Release" /></a>
+  <a href="https://pypi.org/project/quantaegis/"><img src="https://img.shields.io/pypi/v/quantaegis?style=flat-square&logo=pypi&logoColor=white&label=PyPI&color=38BDF8&labelColor=0B1124" alt="PyPI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-22D3EE?style=flat-square&labelColor=0B1124" alt="License: Apache-2.0" /></a>
   <a href="https://www.bestpractices.dev/projects/17514"><img src="https://www.bestpractices.dev/projects/17514/badge" alt="OpenSSF Best Practices" /></a>
+  <br />
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.88%2B-6366F1?style=flat-square&logo=rust&logoColor=white&labelColor=0B1124" alt="Rust MSRV 1.88+" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-38BDF8?style=flat-square&logo=python&logoColor=white&labelColor=0B1124" alt="Python 3.10+" /></a>
+  <a href="wasm/package.json"><img src="https://img.shields.io/badge/WebAssembly-wasm32-818CF8?style=flat-square&logo=webassembly&logoColor=white&labelColor=0B1124" alt="WebAssembly wasm32" /></a>
+  <a href="crates/quantaegis-ffi/include/quantaegis.h"><img src="https://img.shields.io/badge/C%20ABI-C99%2FC11-C084FC?style=flat-square&logo=c&logoColor=white&labelColor=0B1124" alt="C ABI C99/C11" /></a>
+  <br />
+  <a href="#実装済み標準規格とステータス"><img src="https://img.shields.io/badge/NIST-FIPS%20202%20%C2%B7%20203%20%C2%B7%20204%20%C2%B7%20205-22D3EE?style=flat-square&labelColor=0B1124" alt="NIST FIPS 202, 203, 204, 205" /></a>
+  <a href="SECURITY.md#evidence-for-the-current-stage"><img src="https://img.shields.io/badge/Core-no__std-818CF8?style=flat-square&labelColor=0B1124" alt="Core no_std" /></a>
+  <a href="SECURITY.md#evidence-for-the-current-stage"><img src="https://img.shields.io/badge/unsafe-forbidden-C084FC?style=flat-square&labelColor=0B1124" alt="unsafe forbidden" /></a>
+  <a href="SECURITY.md#evidence-for-the-current-stage"><img src="https://img.shields.io/badge/Layer%201%20Deps-0-38BDF8?style=flat-square&labelColor=0B1124" alt="Layer 1 外部ランタイム依存ゼロ" /></a>
 </p>
 
 [日本語利用ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [English guide](https://pyrin-c.github.io/quantaegis/en/) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html) · [Web 版のビルド手順](docs/README.md)
