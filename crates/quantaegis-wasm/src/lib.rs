@@ -1164,26 +1164,36 @@ mod tests {
         // Freshly allocated buffer is zero-initialized, so `zeroize_free` and output writes are
         // sound even without prior caller initialization (verified under Miri).
         let len = 128;
-        let fresh = quantaegis_wasm_alloc(32);
-        assert!(!fresh.is_null());
-        unsafe {
-            assert_eq!(quantaegis_wasm_sha3_256(b"abc".as_ptr(), 3, fresh, 32), 0);
-            quantaegis_wasm_zeroize_free(fresh, 32);
+        let fresh = ptr::NonNull::new(quantaegis_wasm_alloc(32));
+        assert!(fresh.is_some());
+        if let Some(fresh) = fresh {
+            unsafe {
+                assert_eq!(
+                    quantaegis_wasm_sha3_256(b"abc".as_ptr(), 3, fresh.as_ptr(), 32),
+                    0
+                );
+                quantaegis_wasm_zeroize_free(fresh.as_ptr(), 32);
+            }
         }
 
-        let untouched = quantaegis_wasm_alloc(len);
-        assert!(!untouched.is_null());
-        unsafe {
-            quantaegis_wasm_zeroize_free(untouched, len);
+        let untouched = ptr::NonNull::new(quantaegis_wasm_alloc(len));
+        assert!(untouched.is_some());
+        if let Some(untouched) = untouched {
+            unsafe {
+                quantaegis_wasm_zeroize_free(untouched.as_ptr(), len);
+            }
         }
 
         // Standard alloc -> write -> read -> free roundtrip.
-        let p = quantaegis_wasm_alloc(len);
-        assert!(!p.is_null());
-        unsafe {
-            ptr::write_bytes(p, 0x5A, len);
-            assert_eq!(slice::from_raw_parts(p, len), &[0x5Au8; 128]);
-            quantaegis_wasm_free(p, len);
+        let p = ptr::NonNull::new(quantaegis_wasm_alloc(len));
+        assert!(p.is_some());
+        if let Some(p) = p {
+            unsafe {
+                let buf = slice::from_raw_parts_mut(p.as_ptr(), len);
+                buf.fill(0x5A);
+                assert_eq!(buf, &[0x5Au8; 128]);
+                quantaegis_wasm_free(p.as_ptr(), len);
+            }
         }
 
         // Impossible lengths above `isize::MAX` are ignored without constructing a slice.
