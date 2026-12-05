@@ -1,6 +1,45 @@
 # ML-KEM はどうやって同じ鍵を作るのか
 
-アリスはボブに請求書を送りたい。暗号化に使う鍵を封筒に同封すると、封筒をコピーした人にも鍵が渡ってしまいます。ML-KEM では、ボブが先に公開鍵を渡し、アリスがその鍵で**カプセルと共有秘密**を作ります。送るのはカプセルだけです。ボブは手元の秘密鍵と届いたカプセルから同じ共有秘密を計算できます。請求書の暗号化には、この秘密から導いた鍵を使います。[エンベロープの例](encrypt.md)
+アリスはボブに請求書を送りたい。通信を誰かに見られていても、二人だけが知る鍵をどう用意すればよいでしょうか。図の矢印は、二人の間を実際に行き来するデータです。
+
+<figure class="kem-sequence">
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title kem-desc" text-anchor="middle">
+<title id="kem-title">ML-KEM で共有秘密を作るまで</title>
+<desc id="kem-desc">ボブがアリスに公開鍵を渡し、アリスがボブにカプセルを返す。二人の手元に同じ共有秘密が残る。</desc>
+<defs>
+  <marker id="kem-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0 L9 4.5 L0 9 Z"/>
+  </marker>
+</defs>
+<g class="actors">
+  <text x="24%" y="27">アリス</text>
+  <text x="76%" y="27">ボブ</text>
+</g>
+<g class="roles">
+  <text x="24%" y="49">送信者</text>
+  <text x="76%" y="49">受信者</text>
+</g>
+<g class="lifelines">
+  <line x1="24%" y1="64" x2="24%" y2="223"/>
+  <line x1="76%" y1="64" x2="76%" y2="223"/>
+</g>
+<g class="messages">
+  <text x="50%" y="98">公開鍵</text>
+  <line x1="76%" y1="115" x2="24%" y2="115" marker-end="url(#kem-arrow)"/>
+  <text x="50%" y="170">カプセル</text>
+  <line x1="24%" y1="187" x2="76%" y2="187" marker-end="url(#kem-arrow)"/>
+</g>
+<g class="secrets">
+  <circle cx="24%" cy="223" r="3"/>
+  <circle cx="76%" cy="223" r="3"/>
+  <text x="24%" y="248">共有秘密</text>
+  <text x="76%" y="248">共有秘密</text>
+</g>
+</svg>
+<figcaption>ボブは秘密鍵を手元に保管します。アリスはボブの公開鍵でカプセルと共有秘密を作り、カプセルを送ります。ボブは届いたカプセルと秘密鍵から、アリスと同じ 32 バイトの共有秘密を取り出します。</figcaption>
+</figure>
+
+アリスはこの共有秘密から導いた鍵で請求書を暗号化できます。[エンベロープの例](encrypt.md)
 
 ## なぜ計算にわざと誤差を入れるのか
 

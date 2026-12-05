@@ -1,6 +1,45 @@
 # How does ML-KEM produce the same shared secret on both sides?
 
-Alice wants to send Bob an invoice. If she puts the encryption key in the same envelope, anyone who copies the envelope gets the key too. With ML-KEM, Bob first sends Alice his public key. Alice uses it to create **a ciphertext and a shared secret**. She sends only the ciphertext. Bob uses his private key and the received ciphertext to compute the same shared secret. Alice encrypts the invoice with a key derived from that secret. [Envelope example](encrypt.md)
+Alice wants to send Bob an invoice. How can they establish a key that only they know, even if someone can see everything they send? The arrows show what travels between them.
+
+<figure class="kem-sequence">
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="260" role="img" aria-labelledby="kem-title kem-desc" text-anchor="middle">
+<title id="kem-title">How ML-KEM establishes a shared secret</title>
+<desc id="kem-desc">Bob sends his public key to Alice. Alice sends a ciphertext back to Bob. Each ends up with the same shared secret.</desc>
+<defs>
+  <marker id="kem-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0 L9 4.5 L0 9 Z"/>
+  </marker>
+</defs>
+<g class="actors">
+  <text x="24%" y="27">Alice</text>
+  <text x="76%" y="27">Bob</text>
+</g>
+<g class="roles">
+  <text x="24%" y="49">Sender</text>
+  <text x="76%" y="49">Recipient</text>
+</g>
+<g class="lifelines">
+  <line x1="24%" y1="64" x2="24%" y2="223"/>
+  <line x1="76%" y1="64" x2="76%" y2="223"/>
+</g>
+<g class="messages">
+  <text x="50%" y="98">Public key</text>
+  <line x1="76%" y1="115" x2="24%" y2="115" marker-end="url(#kem-arrow)"/>
+  <text x="50%" y="170">Ciphertext</text>
+  <line x1="24%" y1="187" x2="76%" y2="187" marker-end="url(#kem-arrow)"/>
+</g>
+<g class="secrets">
+  <circle cx="24%" cy="223" r="3"/>
+  <circle cx="76%" cy="223" r="3"/>
+  <text x="24%" y="248">Shared secret</text>
+  <text x="76%" y="248">Shared secret</text>
+</g>
+</svg>
+<figcaption>Bob keeps his private key. Alice uses his public key to create a ciphertext and a shared secret, then sends him the ciphertext. Bob uses his private key and the ciphertext to recover the same 32-byte shared secret that Alice holds.</figcaption>
+</figure>
+
+Alice can now encrypt the invoice with a key derived from their shared secret. [Envelope example](encrypt.md)
 
 ## Why introduce errors on purpose?
 
