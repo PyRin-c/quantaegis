@@ -7,6 +7,6 @@
 | 既知の入力で規格どおりの出力を返すか | NIST ACVP とハイブリッド方式の既知解テスト。由来と固定したリビジョンは[ベクタの来歴](https://github.com/PyRin-c/quantaegis/blob/main/tests/vectors/PROVENANCE.md) |
 | 不正な鍵・署名や境界値をどう扱うか | Wycheproof のケース、各バインディングの例外・エラー検証、パーサーのファジング。[テストの構成](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/ci.yml) |
 | 他の実装と鍵や署名を交換できるか | Go との ML-KEM-768 / 1024 および ML-DSA-44 / 65 / 87 の双方向テスト。[相互運用テスト](https://github.com/PyRin-c/quantaegis/tree/main/tests/interop) |
-| 秘密値による処理時間の差が見つかるか | 対象経路のアセンブリ検査と、週次の dudect・ctgrind。[定期検証](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/nightly-security.yml) |
+| 秘密値による処理時間の差が見つかるか | [CI での対象経路のアセンブリ検査](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/ci.yml)と[週次の dudect・ctgrind](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/nightly-security.yml) |
 
-ローカルでは `cargo test --locked` で通常の Rust テストを、`cargo test --locked --release -- --ignored` で時間のかかるベクタ検証を実行できます。テストの合格は対象ケースで観測した結果です。暗号モジュールの認証や独立監査の有無は別途セキュリティ方針で確認してください。
+ローカルでは `cargo test --locked` で通常の Rust テストを、`cargo test --locked --release -- --ignored` で時間のかかるベクタ検証を実行できます。テストの合格は対象ケースで観測した結果です。認証と独立監査の進捗はセキュリティ方針で確認できます。[FIPS 140-3 の認証状況](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#fips-140-3-validation-status-three-tier-distinction)・[独立監査の状況](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)

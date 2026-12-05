@@ -2,7 +2,7 @@
 
 ML-DSA is the lattice-based signature scheme defined in FIPS 204. The signer uses the private key to produce a response tied to the message and its intended use, which is identified by the context. The verifier uses the public key to check that the response matches the message. For example, if you sign an update before distributing it, anyone with the corresponding public key can verify it independently.
 
-[How ML-DSA uses a challenge and response](ml-dsa-mechanism.md)
+How it works · [ML-DSA challenge and response](ml-dsa-mechanism.md)
 
 | Parameter set | Public key (bytes) | Signature (bytes) | Python class |
 | --- | ---: | ---: | --- |

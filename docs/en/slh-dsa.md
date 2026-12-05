@@ -2,7 +2,7 @@
 
 SLH-DSA links small hash-based signatures in a tree structure. The verifier reconstructs the root from the signature and message and checks it against the public key. Signers can use a signature scheme independent of lattices without keeping a persistent record of how many times they have used the key.
 
-[How SLH-DSA uses hash chains and trees](slh-dsa-mechanism.md)
+How it works · [SLH-DSA hash chains and trees](slh-dsa-mechanism.md)
 
 QuantAegis implements the SHAKE parameter sets from FIPS 205. Each security level offers an `s` variant with shorter signatures and an `f` variant with faster signing. Choose based on the amount of data you can store or transmit and the processing time available to the signer.
 
