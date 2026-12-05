@@ -12,4 +12,4 @@ QuantAegis is a Rust toolkit for post-quantum key establishment and digital sign
 | Look up a term or API name | [Search the guide](search.md) |
 | Inspect the envelope format and the scope of testing | [Architecture](architecture.md) · [Verification](verification.md) |
 
-This version is a prerelease. Its public APIs may change, and an independent cryptographic audit is pending. See the security policy for the current maturity stage and verification coverage. [Security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)
+This version is a pre-1.0 evaluation release. Its public APIs may change, and an independent cryptographic audit is pending. See the security policy for the current maturity stage and verification coverage. [Security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)

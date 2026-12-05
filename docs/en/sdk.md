@@ -77,4 +77,4 @@ python docs/examples/import_recipient_key.py
 
 This example exchanges a public key. For private-key migration and the ML-DSA and SLH-DSA codecs, see [supported algorithms and key formats](api.md).
 
-This version is a prerelease. See the [security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) for API maturity, independent audit status, and verification coverage.
+This version is a pre-1.0 evaluation release. See the [security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) for API maturity, independent audit status, and verification coverage.

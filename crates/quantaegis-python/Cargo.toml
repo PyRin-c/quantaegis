@@ -20,13 +20,13 @@ abi3t-py315 = ["pyo3/abi3t-py315"]
 
 [dependencies]
 getrandom = "0.4"
-quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core", features = ["std"] }
-quantaegis-hybrid = { version = "0.1.0-alpha.0", path = "../quantaegis-hybrid", features = ["std", "hazmat"] }
-quantaegis-ml-dsa = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-dsa", features = ["std"] }
-quantaegis-ml-kem = { version = "0.1.0-alpha.0", path = "../quantaegis-ml-kem", features = ["std", "hazmat"] }
-quantaegis-sdk = { version = "0.1.0-alpha.0", path = "../quantaegis-sdk" }
-quantaegis-sha3 = { version = "0.1.0-alpha.0", path = "../quantaegis-sha3", features = ["std"] }
-quantaegis-slh-dsa = { version = "0.1.0-alpha.0", path = "../quantaegis-slh-dsa", features = ["std"] }
+quantaegis-core = { version = "0.1.0", path = "../quantaegis-core", features = ["std"] }
+quantaegis-hybrid = { version = "0.1.0", path = "../quantaegis-hybrid", features = ["std", "hazmat"] }
+quantaegis-ml-dsa = { version = "0.1.0", path = "../quantaegis-ml-dsa", features = ["std"] }
+quantaegis-ml-kem = { version = "0.1.0", path = "../quantaegis-ml-kem", features = ["std", "hazmat"] }
+quantaegis-sdk = { version = "0.1.0", path = "../quantaegis-sdk" }
+quantaegis-sha3 = { version = "0.1.0", path = "../quantaegis-sha3", features = ["std"] }
+quantaegis-slh-dsa = { version = "0.1.0", path = "../quantaegis-slh-dsa", features = ["std"] }
 pyo3 = "0.30"
 
 # PyO3 proc-macros generate FFI glue internally; no hand-written unsafe is used in src/.

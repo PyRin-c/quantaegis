@@ -10,7 +10,7 @@
 [User guide](https://pyrin-c.github.io/quantaegis/en/) · [日本語ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [API coverage by language](https://pyrin-c.github.io/quantaegis/en/api.html) · [Build the documentation site](docs/README.md)
 
 > [!NOTE]
-> **Pre-release (`0.1.0-alpha.0`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
+> **Pre-`1.0.0` (`0.1.0`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 ## Why QuantAegis
 
@@ -23,8 +23,8 @@
 
 With global governments (U.S. NSA/CISA/ONCD, NIST IR 8547, Japan CRYPTREC) and major technology companies accelerating the migration away from RSA and Elliptic Curve Cryptography (ECC), **QuantAegis** provides a **pure-Rust Post-Quantum Cryptography toolkit** engineered from first principles:
 
-1. **From-Scratch, Specification-Faithful Core Implementation**: NIST PQC standards (FIPS 202, 203, 204, 205) implemented directly from their specifications with `#![no_std]`, `#![forbid(unsafe_code)]`, and **zero external runtime dependencies**.
-2. **Cryptographic Engineering Discipline**: 5,776 official NIST ACVP (FIPS 202/203/204/205), C2SP Wycheproof v1, X-Wing (`draft-11`), and `RFC 10073` test vectors, division-free arithmetic checked in release assembly across 4 architectures (`x86_64`, `aarch64`, `wasm32`, `thumbv7em` in CI), automatic secret zeroization (including full WASM shadow-stack scrubbing verified to 0-byte residue across linear memory), weekly `dudect` timing checks (10 experiments) and Valgrind `ctgrind` taint verification, opt-in `hazmat` isolation across Rust/C/Python/JS, fuzzing targets, per-artifact CycloneDX 1.5 SBOMs with full third-party license texts, and strict interoperability tests against the Go standard library. See [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) for what each check does and does not cover.
+1. **From-Scratch, Specification-Faithful Core Implementation**: NIST FIPS 180-4 (`SHA-256`), FIPS 198-1 (`HMAC-SHA-256`), SP 800-90A Rev. 1 (`HMAC_DRBG(SHA-256)` with SP 800-90B §4.4 RCT/APT health tests and SP 800-90C RBG2 initialization/reseed rules), and NIST PQC standards (FIPS 202, 203, 204, 205) implemented directly from their specifications with `#![no_std]`, `#![forbid(unsafe_code)]`, and **zero external runtime dependencies** (not yet CAVP/CMVP-validated; see [SECURITY.md](SECURITY.md#fips-140-3-validation-status-three-tier-distinction)).
+2. **Cryptographic Engineering Discipline**: 6,499 official NIST ACVP (FIPS 180-4/198-1/202/203/204/205 & SP 800-90A), C2SP Wycheproof v1, X-Wing (`draft-11`), and `RFC 10073` test vectors, division-free arithmetic checked in release assembly across 4 architectures (`x86_64`, `aarch64`, `wasm32`, `thumbv7em` in CI), automatic secret zeroization (including full WASM shadow-stack scrubbing verified to 0-byte residue across linear memory), weekly `dudect` timing checks (10 experiments) and Valgrind `ctgrind` taint verification, opt-in `hazmat` isolation across Rust/C/Python/JS, fuzzing targets, per-artifact CycloneDX 1.5 SBOMs with full third-party license texts, and strict interoperability tests against the Go standard library. See [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) for what each check does and does not cover.
 3. **Commercial Migration, Crypto-Agility & Multi-Language Delivery**: Cleanly separating Layer 1 primitives from Layer 2 hybrids (`X-Wing`, `MLDSA65-Ed25519-SHA512`) and crypto-agile SDK (policy enforcement, AEAD envelopes, RFC 9935/9881/9909 PEM/DER), exposed via Layer 3 runtimes (C ABI, Python PyO3, WebAssembly).
 
 ## Layered Architecture
@@ -42,11 +42,17 @@ flowchart TB
         HYB["quantaegis-hybrid (CFRG X-Wing, LAMPS MLDSA65-Ed25519-SHA512)"]
     end
 
+    subgraph FIPS["FIPS 140-3 Module Boundary (Not Yet CMVP-Validated)"]
+        FIPS_SO["quantaegis-fips-cdylib (Linux x86_64 libquantaegis_fips.so + ELF HMAC)"]
+        FIPS_CORE["quantaegis-fips (FSM, HandleTable, CASTs, PCTs, 0 External Deps)"]
+    end
+
     subgraph L1["Layer 1: Core Cryptographic Primitives (no_std, forbid(unsafe_code), 0 External Deps)"]
         MLKEM["quantaegis-ml-kem (FIPS 203)"]
         MLDSA["quantaegis-ml-dsa (FIPS 204)"]
         SLHDSA["quantaegis-slh-dsa (FIPS 205)"]
         SHA3["quantaegis-sha3 (FIPS 202: Keccak / SHA-3 / SHAKE)"]
+        DRBG["quantaegis-drbg (FIPS 180-4 / 198-1 / SP 800-90A-C)"]
         CORE["quantaegis-core (Traits, Secret Types, CT Utilities)"]
     end
 
@@ -61,6 +67,13 @@ flowchart TB
     SDK --> SLHDSA
     HYB --> MLKEM
     HYB --> MLDSA
+    FIPS_SO --> FIPS_CORE
+    FIPS_CORE --> DRBG
+    FIPS_CORE --> MLKEM
+    FIPS_CORE --> MLDSA
+    FIPS_CORE --> SLHDSA
+    FIPS_CORE --> SHA3
+    DRBG --> CORE
     MLKEM --> SHA3
     MLDSA --> SHA3
     SLHDSA --> SHA3
@@ -74,6 +87,7 @@ flowchart TB
 
 | Standard | Algorithm | Math Foundation | Role | Status |
 | :--- | :--- | :--- | :--- | :--- |
+| **FIPS 180-4 / 198-1 / SP 800-90A (Rev. 1) + 90B (§4.4) / 90C (RBG2)** | SHA-256, HMAC-SHA-256, `HMAC_DRBG(SHA-256)` (+ RCT/APT & RBG2 rules) | Merkle–Damgård / HMAC | Hash / MAC / DRBG (`quantaegis-drbg`, unvalidated) | Implemented |
 | **FIPS 202** | SHA3-256 / 512, SHAKE128 / 256 | Keccak sponge | Hash / XOF foundation | Implemented |
 | **FIPS 203** | **ML-KEM** (512 / 768 / 1024) | Module-Lattice (MLWE) | Key Encapsulation (KEM) | Implemented |
 | **CFRG Draft (`-11`)** | **X-Wing** (`ML-KEM-768` + `X25519`) | Classical ECDH + Lattice | Hybrid KEM | Implemented |
@@ -92,7 +106,7 @@ All implemented components share a single maturity stage, tracked in [SECURITY.m
 | [SECURITY.md](SECURITY.md) | Maturity lifecycle, security posture, and vulnerability disclosure policy |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Engineering standards, constant-time guidelines, and pull request checklist |
 | [deny.toml](deny.toml) | Supply-chain license, advisory, and source-pinning policy |
-| [tests/vectors/PROVENANCE.md](tests/vectors/PROVENANCE.md) | Pinned upstream commits & SHA-256 inventory for all 5,776 official test vectors |
+| [tests/vectors/PROVENANCE.md](tests/vectors/PROVENANCE.md) | Pinned upstream commits & SHA-256 inventory for all 6,499 official test vectors |
 
 ## Quick Start (Rust / C ABI / Python / WebAssembly)
 

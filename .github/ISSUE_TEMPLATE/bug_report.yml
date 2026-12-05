@@ -21,10 +21,11 @@ body:
     attributes:
       label: Affected Crate / Binding
       options:
-        - quantaegis-core / quantaegis-sha3
+        - quantaegis-core / quantaegis-sha3 / quantaegis-drbg
         - quantaegis-ml-kem (FIPS 203)
         - quantaegis-ml-dsa (FIPS 204)
         - quantaegis-slh-dsa (FIPS 205)
+        - quantaegis-fips / quantaegis-fips-cdylib (FIPS 140-3 boundary)
         - quantaegis-hybrid (X-Wing / Composite)
         - quantaegis-sdk (Envelope / Policy / PKCS#8 / SPKI)
         - quantaegis-ffi (C ABI)
@@ -38,7 +39,7 @@ body:
     id: version
     attributes:
       label: QuantAegis Version or Commit SHA
-      placeholder: e.g. 0.1.0a0 or a91d033
+      placeholder: e.g. 0.1.0 or e55b90a
     validations:
       required: true
 

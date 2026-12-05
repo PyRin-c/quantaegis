@@ -13,7 +13,7 @@ default = []
 std = ["quantaegis-core/std"]
 
 [dependencies]
-quantaegis-core = { version = "0.1.0-alpha.0", path = "../quantaegis-core" }
+quantaegis-core = { version = "0.1.0", path = "../quantaegis-core" }
 
 [lints]
 workspace = true

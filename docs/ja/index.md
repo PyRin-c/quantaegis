@@ -13,4 +13,4 @@ QuantAegis は、ポスト量子暗号を使ってデータを暗号化したり
 
 [キーワードでガイドを検索](search.md)
 
-この版はプレリリースで、公開 API は変更されることがあります。独立した第三者監査は未完了です。現在の成熟度と検証範囲はセキュリティ方針で確認できます。[セキュリティ方針](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)
+この版は 1.0 未満の評価版で、公開 API は変更されることがあります。独立した第三者監査は未完了です。現在の成熟度と検証範囲はセキュリティ方針で確認できます。[セキュリティ方針](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)
