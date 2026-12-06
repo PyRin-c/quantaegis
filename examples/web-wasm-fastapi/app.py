@@ -24,6 +24,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -158,7 +159,13 @@ def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
         end_bracket = raw_host.find("]")
         if end_bracket <= 1:
             return None
-        hostname = raw_host[1:end_bracket].lower()
+        raw_ipv6 = raw_host[1:end_bracket]
+        if "%" in raw_ipv6:
+            return None
+        try:
+            hostname = str(ipaddress.IPv6Address(raw_ipv6))
+        except ValueError:
+            return None
         rest = raw_host[end_bracket + 1 :]
         if not rest:
             return hostname, None
@@ -166,7 +173,7 @@ def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
             return None
         port_str = rest[1:]
     else:
-        if raw_host.count(":") > 1:
+        if "[" in raw_host or "]" in raw_host or raw_host.count(":") > 1:
             return None
         if ":" in raw_host:
             hostname, port_str = raw_host.split(":", 1)
@@ -176,7 +183,13 @@ def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
 
     if not hostname:
         return None
-    if not port_str or not port_str.isascii() or not port_str.isdigit() or port_str.startswith("0"):
+    if (
+        not port_str
+        or len(port_str) > 5
+        or not port_str.isascii()
+        or not port_str.isdigit()
+        or port_str.startswith("0")
+    ):
         return None
     port = int(port_str)
     if port < 1 or port > 65535:

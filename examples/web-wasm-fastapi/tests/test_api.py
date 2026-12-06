@@ -875,7 +875,10 @@ def test_malformed_origin_non_ascii_admin_token_and_broken_content_type_guards()
             bad_origins: list[str | bytes] = [
                 "http://[::1",
                 "http://[bad",
+                "http://[127.0.0.1]",
+                "http://[127.0.0.1]:8000",
                 "http://127.0.0.1:99999",
+                "http://127.0.0.1:" + ("9" * 5000),
                 "http://127.0.0.1:08000",
                 "http://127.0.0.1:8000?",
                 "http://127.0.0.1:8000#",
@@ -891,6 +894,28 @@ def test_malformed_origin_non_ascii_admin_token_and_broken_content_type_guards()
                     json={},
                 )
                 assert r.status_code == 403, f"expected 403 for Origin={bad_origin!r}, got {r.status_code}"
+
+            # Ultra-long numeric port and bracketed IPv4 in Host header must return 403 (never 500)
+            for bad_host in (
+                "127.0.0.1:" + ("9" * 5000),
+                "[127.0.0.1]",
+                "[127.0.0.1]:8000",
+                "[localhost]:8000",
+            ):
+                r_host = await client.get("/api/v1/bootstrap", headers={"Host": bad_host})
+                assert r_host.status_code == 403, f"expected 403 for Host={bad_host[:32]!r}, got {r_host.status_code}"
+
+            # Valid bracketed IPv6 loopback Host + matching Origin still succeeds
+            r_ipv6 = await client.post(
+                "/api/v1/challenge",
+                headers={
+                    "Host": "[::1]:8000",
+                    "Origin": "http://[::1]:8000",
+                    "Content-Type": "application/json",
+                },
+                json={},
+            )
+            assert r_ipv6.status_code == 200
 
             # Duplicate Origin headers -> 403
             r_dup_origin = await client.post(

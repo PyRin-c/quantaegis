@@ -50,9 +50,9 @@
             <p class="small-note">
               X-Wing public keys are exchanged as raw bytes inside the length-prefixed signed key bundle frame,
               while the server's composite <code>MLDSA65-Ed25519-SHA512</code> verifying key
-              (<code>server_sig_pk</code>; OID <code>1.3.6.1.5.5.7.6.48</code> finalized in RFC 10073, SPKI/PKCS#8
-              codec not implemented in <code>v0.1.1</code>) is delivered as raw bytes in a top-level
-              <code>/api/v1/bootstrap</code> field outside the signed frame.
+              (OID <code>1.3.6.1.5.5.7.6.48</code> finalized in RFC 10073, SPKI/PKCS#8 codec not implemented in
+              <code>v0.1.1</code>) is delivered as Base64url-encoded raw bytes in the top-level
+              <code>/api/v1/bootstrap</code> field <code>server_sig_pk_b64u</code> outside the signed frame.
             </p>
             <pre class="code-box" id="spki-pem-pre">&mdash;</pre>
           </details>
