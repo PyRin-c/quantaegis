@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/quantaegis-sha3"
+publish = ["crates-io"]
+categories = ["cryptography", "no-std"]
+keywords = ["post-quantum", "sha3", "shake"]
+# This integration test reads vectors from the repository root.
+exclude = ["/tests/acvp_fips202.rs"]
 
 [features]
 default = []

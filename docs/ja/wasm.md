@@ -1,5 +1,16 @@
 # JavaScript / WebAssembly の初期化と型
 
+`@quantaegis/wasm` が公開されているリリースでは、`npm install @quantaegis/wasm` で ESM ラッパー、TypeScript 型宣言、ビルド済み Wasm を取得できます。次の例は Node.js 20 以降の ESM から実行できます。
+
+```js
+import { readFile } from "node:fs/promises";
+import { initQuantAegisWasm } from "@quantaegis/wasm";
+
+const url = new URL(import.meta.resolve("@quantaegis/wasm/quantaegis_wasm.wasm"));
+const qa = await initQuantAegisWasm(await readFile(url));
+console.log(Buffer.from(qa.sha3_256("abc")).toString("hex"));
+```
+
 Rust で生成した Wasm モジュールを ESM ラッパーに渡します。鍵生成・カプセル化・通常の署名には `globalThis.crypto.getRandomValues` が必要です。リポジトリのルートでビルドし、Node.js の統合テストを実行できます。
 
 ```sh

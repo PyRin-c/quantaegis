@@ -52,11 +52,44 @@ Distribution channels expand incrementally as each ecosystem's packaging and ver
 - **Phase A (Active)**:
   - **PyPI / TestPyPI (`quantaegis`)**: Automated OIDC Trusted Publishing with PEP 740 attestations via [`.github/workflows/release.yml`](.github/workflows/release.yml) covering `manylinux` (`x86_64`, `aarch64`), `musllinux` (`x86_64`, `aarch64`), `macOS` (`x86_64`, `aarch64`), `Windows` (`x64`, `aarch64`), `cp310-abi3`, `3.14t`, `3.15t` (`abi3t`), `PyPy 3.11`, and source distribution (`sdist`).
   - **GitHub Releases**: Publishes all verified wheels, `sdist`, per-artifact CycloneDX 1.5 SBOMs (`artifacts/*.cdx.json`), consolidated `quantaegis-release-artifacts.cdx.json`, workspace `quantaegis-workspace.cdx.json`, `THIRD_PARTY_NOTICES.txt`, `SHA256SUMS.txt`, and `SHA3-256SUMS.txt`.
-- **Phase B (Planned)**:
-  - **crates.io**: Publish Layer 1–2 Rust crates (`quantaegis-core`, `quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`, `quantaegis-hybrid`, `quantaegis-sdk`) in dependency order with `cargo-semver-checks`.
-- **Phase C (Planned)**:
-  - **npm (`@quantaegis/wasm`)**: Publish standalone WebAssembly package with npm provenance attestations.
-  - **Standalone C ABI archives**: Prebuilt `libquantaegis_ffi` + `quantaegis.h` tarballs/zips with SBOM and checksums.
+- **Phase B (Ready for registry setup)**:
+  - **crates.io**: CI runs a joint dry run and `cargo-semver-checks` for seven crates. Cargo publishes `quantaegis-core` and then `quantaegis-sha3`. ML-KEM, ML-DSA and SLH-DSA follow SHA-3. Hybrid follows ML-KEM and ML-DSA, and the SDK follows hybrid and SLH-DSA.
+  - The DRBG, FIPS, FIPS cdylib, C ABI, Python and Wasm workspace crates have `publish = false`.
+- **Phase C (Packaging and verification configured)**:
+  - **npm (`@quantaegis/wasm`)**: CI packs the wrapper, declarations, Wasm binary, license and third-party notices. Node.js tests run from a clean installation of the resulting tarball. A protected tag job stages that same tarball with npm provenance.
+  - **Standalone C ABI archives**: The first release targets Ubuntu 24.04 x86_64 and macOS arm64 with tarballs and Windows x64 MSVC with a ZIP. Each archive contains the shared library, `quantaegis.h`, a C11 example and license notices. The Windows archive includes the DLL import library. CI extracts each archive, compiles the example, and checks the runtime version and ABI. The GitHub Release includes the archives, npm tarball, corresponding SBOMs and both checksum files.
+
+### Local distribution checks
+
+Run from the repository root. Use Bash (Git Bash on Windows), Cargo 1.93.1 for the checks below, and `cargo-semver-checks` 0.51.0. The workspace MSRV is 1.88.
+
+```bash
+git fetch --tags
+rustup toolchain install 1.93.1
+cargo +1.93.1 install --locked cargo-semver-checks --version 0.51.0
+RUSTUP_TOOLCHAIN=1.93.1 bash .github/scripts/release-crates.sh dry-run
+RUSTUP_TOOLCHAIN=1.93.1 bash .github/scripts/release-crates.sh semver
+rustup target add wasm32-unknown-unknown
+python .github/scripts/package-release.py wasm dist
+python .github/scripts/package-release.py ffi dist x86_64-unknown-linux-gnu
+```
+
+Pass `--allow-dirty` to `dry-run` when checking worktree changes. Cargo verifies all seven normalized packages together using a temporary registry for unpublished internal dependencies. Repository-wide vector tests run in CI from the source tree. The affected test sources stay in the repository alongside their fixtures.
+
+SemVer checks enable all crate features and compare with the newest reachable stable `vX.Y.Z` tag, starting at `v0.1.0`. Tagged CI runs exclude their own tag. The check uses Cargo's pre-1.0 compatibility rules. For an incompatible `0.x` minor release, bump the lockstep version and document the migration in the changelog.
+
+Phase C packaging uses Python 3.12+ and the Wasm check uses Node.js 20+. On Apple Silicon pass `aarch64-apple-darwin` in the C ABI command. In an x64 Visual Studio Developer Command Prompt pass `x86_64-pc-windows-msvc`. Install the Rust target and native C compiler for the selected build.
+
+### Registry bootstrap and owner controls
+
+The candidate for the first crates.io, npm and standalone C ABI release is lockstep version `0.1.1` (tag `v0.1.1`). Prepare the version bump using the [pre-release checklist](#pre-release-checklist) and complete Gates 1 and 2 before promotion.
+
+| Channel | First release | Subsequent releases |
+| :--- | :--- | :--- |
+| crates.io | The owner publishes the seven crates from the approved clean tag after its release checks pass. Set `CARGO_REGISTRY_TOKEN` locally to a short-lived crates.io token scoped to the seven names with `publish-new`, then run `bash .github/scripts/release-crates.sh publish`. Revoke the token after bootstrap. | Configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for each crate with repository `PyRin-c/quantaegis`, workflow `release.yml`, and environment `crates-io`. Create the GitHub environment with required reviewers and release-tag restrictions, then set repository variable `PUBLISH_CRATES_IO=true`. The workflow exchanges OIDC for a short-lived registry token. |
+| npm | Confirm publish rights for `@quantaegis`. Create the protected `npm` GitHub environment with required reviewers and release-tag restrictions. Add a short-lived, scoped npm stage-only token with access to create the package as environment secret `NPM_BOOTSTRAP_TOKEN`. Set repository variable `PUBLISH_NPM=true` to stage on a release tag. Review the tarball and provenance on npm and approve the stage with 2FA. | Configure the [npm trusted publisher](https://docs.npmjs.com/trusted-publishers/) for `PyRin-c/quantaegis`, `release.yml` and environment `npm`, with permission to stage. Revoke the bootstrap token and delete the environment secret. Approve each [staged release](https://docs.npmjs.com/staged-publishing/) with 2FA. Stable releases use `latest` and prereleases use `next`. |
+
+Cargo publishes incrementally. After a partial upload, check crates.io for the exact versions and let the index catch up. Then run `cargo publish --locked --registry crates-io` with one `-p` flag per remaining crate from the same tagged checkout and with credentials authorized for those packages. If npm reports a stage already exists, inspect and approve that stage through npm.
 
 ---
 
@@ -93,8 +126,9 @@ Every release MUST pass through all three gates in order.
 Trigger **Release** (`release.yml`) via GitHub Actions `workflow_dispatch` on `main` with `publish_target = none`:
 - Passes the full `CI Quality Gate` (`full_native_kats: true`: static analysis/lint/`no_std`/rustdoc, MSRV 1.88, full Rust + C11 + `--release -- --ignored` KAT suites across Ubuntu, Windows `x86_64`, and macOS `arm64`, full Python PyO3 + C ABI + `mypy --strict`/`stubtest` coverage, WebAssembly, 4-target assembly audit/Go interop/SBOM/`cargo-deny`, and nightly libFuzzer smoke).
 - Builds and smoke-tests all wheels (`manylinux`, `musllinux`, `macOS`, `Windows`) and `sdist`.
-- Passes `twine check --strict`, per-artifact CycloneDX 1.5 SBOM generation, and `SHA256SUMS.txt` / `SHA3-256SUMS.txt` verification.
-- Confirms all three publish jobs (`testpypi`, `pypi`, `github-release`) are skipped.
+- Verifies the Rust packages, npm tarball and three standalone C ABI archives. The dry run leaves the verified bundle as a workflow artifact.
+- Passes `twine check --strict` on Python files and generates per-artifact CycloneDX 1.5 SBOMs for all files. Each SBOM identifies the artifact and its binding crate in the workspace dependency inventory. The workflow verifies both `SHA256SUMS.txt` and `SHA3-256SUMS.txt` across the complete file set.
+- Confirms the TestPyPI, PyPI, crates.io, npm and GitHub Release jobs are skipped.
 
 ### Gate 2 — TestPyPI Trial Publish (`publish_target=testpypi`)
 Trigger **Release** (`release.yml`) via `workflow_dispatch` on `main` with `publish_target = testpypi`:
@@ -113,4 +147,5 @@ Once Gate 2 is verified:
    git push origin "v<pep440-version>"
    ```
 2. Approve the protected `pypi` GitHub Environment deployment review.
-3. Verify the published package on `https://pypi.org/p/quantaegis`, PEP 740 attestations, and the GitHub Release assets (wheels, `sdist`, SBOMs, `THIRD_PARTY_NOTICES.txt`, `SHA256SUMS.txt`, `SHA3-256SUMS.txt`).
+3. Approve the `crates-io` and `npm` environment deployments for channels enabled for this tag. Complete the applicable registry bootstrap steps. For npm, approve the staged version with 2FA.
+4. Verify the PyPI package and PEP 740 attestations, the enabled registry versions and npm provenance, and the GitHub Release assets against both checksum files.

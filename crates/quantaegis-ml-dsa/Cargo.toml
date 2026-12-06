@@ -6,6 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/quantaegis-ml-dsa"
+publish = ["crates-io"]
+categories = ["cryptography", "no-std"]
+keywords = ["post-quantum", "ml-dsa", "fips204"]
+# This integration test reads vectors from the repository root.
+exclude = ["/tests/acvp_and_wycheproof.rs"]
 description = "Pure-Rust, no_std, zero-unsafe implementation of NIST FIPS 204 ML-DSA (ML-DSA-44 / 65 / 87)"
 
 [features]

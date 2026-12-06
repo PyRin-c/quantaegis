@@ -737,14 +737,44 @@ jobs:
           "$vpy" -m mypy.stubtest quantaegis._native
 
   # ---------------------------------------------------------------------------
-  # 7. WebAssembly (wasm32 + Node.js)
+  # 7. Registry and standalone distribution verification
   # ---------------------------------------------------------------------------
+  rust-distribution:
+    name: crates.io dry run and public Rust API compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.93.1"
+      - name: Verify all seven crates can be packaged together
+        run: bash .github/scripts/release-crates.sh dry-run
+      - name: Find the preceding stable release on this branch
+        id: semver-baseline
+        run: |
+          baseline=$(bash .github/scripts/release-crates.sh baseline)
+          echo "tag=$baseline" >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        with:
+          version: "0.51.0"
+          rust-toolchain: "1.93.1"
+          baseline-rev: ${{ steps.semver-baseline.outputs.tag }}
+          feature-group: all-features
+          package: quantaegis-core,quantaegis-sha3,quantaegis-ml-kem,quantaegis-ml-dsa,quantaegis-slh-dsa,quantaegis-hybrid,quantaegis-sdk
+
   wasm:
-    name: WebAssembly (wasm32 + Node.js)
+    name: WebAssembly npm pack and Node.js tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -753,13 +783,52 @@ jobs:
         with:
           node-version: "22"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.full_native_kats != true
         with:
           prefix-key: wasm
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Build standalone quantaegis_wasm.wasm binary
-        run: cargo build --locked -p quantaegis-wasm --target wasm32-unknown-unknown --release
-      - name: Run Node.js WebAssembly test suite
-        run: node --test wasm/test/quantaegis.test.mjs
+      - name: Pack and test the installed WebAssembly package
+        run: python .github/scripts/package-release.py wasm dist
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.full_native_kats
+        with:
+          name: standalone-wasm
+          path: dist/quantaegis-wasm-*.tgz
+          if-no-files-found: error
+
+  c-abi-archives:
+    name: C ABI archive (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: ilammy/msvc-dev-cmd@7defe9254715b088f12dddd9942945a3d75cdad5 # v1.9.0
+        if: runner.os == 'Windows'
+      - name: Package, extract, link and run the C11 smoke test
+        run: python .github/scripts/package-release.py ffi dist ${{ matrix.target }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.full_native_kats
+        with:
+          name: standalone-ffi-${{ matrix.target }}
+          path: dist/quantaegis-ffi-*
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # 8. Hardening, Interop & SBOM

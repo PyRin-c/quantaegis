@@ -6,6 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/quantaegis-slh-dsa"
+publish = ["crates-io"]
+categories = ["cryptography", "no-std"]
+keywords = ["post-quantum", "slh-dsa", "fips205"]
+# This integration test reads vectors from the repository root.
+exclude = ["/tests/acvp_fips205.rs"]
 description = "Pure-Rust, no_std, zero-unsafe, zero-external-dep implementation of NIST FIPS 205 SLH-DSA (SHAKE-128s/f, 192s/f, 256s/f)"
 
 [features]

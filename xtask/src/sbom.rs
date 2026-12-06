@@ -669,11 +669,73 @@ fn build_third_party_notices(pkg_list: &[PkgInfo]) -> Result<(String, usize, usi
 
 struct ReleaseArtifact {
     file_name: String,
+    name: &'static str,
+    crate_name: &'static str,
     version: String,
     purl: String,
     sha256: String,
     sha3_256: String,
     size_bytes: u64,
+}
+
+impl ReleaseArtifact {
+    fn dependency_edge(&self, workspace_version: &str) -> (String, Vec<String>) {
+        let crate_name = self.crate_name;
+        (
+            self.purl.clone(),
+            vec![format!("pkg:cargo/{crate_name}@{workspace_version}")],
+        )
+    }
+}
+
+fn release_artifact_identity(
+    file_name: &str,
+    workspace_version: &str,
+) -> Result<(&'static str, &'static str, String, String), String> {
+    let (name, crate_name, package, version) = if file_name.starts_with("quantaegis-wasm-") {
+        if file_name != format!("quantaegis-wasm-{workspace_version}.tgz") {
+            return Err(format!("unexpected npm artifact filename: {file_name}"));
+        }
+        (
+            "@quantaegis/wasm",
+            "quantaegis-wasm",
+            "pkg:npm/%40quantaegis/wasm",
+            workspace_version.to_owned(),
+        )
+    } else if file_name.starts_with("quantaegis-ffi-") {
+        let target = file_name.strip_prefix(&format!("quantaegis-ffi-{workspace_version}-"));
+        if !matches!(
+            target,
+            Some(
+                "x86_64-unknown-linux-gnu.tar.gz"
+                    | "aarch64-apple-darwin.tar.gz"
+                    | "x86_64-pc-windows-msvc.zip"
+            )
+        ) {
+            return Err(format!("unexpected C ABI artifact filename: {file_name}"));
+        }
+        (
+            "quantaegis-ffi",
+            "quantaegis-ffi",
+            "pkg:generic/quantaegis-ffi",
+            workspace_version.to_owned(),
+        )
+    } else if Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("whl"))
+        || file_name.ends_with(".tar.gz")
+    {
+        (
+            "quantaegis",
+            "quantaegis-python",
+            "pkg:pypi/quantaegis",
+            infer_pypi_version(file_name, workspace_version),
+        )
+    } else {
+        return Err(format!("unrecognized release artifact: {file_name}"));
+    };
+    let purl = format!("{package}@{version}?file_name={file_name}");
+    Ok((name, crate_name, version, purl))
 }
 
 fn infer_pypi_version(file_name: &str, fallback: &str) -> String {
@@ -700,7 +762,7 @@ fn write_components_and_deps(
         sbom.push_str("    {\n");
         sbom.push_str("      \"type\": \"library\",\n");
         let _ = writeln!(sbom, "      \"bom-ref\": {},", json_escape(&art.purl));
-        sbom.push_str("      \"name\": \"quantaegis\",\n");
+        let _ = writeln!(sbom, "      \"name\": {},", json_escape(art.name));
         let _ = writeln!(sbom, "      \"version\": {},", json_escape(&art.version));
         let _ = writeln!(sbom, "      \"purl\": {},", json_escape(&art.purl));
         sbom.push_str("      \"hashes\": [\n");
@@ -837,17 +899,20 @@ fn emit_release_artifact_sboms(
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let is_wheel = Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("whl"));
-        if is_wheel || name.ends_with(".tar.gz") {
+        if name.ends_with(".tar.gz")
+            || path.extension().is_some_and(|ext| {
+                ["whl", "tgz", "zip"]
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+            })
+        {
             file_paths.push(path);
         }
     }
     file_paths.sort();
     if file_paths.is_empty() {
         return Err(format!(
-            "no .whl or .tar.gz release artifacts found in {}",
+            "no release artifacts found in {}",
             release_dir.display()
         ));
     }
@@ -863,10 +928,12 @@ fn emit_release_artifact_sboms(
             .map_err(|e| format!("failed to read artifact {}: {e}", path.display()))?;
         let sha256 = hex_lower(&Sha256::digest(&data));
         let sha3_256 = hex_lower(&Sha3_256::digest(&data));
-        let version = infer_pypi_version(&file_name, workspace_version);
-        let purl = format!("pkg:pypi/quantaegis@{version}?file_name={file_name}");
+        let (name, crate_name, version, purl) =
+            release_artifact_identity(&file_name, workspace_version)?;
         artifacts.push(ReleaseArtifact {
             file_name,
+            name,
+            crate_name,
             version,
             purl,
             sha256,
@@ -880,8 +947,6 @@ fn emit_release_artifact_sboms(
     let per_artifact_dir = release_out.join("artifacts");
     fs::create_dir_all(&per_artifact_dir)
         .map_err(|e| format!("failed to create {}: {e}", per_artifact_dir.display()))?;
-
-    let py_crate_ref = format!("pkg:cargo/quantaegis-python@{workspace_version}");
 
     // 1. Emit per-artifact CycloneDX 1.5 SBOM (<filename>.cdx.json)
     for art in &artifacts {
@@ -903,7 +968,7 @@ fn emit_release_artifact_sboms(
         doc.push_str("    \"component\": {\n");
         doc.push_str("      \"type\": \"library\",\n");
         let _ = writeln!(doc, "      \"bom-ref\": {},", json_escape(&art.purl));
-        doc.push_str("      \"name\": \"quantaegis\",\n");
+        let _ = writeln!(doc, "      \"name\": {},", json_escape(art.name));
         let _ = writeln!(doc, "      \"version\": {},", json_escape(&art.version));
         let _ = writeln!(doc, "      \"purl\": {},", json_escape(&art.purl));
         doc.push_str("      \"hashes\": [\n");
@@ -933,7 +998,7 @@ fn emit_release_artifact_sboms(
         doc.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
         doc.push_str("    }\n");
         doc.push_str("  },\n");
-        let extra_edges = vec![(art.purl.clone(), vec![py_crate_ref.clone()])];
+        let extra_edges = [art.dependency_edge(workspace_version)];
         write_components_and_deps(&mut doc, pkg_list, dep_edges, &[], &extra_edges);
         doc.push_str("}\n");
 
@@ -973,7 +1038,9 @@ fn emit_release_artifact_sboms(
     let _ = writeln!(
         bundle,
         "      \"bom-ref\": {},",
-        json_escape(&format!("pkg:pypi/quantaegis@{workspace_version}"))
+        json_escape(&format!(
+            "pkg:generic/quantaegis-release@{workspace_version}"
+        ))
     );
     bundle.push_str("      \"name\": \"quantaegis-release\",\n");
     let _ = writeln!(
@@ -986,7 +1053,7 @@ fn emit_release_artifact_sboms(
     bundle.push_str("  },\n");
     let extra_edges: Vec<(String, Vec<String>)> = artifacts
         .iter()
-        .map(|a| (a.purl.clone(), vec![py_crate_ref.clone()]))
+        .map(|a| a.dependency_edge(workspace_version))
         .collect();
     write_components_and_deps(&mut bundle, pkg_list, dep_edges, &artifacts, &extra_edges);
     bundle.push_str("}\n");
@@ -1518,7 +1585,7 @@ fn verify_fips_resolved_no_hazmat() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::check_tree_output_no_hazmat;
+    use super::{check_tree_output_no_hazmat, release_artifact_identity};
 
     #[test]
     fn fips_resolved_feature_check_accepts_clean_graph_and_rejects_hazmat() {
@@ -1546,5 +1613,70 @@ quantaegis-slh-dsa v0.1.0-alpha.0 (/ws/crates/quantaegis-slh-dsa) [hazmat,std] (
             check_tree_output_no_hazmat(leaked_forwarded, "quantaegis-fips-cdylib", "all-features")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn release_artifact_identity_maps_pypi_npm_and_c_abi_distributions() {
+        assert_eq!(
+            release_artifact_identity("quantaegis-wasm-0.1.1.tgz", "0.1.1"),
+            Ok((
+                "@quantaegis/wasm",
+                "quantaegis-wasm",
+                String::from("0.1.1"),
+                String::from(
+                    "pkg:npm/%40quantaegis/wasm@0.1.1?file_name=quantaegis-wasm-0.1.1.tgz"
+                ),
+            ))
+        );
+
+        for file_name in [
+            "quantaegis-ffi-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+            "quantaegis-ffi-0.1.1-aarch64-apple-darwin.tar.gz",
+            "quantaegis-ffi-0.1.1-x86_64-pc-windows-msvc.zip",
+        ] {
+            assert_eq!(
+                release_artifact_identity(file_name, "0.1.1"),
+                Ok((
+                    "quantaegis-ffi",
+                    "quantaegis-ffi",
+                    String::from("0.1.1"),
+                    format!("pkg:generic/quantaegis-ffi@0.1.1?file_name={file_name}"),
+                ))
+            );
+        }
+
+        assert_eq!(
+            release_artifact_identity(
+                "quantaegis-0.1.1-cp310-abi3-manylinux_2_17_x86_64.whl",
+                "0.1.1",
+            ),
+            Ok((
+                "quantaegis",
+                "quantaegis-python",
+                String::from("0.1.1"),
+                String::from(
+                    "pkg:pypi/quantaegis@0.1.1?file_name=quantaegis-0.1.1-cp310-abi3-manylinux_2_17_x86_64.whl",
+                ),
+            ))
+        );
+        assert_eq!(
+            release_artifact_identity("quantaegis-0.1.1.tar.gz", "0.1.1"),
+            Ok((
+                "quantaegis",
+                "quantaegis-python",
+                String::from("0.1.1"),
+                String::from("pkg:pypi/quantaegis@0.1.1?file_name=quantaegis-0.1.1.tar.gz"),
+            ))
+        );
+
+        assert!(release_artifact_identity("quantaegis-wasm-0.1.0.tgz", "0.1.1").is_err());
+        assert!(
+            release_artifact_identity(
+                "quantaegis-ffi-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+                "0.1.1",
+            )
+            .is_err()
+        );
+        assert!(release_artifact_identity("unexpected-0.1.1.zip", "0.1.1").is_err());
     }
 }

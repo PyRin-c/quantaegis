@@ -133,6 +133,8 @@ flowchart TB
 
 ## クイックスタート（Rust / C ABI / Python / WebAssembly）
 
+[Rust パッケージの導入](https://pyrin-c.github.io/quantaegis/ja/rust.html) · [C ABI アーカイブ](https://pyrin-c.github.io/quantaegis/ja/c.html) · [Wasm パッケージの導入](https://pyrin-c.github.io/quantaegis/ja/wasm.html)
+
 ### Rust ワークスペース & 検証ゲート
 ```bash
 cargo test --all-targets

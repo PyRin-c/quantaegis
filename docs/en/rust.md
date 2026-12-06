@@ -1,5 +1,7 @@
 # Rust crates
 
+For versions available on crates.io, add the SDK to an application with `cargo add quantaegis-sdk`.
+
 Use `quantaegis-sdk` to encrypt data for a recipient. From the repository root, run `cargo run --locked -p quantaegis-sdk --example envelope`. The example uses OS randomness for key generation and encapsulation and checks the recovered bytes before it exits.
 
 ```rust

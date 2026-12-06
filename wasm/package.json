@@ -2,7 +2,13 @@
   "name": "@quantaegis/wasm",
   "version": "0.1.0",
   "description": "QuantAegis standalone WebAssembly bindings (FIPS 202/203/204/205 + X-Wing + MLDSA65-Ed25519-SHA512) for Browsers, Node.js, Deno, Bun, and Cloudflare Workers.",
-  "repository": "https://github.com/PyRin-c/quantaegis",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PyRin-c/quantaegis.git",
+    "directory": "wasm"
+  },
+  "homepage": "https://pyrin-c.github.io/quantaegis/en/wasm.html",
+  "bugs": "https://github.com/PyRin-c/quantaegis/issues",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./quantaegis.mjs",
@@ -11,7 +17,18 @@
     ".": {
       "types": "./quantaegis.d.ts",
       "import": "./quantaegis.mjs"
-    }
+    },
+    "./quantaegis_wasm.wasm": "./quantaegis_wasm.wasm"
+  },
+  "files": [
+    "quantaegis.mjs",
+    "quantaegis.d.ts",
+    "quantaegis_wasm.wasm",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
     "test": "node --test test/quantaegis.test.mjs"

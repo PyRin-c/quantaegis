@@ -37,6 +37,8 @@ rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/PyRin-c/quantaegis"
 authors = ["PyRin"]
+homepage = "https://pyrin-c.github.io/quantaegis/"
+readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
