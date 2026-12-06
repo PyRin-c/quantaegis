@@ -47,6 +47,7 @@ typedef int32_t quantaegis_status_t;
  * [B1] Validity: a non-NULL pointer must be valid for reads (const inputs) or
  *      writes (outputs) of `len` bytes for the duration of the call, and no
  *      other thread may write an input or access an output during the call.
+ *      Output-only bytes may be uninitialized on entry.
  *      This is the only precondition the library cannot check; violating it is
  *      undefined behavior. B2-B4 are checked and reported as status codes.
  * [B2] NULL: a pointer may be NULL only where its function says "NULL allowed

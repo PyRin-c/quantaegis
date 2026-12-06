@@ -16,11 +16,25 @@
 
 保存した暗号文の移行、署名鍵の更新、PEM 公開鍵の取り込みは[SDK の使用例](sdk.md)を参照してください。
 
+## 生の鍵・署名を変換する
+
+| データ | 生のバイト列から Agile フレームへ | 生のバイト列を取り出す |
+| --- | --- | --- |
+| KEM 公開鍵 | `AgileKem.public_from_raw` | `AgileKem.public_to_raw` |
+| KEM 秘密鍵 | `AgileKem.secret_from_raw` | `AgileKem.secret_to_raw` |
+| 検証鍵 | `AgileSignature.verifying_from_raw` | `AgileSignature.verifying_to_raw` |
+| 署名鍵 | `AgileSignature.signing_from_raw` | `AgileSignature.signing_to_raw` |
+| 署名 | `AgileSignature.signature_from_raw` | `AgileSignature.signature_to_raw` |
+
+生のバイト列から変換する際は方式名を渡します。既定ポリシーは `cryptrec_category3_plus` で、禁止された方式には `PolicyViolationError` が発生します。不正な鍵には `InvalidKeyError`、不正な署名長や署名フレームには `VerificationError` が発生します。署名の変換では形式と長さを確認します。本文の認証には `AgileSignature.verify` を使います。署名鍵には各方式の API が返すバイト列を渡します。`MlDsa65Ed25519` ではそのバイト列が複合シードで、長さは `MlDsa65Ed25519.SEED_LEN` です。
+
 ## 受信時のエラーと鍵のローテーション
 
 `open` は認証タグを検証する前に、ヘッダが指定する KEM とポリシー・受信鍵を照合します。禁止された方式なら `PolicyViolationError`、許可された方式でも受信鍵の方式と異なれば `InvalidKeyError` になります。AAD の不一致やタグ検証失敗は `DecryptionError` です。`inspect` も解釈できないヘッダには `DecryptionError` を返します。外部から受け取ったパケットを拒否する処理では、アプリ側の鍵・引数を確認した上で基底例外 `QuantAegisError` を扱えます。
 
 `open_with_keyring` には新旧の方式が混在する `bytes` の鍵を渡せます。各鍵のヘッダを読み、パケットと方式が一致する鍵をすべて解析してから復号を試します。読めない鍵ヘッダや、同方式で壊れた鍵があれば `InvalidKeyError` になります。旧方式を禁止する前に保存済みデータを移行してください。署名の鍵更新には `AgileSignature.verify_with_keyring` を使えます。
+
+`Envelope.seal`、`Envelope.open`、`Envelope.open_with_keyring` の戻り値の `bytes` を Python が確保できない場合は `MemoryError` が発生します。Python の SHAKE 出力は 1 回あたり最大 16 MiB です。バインディングは Python 側へ結果をコピーした後、一時出力を消去します。
 
 ## SDK のポリシー
 

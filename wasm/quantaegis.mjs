@@ -16,6 +16,9 @@ export class QuantAegisWasmError extends Error {
   }
 }
 
+const WASM_ABI_VERSION = 1;
+const MAX_SLICE_LEN = 0x7fffffff; // Rust isize::MAX on wasm32.
+
 const STATUS_MESSAGES = new Map([
   [-1, "null pointer argument"],
   [-2, "invalid buffer length"],
@@ -78,6 +81,15 @@ export async function initQuantAegisWasm(wasmSource) {
       : await WebAssembly.instantiate(wasmSource, imports);
 
   const exp = /** @type {any} */ (result.instance.exports);
+  if (typeof exp.quantaegis_wasm_abi_version !== "function") {
+    throw new WebAssembly.LinkError("Missing QuantAegis Wasm ABI version export");
+  }
+  const abiVersion = exp.quantaegis_wasm_abi_version() >>> 0;
+  if (abiVersion !== WASM_ABI_VERSION) {
+    throw new WebAssembly.LinkError(
+      `QuantAegis Wasm ABI version ${abiVersion} is incompatible with expected version ${WASM_ABI_VERSION}`,
+    );
+  }
   memory = exp.memory;
 
   // Every exported operation below follows the same allocation discipline: all pointers start
@@ -383,36 +395,38 @@ export async function initQuantAegisWasm(wasmSource) {
   });
 
   return Object.freeze({
-    abiVersion: exp.quantaegis_wasm_abi_version() >>> 0,
+    abiVersion,
     sha3_256(data) {
       const inp = asBytes(data, "data");
       let inPtr = 0;
       let outPtr = 0;
       try {
-        inPtr = writeBytes(inp, freePublic);
+        inPtr = writeBytes(inp, freeSecret);
         outPtr = allocBytes(32);
         checkStatus(exp.quantaegis_wasm_sha3_256(inPtr, inp.length, outPtr, 32), "sha3_256");
         return readCopy(outPtr, 32);
       } finally {
-        freePublic(inPtr, inp.length);
-        freePublic(outPtr, 32);
+        freeSecret(inPtr, inp.length);
+        freeSecret(outPtr, 32);
+        scrubStack();
       }
     },
     shake256(data, outLen) {
-      if (!Number.isInteger(outLen) || outLen < 0) {
-        throw new RangeError("outLen must be a non-negative integer");
+      if (!Number.isInteger(outLen) || outLen < 0 || outLen > MAX_SLICE_LEN) {
+        throw new RangeError(`outLen must be an integer between 0 and ${MAX_SLICE_LEN}`);
       }
       const inp = asBytes(data, "data");
       let inPtr = 0;
       let outPtr = 0;
       try {
-        inPtr = writeBytes(inp, freePublic);
+        inPtr = writeBytes(inp, freeSecret);
         outPtr = allocBytes(outLen);
         checkStatus(exp.quantaegis_wasm_shake256(inPtr, inp.length, outPtr, outLen), "shake256");
         return readCopy(outPtr, outLen);
       } finally {
-        freePublic(inPtr, inp.length);
-        freePublic(outPtr, outLen);
+        freeSecret(inPtr, inp.length);
+        freeSecret(outPtr, outLen);
+        scrubStack();
       }
     },
     MlKem512: makeMlKem("quantaegis_wasm_ml_kem_512", 800, 1632, 768),

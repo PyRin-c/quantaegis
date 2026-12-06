@@ -30,30 +30,38 @@ const VERSION_V1: u8 = 0x00;
 /// DER contents of `Version` `v2` (1): `publicKey` MUST be present.
 const VERSION_V2: u8 = 0x01;
 
+/// Largest content length in the supported DER length forms (three length octets).
+const MAX_DER_CONTENT_LEN: usize = 0xFF_FFFF;
+/// Largest complete DER element, including a tag and its length field.
+pub(crate) const MAX_DER_LEN: usize = MAX_DER_CONTENT_LEN + 5;
+
 /// Length in bytes of the DER tag + definite length header for `content_len` content bytes
 /// (same length forms as [`crate::rfc9935::encode_der_tlv`]).
 #[inline]
-pub(crate) const fn der_header_len(content_len: usize) -> usize {
-    if content_len < 0x80 {
-        2
-    } else if content_len <= 0xFF {
-        3
-    } else if content_len <= 0xFFFF {
-        4
-    } else {
-        5
+pub(crate) const fn der_header_len(content_len: usize) -> Result<usize> {
+    match content_len {
+        0..=0x7F => Ok(2),
+        0x80..=0xFF => Ok(3),
+        0x100..=0xFFFF => Ok(4),
+        0x1_0000..=MAX_DER_CONTENT_LEN => Ok(5),
+        _ => Err(Error::InvalidLength {
+            expected: MAX_DER_CONTENT_LEN,
+            actual: content_len,
+        }),
     }
 }
 
 /// Length in bytes of a complete DER TLV with `content_len` content bytes.
 #[inline]
-pub(crate) const fn der_tlv_len(content_len: usize) -> usize {
-    der_header_len(content_len) + content_len
+pub(crate) fn der_tlv_len(content_len: usize) -> Result<usize> {
+    // Both operands are bounded by the supported length forms.
+    Ok(der_header_len(content_len)? + content_len)
 }
 
 /// Returns the DER tag + definite length header for `content_len` content bytes and its length.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn der_header(tag: u8, content_len: usize) -> ([u8; 5], usize) {
+pub(crate) fn der_header(tag: u8, content_len: usize) -> Result<([u8; 5], usize)> {
+    let header_len = der_header_len(content_len)?;
     let len = content_len;
     let header = if len < 0x80 {
         [tag, len as u8, 0, 0, 0]
@@ -70,14 +78,15 @@ pub(crate) fn der_header(tag: u8, content_len: usize) -> ([u8; 5], usize) {
             (len & 0xFF) as u8,
         ]
     };
-    (header, der_header_len(content_len))
+    Ok((header, header_len))
 }
 
 /// Appends the DER tag + definite length header for `content_len` content bytes to `out`.
 #[inline]
-pub(crate) fn push_der_header(out: &mut SecretVec, tag: u8, content_len: usize) {
-    let (header, header_len) = der_header(tag, content_len);
+pub(crate) fn push_der_header(out: &mut SecretVec, tag: u8, content_len: usize) -> Result<()> {
+    let (header, header_len) = der_header(tag, content_len)?;
     out.extend_from_slice(&header[..header_len]);
+    Ok(())
 }
 
 /// Encodes a `version = v1 (0)` `OneAsymmetricKey` without `attributes` or `publicKey`.
@@ -90,20 +99,22 @@ pub(crate) fn encode_v1(
     algorithm_oid: &[u8],
     private_key_len: usize,
     err: Error,
-    write_private_key: impl FnOnce(&mut SecretVec),
+    write_private_key: impl FnOnce(&mut SecretVec) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let oid_tlv_len = der_tlv_len(algorithm_oid.len());
-    let body_len = 3 + der_tlv_len(oid_tlv_len) + der_tlv_len(private_key_len);
-    let total_len = der_tlv_len(body_len);
+    let oid_tlv_len = der_tlv_len(algorithm_oid.len()).map_err(|_| err)?;
+    let alg_id_len = der_tlv_len(oid_tlv_len).map_err(|_| err)?;
+    let key_len = der_tlv_len(private_key_len).map_err(|_| err)?;
+    let body_len = 3 + alg_id_len + key_len;
+    let total_len = der_tlv_len(body_len).map_err(|_| err)?;
 
     let mut out = SecretVec::with_capacity(total_len);
-    push_der_header(&mut out, TAG_SEQUENCE, body_len);
+    push_der_header(&mut out, TAG_SEQUENCE, body_len).map_err(|_| err)?;
     out.extend_from_slice(&[TAG_INTEGER, 0x01, VERSION_V1]);
-    push_der_header(&mut out, TAG_SEQUENCE, oid_tlv_len);
-    push_der_header(&mut out, TAG_OID, algorithm_oid.len());
+    push_der_header(&mut out, TAG_SEQUENCE, oid_tlv_len).map_err(|_| err)?;
+    push_der_header(&mut out, TAG_OID, algorithm_oid.len()).map_err(|_| err)?;
     out.extend_from_slice(algorithm_oid);
-    push_der_header(&mut out, TAG_OCTET_STRING, private_key_len);
-    write_private_key(&mut out);
+    push_der_header(&mut out, TAG_OCTET_STRING, private_key_len).map_err(|_| err)?;
+    write_private_key(&mut out).map_err(|_| err)?;
 
     if out.len() != total_len {
         return Err(err);
@@ -233,15 +244,19 @@ pub(crate) mod test_util {
     use super::{TAG_PUBLIC_KEY, TAG_SEQUENCE};
     use crate::rfc9935::{TAG_INTEGER, encode_der_tlv, parse_der_tlv};
 
+    pub(crate) fn fixture_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        encode_der_tlv(tag, value).unwrap_or_else(|_| unreachable!())
+    }
+
     /// Re-encodes a `v1` DER produced by [`super::encode_v1`] with the raw `version` contents
     /// replaced and `trailing_fields` (raw DER) appended after `privateKey`.
     pub(crate) fn rebuild(v1_der: &[u8], version: &[u8], trailing_fields: &[u8]) -> Vec<u8> {
         let (_, body, _) = parse_der_tlv(v1_der).ok().unwrap_or_else(|| unreachable!());
         let (_, _, after_version) = parse_der_tlv(body).ok().unwrap_or_else(|| unreachable!());
-        let mut new_body = encode_der_tlv(TAG_INTEGER, version);
+        let mut new_body = fixture_tlv(TAG_INTEGER, version);
         new_body.extend_from_slice(after_version);
         new_body.extend_from_slice(trailing_fields);
-        encode_der_tlv(TAG_SEQUENCE, &new_body)
+        fixture_tlv(TAG_SEQUENCE, &new_body)
     }
 
     /// `publicKey [1] IMPLICIT BIT STRING` field with zero unused bits.
@@ -249,7 +264,7 @@ pub(crate) mod test_util {
         let mut bits = Vec::with_capacity(1 + public_key.len());
         bits.push(0x00);
         bits.extend_from_slice(public_key);
-        encode_der_tlv(TAG_PUBLIC_KEY, &bits)
+        fixture_tlv(TAG_PUBLIC_KEY, &bits)
     }
 
     /// Re-encodes `v1_der` as `version = v2 (1)` carrying `public_key`.
@@ -260,9 +275,9 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
+    use super::test_util::fixture_tlv;
     use super::test_util::{public_key_field, rebuild};
     use super::*;
-    use crate::rfc9935::encode_der_tlv;
 
     const ERR: Error = Error::InvalidSigningKey;
     const OID: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
@@ -273,6 +288,7 @@ mod tests {
     fn sample_v1(private_key: &[u8]) -> Vec<u8> {
         encode_v1(OID, private_key.len(), ERR, |out| {
             out.extend_from_slice(private_key);
+            Ok(())
         })
         .ok()
         .unwrap_or_else(|| unreachable!())
@@ -282,17 +298,46 @@ mod tests {
     fn der_header_matches_encode_der_tlv_for_all_length_forms() {
         for len in [0usize, 1, 0x7F, 0x80, 0xFF, 0x100, 0x1234, 0xFFFF, 0x1_0000] {
             let value = vec![0xEE; len];
-            let tlv = encode_der_tlv(0x04, &value);
-            let (header, header_len) = der_header(0x04, len);
+            let tlv = fixture_tlv(0x04, &value);
+            let (header, header_len) = der_header(0x04, len).unwrap_or_else(|_| unreachable!());
             assert_eq!(&tlv[..header_len], &header[..header_len]);
-            assert_eq!(tlv.len(), der_tlv_len(len));
+            assert_eq!(Ok(tlv.len()), der_tlv_len(len));
+            assert_eq!(parse_der_tlv(&tlv), Ok((0x04, value.as_slice(), &[][..])));
         }
+        assert_eq!(der_tlv_len(MAX_DER_CONTENT_LEN), Ok(MAX_DER_LEN));
+        assert!(der_header(0x04, MAX_DER_CONTENT_LEN + 1).is_err());
+        assert!(der_tlv_len(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_or_non_canonical_long_lengths() {
+        for invalid in [
+            &[0x04, 0x80][..],
+            &[0x04, 0x83, 0x01, 0x00][..],
+            &[0x04, 0x83, 0x01, 0x00, 0x00][..],
+            &[0x04, 0x84, 0x01, 0x00, 0x00, 0x00][..],
+        ] {
+            assert_eq!(parse_der_tlv(invalid), Err(Error::InvalidEncapsulationKey));
+        }
+        let mut overlong = vec![0x04, 0x83, 0x00, 0xFF, 0xFF];
+        overlong.resize(5 + 0xFFFF, 0);
+        assert_eq!(
+            parse_der_tlv(&overlong),
+            Err(Error::InvalidEncapsulationKey)
+        );
     }
 
     #[test]
     fn encode_v1_rejects_wrong_private_key_length() {
-        let res = encode_v1(OID, 4, ERR, |out| out.extend_from_slice(&[1, 2, 3]));
+        let res = encode_v1(OID, 4, ERR, |out| {
+            out.extend_from_slice(&[1, 2, 3]);
+            Ok(())
+        });
         assert_eq!(res.err(), Some(ERR));
+        assert_eq!(
+            encode_v1(OID, MAX_DER_CONTENT_LEN, ERR, |_| unreachable!()).err(),
+            Some(ERR)
+        );
     }
 
     #[test]
@@ -332,7 +377,7 @@ mod tests {
         pk_unused_bits[2] = 0x01;
         let mut pk_constructed = pk.clone();
         pk_constructed[0] = 0xA1;
-        let empty_bits = encode_der_tlv(TAG_PUBLIC_KEY, &[]);
+        let empty_bits = fixture_tlv(TAG_PUBLIC_KEY, &[]);
         let bad_attrs = [0xA0, 0x03, 0x04, 0x01, 0x00];
         let bad_attr_shape = [0xA0, 0x04, 0x30, 0x02, 0x05, 0x00];
 
@@ -379,13 +424,13 @@ mod tests {
     fn rejects_algorithm_parameters_and_wrong_outer_tags() {
         let v1 = sample_v1(&[0x11u8; 40]);
         // AlgorithmIdentifier with NULL parameters.
-        let mut alg = encode_der_tlv(TAG_OID, OID);
+        let mut alg = fixture_tlv(TAG_OID, OID);
         alg.extend_from_slice(&[0x05, 0x00]);
         let mut body = vec![TAG_INTEGER, 0x01, 0x00];
-        body.extend_from_slice(&encode_der_tlv(TAG_SEQUENCE, &alg));
-        body.extend_from_slice(&encode_der_tlv(TAG_OCTET_STRING, &[0x11; 40]));
+        body.extend_from_slice(&fixture_tlv(TAG_SEQUENCE, &alg));
+        body.extend_from_slice(&fixture_tlv(TAG_OCTET_STRING, &[0x11; 40]));
         assert_eq!(
-            parse(&encode_der_tlv(TAG_SEQUENCE, &body), ERR).err(),
+            parse(&fixture_tlv(TAG_SEQUENCE, &body), ERR).err(),
             Some(ERR)
         );
 

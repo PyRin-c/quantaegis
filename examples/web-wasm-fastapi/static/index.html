@@ -205,7 +205,7 @@
           <pre class="code-box" id="hygiene-output">Click the button above to scan an isolated WASM instance for selected 32-byte secret patterns.</pre>
           <ul class="boundary-list">
             <li><strong>Checked in isolated test / CI:</strong> 0 matches for selected 32-byte secret slices (not a blanket zero-residue guarantee across all runtime memory).</li>
-            <li><strong><code>v0.1.1</code> <code>qa.shake256</code> / <code>qa.sha3_256</code> limit:</strong> releases WASM buffers via <code>freePublic</code> without <code>scrubStack()</code>; short-lived Instances also do not provide deterministic explicit zeroization.</li>
+            <li><strong><code>qa.shake256</code> / <code>qa.sha3_256</code> (published <code>0.1.1</code> vs <code>main</code> checkout):</strong> published npm <code>@quantaegis/wasm@0.1.1</code> releases hash/XOF WASM buffers via <code>freePublic</code> without <code>scrubStack()</code> (short-lived Instances also do not provide deterministic explicit zeroization), whereas the current <code>main</code> checkout (<code>QUANTAEGIS_DEMO_LOCAL=1</code>) wipes SHA-3/SHAKE WASM buffers via <code>freeSecret</code> and calls <code>scrubStack()</code>.</li>
             <li><strong>JS-owned <code>Uint8Array</code> buffers:</strong> cleared via <code>finally &#123; buf.fill(0); &#125;</code> and <code>pagehide</code>.</li>
             <li><strong>Out of scope:</strong> DOM textarea strings, JS strings, WebCrypto internal <code>CryptoKey</code> storage, and Python immutable <code>bytes</code>.</li>
           </ul>

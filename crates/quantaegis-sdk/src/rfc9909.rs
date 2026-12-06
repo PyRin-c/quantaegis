@@ -74,18 +74,18 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<SignatureAlgorithm> {
 /// Encodes an SLH-DSA verifying key into RFC 9909 **SPKI DER**.
 pub fn encode_spki_der(vk: &AgileVerifyingKey) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(vk.algorithm())?;
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
+    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid)?)?;
 
     let raw = vk.raw_bytes();
     let mut bit_string_val = Vec::with_capacity(1 + raw.len());
     bit_string_val.push(0x00);
     bit_string_val.extend_from_slice(raw);
-    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val);
+    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val)?;
 
     let mut spki_body = Vec::with_capacity(alg_id.len() + bit_string.len());
     spki_body.extend_from_slice(&alg_id);
     spki_body.extend_from_slice(&bit_string);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &spki_body))
+    encode_der_tlv(TAG_SEQUENCE, &spki_body)
 }
 
 /// Decodes an RFC 9909 **SPKI DER** verifying key while enforcing `policy`.
@@ -123,6 +123,7 @@ pub fn encode_pkcs8_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
     let raw = sk.expose_raw_bytes();
     pkcs8::encode_v1(oid, raw.len(), Error::InvalidSigningKey, |out| {
         out.extend_from_slice(raw);
+        Ok(())
     })
 }
 
@@ -273,11 +274,12 @@ mod tests {
             let oid = oid_bytes_for(alg).ok().unwrap_or_else(|| unreachable!());
             let wrapped_v1 = pkcs8::encode_v1(
                 oid,
-                der_tlv_len(expected.len()),
+                der_tlv_len(expected.len()).unwrap_or_else(|_| unreachable!()),
                 Error::InvalidSigningKey,
                 |out| {
-                    push_der_header(out, TAG_OCTET_STRING, expected.len());
+                    push_der_header(out, TAG_OCTET_STRING, expected.len())?;
                     out.extend_from_slice(expected);
+                    Ok(())
                 },
             )
             .ok()

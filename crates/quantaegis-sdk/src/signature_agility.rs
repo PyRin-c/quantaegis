@@ -518,6 +518,20 @@ impl AgileSignature {
         &self.raw
     }
 
+    /// Wraps a raw signature in an agile signature with the specified algorithm.
+    ///
+    /// Checks that the byte length matches `alg`. Use [`AgileVerifyingKey::verify`] to
+    /// authenticate the signature for a message and context.
+    ///
+    /// Returns [`Error::InvalidLength`] if the length does not match the algorithm.
+    pub fn from_raw(alg: SignatureAlgorithm, raw: &[u8]) -> Result<Self> {
+        Self::check_raw_len(alg, raw.len())?;
+        Ok(Self {
+            alg,
+            raw: raw.to_vec(),
+        })
+    }
+
     /// Serializes into self-describing wire bytes.
     #[allow(clippy::cast_possible_truncation)]
     pub fn to_wire_bytes(&self) -> Vec<u8> {
@@ -533,6 +547,20 @@ impl AgileSignature {
     /// Parses a self-describing agile signature wire frame.
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self> {
         let (alg, raw) = parse_wire_frame(SIGNATURE_MAGIC, bytes, Error::InvalidSignature)?;
+        Self::from_raw(alg, raw)
+    }
+
+    /// Returns the algorithm declared by a well-formed agile signature frame.
+    ///
+    /// Checks the header and length. The returned algorithm is unauthenticated until
+    /// [`AgileVerifyingKey::verify`] succeeds.
+    pub fn wire_algorithm(bytes: &[u8]) -> Result<SignatureAlgorithm> {
+        let (alg, raw) = parse_wire_frame(SIGNATURE_MAGIC, bytes, Error::InvalidSignature)?;
+        Self::check_raw_len(alg, raw.len())?;
+        Ok(alg)
+    }
+
+    fn check_raw_len(alg: SignatureAlgorithm, actual: usize) -> Result<()> {
         let expected_len = match alg {
             SignatureAlgorithm::MlDsa44 => ml_dsa_44::SIG_LEN,
             SignatureAlgorithm::MlDsa65 => ml_dsa_65::SIG_LEN,
@@ -545,16 +573,13 @@ impl AgileSignature {
             SignatureAlgorithm::SlhDsaShake256f => slh_dsa_shake_256f::SIG_LEN,
             SignatureAlgorithm::MlDsa65Ed25519 => mldsa65_ed25519::SIG_LEN,
         };
-        if raw.len() != expected_len {
+        if actual != expected_len {
             return Err(Error::InvalidLength {
                 expected: expected_len,
-                actual: raw.len(),
+                actual,
             });
         }
-        Ok(Self {
-            alg,
-            raw: raw.to_vec(),
-        })
+        Ok(())
     }
 }
 

@@ -1,9 +1,7 @@
 //! Commercial Migration & Crypto-Agility SDK (`quantaegis-sdk`).
 //!
-//! Provides high-level, misuse-resistant APIs built atop Layer 1 (`quantaegis-core`, `quantaegis-sha3`,
-//! `quantaegis-ml-kem`) and Layer 2 (`quantaegis-hybrid`):
-//! - **Crypto-Agility** ([`algorithm`], [`agility`]): Self-describing keys and ciphertexts that
-//!   allow seamless upgrades (e.g., `ML-KEM-768` -> `X-Wing` -> `ML-KEM-1024`).
+//! - **KEM agility** ([`algorithm`], [`agility`]): Raw and self-describing key formats for
+//!   ML-KEM and X-Wing. Encapsulation returns an algorithm-specific raw ciphertext.
 //! - **Compliance Policy Enforcement** ([`policy`]): Built-in guards for **NIST IR 8547 (Post-2030)**,
 //!   **Japan CRYPTREC Category 3+**, and **Hybrid-Required** migration windows.
 //! - **Envelope Encryption** ([`envelope`]): One-shot `seal` / `open` combining PQC/Hybrid KEM +
@@ -13,7 +11,8 @@
 //!   [`rfc9909`]): DER & PEM encoding/decoding for ML-KEM, ML-DSA, and SLH-DSA
 //!   `SubjectPublicKeyInfo` (SPKI) and `PKCS#8`.
 //! - **Digital Signature Agility** ([`signature_agility`]): Self-describing `ML-DSA`, `SLH-DSA`,
-//!   and hybrid `MLDSA65-Ed25519-SHA512` keys, signatures, and zero-downtime keyrings.
+//!   and hybrid `MLDSA65-Ed25519-SHA512` keys and signatures, raw format conversion, and
+//!   zero-downtime verification with keyrings.
 
 #![forbid(unsafe_code)]
 

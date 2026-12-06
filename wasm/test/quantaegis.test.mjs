@@ -184,6 +184,56 @@ async function initWithExports(makeExports) {
   }
 }
 
+test("WASM loader rejects missing and incompatible ABI versions", async () => {
+  await assert.rejects(
+    initWithExports(() => ({})),
+    { name: "LinkError", message: /Missing QuantAegis Wasm ABI version export/ },
+  );
+  await assert.rejects(
+    initWithExports(() => ({ quantaegis_wasm_abi_version: () => 2 })),
+    { name: "LinkError", message: /ABI version 2.*expected version 1/ },
+  );
+});
+
+test("SHAKE256 validates the wasm32 slice limit before allocation or narrowing", async () => {
+  const allocs = [];
+  const { glue } = await initWithExports(() => ({
+    quantaegis_wasm_abi_version: () => 1,
+    quantaegis_wasm_alloc(len) {
+      allocs.push(len);
+      return 0;
+    },
+  }));
+  const max = 0x7fffffff;
+  for (const len of [-1, 0.5, NaN, Infinity, max + 1, 2 ** 32 + 32]) {
+    assert.throws(() => glue.shake256("abc", len), RangeError);
+  }
+  assert.deepEqual(allocs, []);
+  assert.throws(
+    () => glue.shake256("", max),
+    (err) => err instanceof QuantAegisWasmError && err.code === -99,
+  );
+  assert.deepEqual(allocs, [max]);
+});
+
+test("WASM raw hashes preserve null and oversized-length status codes", async () => {
+  const { instance: { exports: raw } } = await WebAssembly.instantiate(wasmBytes, {
+    env: { quantaegis_host_random_bytes: () => -6 },
+  });
+  const ptr = raw.quantaegis_wasm_alloc(32);
+  try {
+    const oversized = 0x80000000;
+    assert.equal(raw.quantaegis_wasm_sha3_256(ptr, 3, 0, 32), -1);
+    assert.equal(raw.quantaegis_wasm_sha3_256(ptr, 3, ptr, oversized), -2);
+    assert.equal(raw.quantaegis_wasm_sha3_256(ptr, oversized, ptr, 32), -2);
+    assert.equal(raw.quantaegis_wasm_shake256(ptr, 3, 0, 32), -1);
+    assert.equal(raw.quantaegis_wasm_shake256(ptr, 3, ptr, oversized), -2);
+    assert.equal(raw.quantaegis_wasm_shake256(ptr, oversized, ptr, 32), -2);
+  } finally {
+    raw.quantaegis_wasm_free(ptr, 32);
+  }
+});
+
 /**
  * Instantiates the real module with its allocator exports wrapped to record every allocation and
  * release. `tracker.reset(n)` makes the n-th allocation (1-based; 0 = never) return null, exactly
@@ -256,8 +306,8 @@ test("WASM glue releases every region exactly once when an allocation fails", as
 
   // [label, operation, kind of each linear-memory allocation in the order the glue makes them]
   const scenarios = [
-    ["sha3_256", (q) => q.sha3_256("abc"), [P, P]],
-    ["shake256", (q) => q.shake256("abc", 64), [P, P]],
+    ["sha3_256", (q) => q.sha3_256("abc"), [S, S]],
+    ["shake256", (q) => q.shake256("abc", 64), [S, S]],
   ];
   for (const name of ["MlKem512", "MlKem768", "MlKem1024", "XWing"]) {
     const { ek, dk } = qa[name].keygen();
@@ -335,7 +385,7 @@ test("WASM glue releases a region whose copy-in fails via the matching free path
 
   frees.length = 0;
   assert.throws(() => glue.sha3_256("abc"), RangeError);
-  assert.deepEqual(frees, [{ ptr: OUT_OF_BOUNDS, len: 3, zeroized: false }]);
+  assert.deepEqual(frees, [{ ptr: OUT_OF_BOUNDS, len: 3, zeroized: true }]);
 });
 
 test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", async (t) => {
@@ -381,10 +431,10 @@ test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", as
   const { ek, dk } = glue.MlKem512.keygen();
   assert.deepEqual(ek, new Uint8Array(glue.MlKem512.EK_LEN).fill(0xaa));
   assert.deepEqual(dk, new Uint8Array(glue.MlKem512.DK_LEN).fill(0x55));
-  // shake256 in/out, keygen ek/dk: each released at its unsigned address; only dk is secret.
+  // SHAKE input/output and the decapsulation key are wiped at their unsigned addresses.
   assert.deepEqual(
     frees,
-    allocs.map(({ ptr, len }, i) => ({ ptr, len, zeroized: i === 3 })),
+    allocs.map(({ ptr, len }, i) => ({ ptr, len, zeroized: i !== 2 })),
   );
 
   // The host CSPRNG import receives its `usize` pointer and length as signed i32 as well.
@@ -393,59 +443,69 @@ test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", as
   assert.ok(mem.subarray(rngPtr, rngPtr + 64).some((b) => b !== 0));
 });
 
-test("WASM glue leaves zero secret-key residue anywhere in linear memory (heap + shadow stack)", async () => {
-  // Instantiate a fresh WASM module so we have direct read access to its entire linear memory.
-  let rawMemory = null;
-  const origInstantiate = WebAssembly.instantiate;
-  let capturedGlue = null;
-  WebAssembly.instantiate = async (src, imports) => {
-    const res = await origInstantiate(src, imports);
-    const instance = res instanceof WebAssembly.Instance ? res : res.instance;
-    rawMemory = instance.exports.memory;
-    return res;
-  };
-  try {
-    capturedGlue = await initQuantAegisWasm(wasmBytes);
-  } finally {
-    WebAssembly.instantiate = origInstantiate;
-  }
+async function initWithMemory() {
+  let memory;
+  const { glue } = await initWithExports(async (imports, instantiate) => {
+    const { instance } = await instantiate.call(WebAssembly, wasmBytes, imports);
+    memory = instance.exports.memory;
+    return instance.exports;
+  });
+  return { glue, memory };
+}
 
-  function countSliceInLinearMemory(needle) {
-    const mem = new Uint8Array(rawMemory.buffer);
-    let count = 0;
-    outer: for (let i = 0; i <= mem.length - needle.length; i++) {
-      for (let j = 0; j < needle.length; j++) {
-        if (mem[i + j] !== needle[j]) continue outer;
-      }
-      count++;
+function countSliceInLinearMemory(memory, needle) {
+  const mem = new Uint8Array(memory.buffer);
+  let count = 0;
+  outer: for (let i = 0; i <= mem.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (mem[i + j] !== needle[j]) continue outer;
     }
-    return count;
+    count++;
   }
+  return count;
+}
+
+test("WASM SHA-3 and SHAKE leave no input or output residue in linear memory", async () => {
+  const input = Uint8Array.from({ length: 32 }, (_, i) => i + 0x90);
+  for (const name of ["sha3_256", "shake256"]) {
+    const { glue, memory } = await initWithMemory();
+    const output = name === "sha3_256" ? glue.sha3_256(input) : glue.shake256(input, 96);
+    assert.equal(countSliceInLinearMemory(memory, input), 0, name + " input residue");
+    for (let offset = 0; offset < output.length; offset += 32) {
+      const block = output.subarray(offset, offset + 32);
+      assert.equal(countSliceInLinearMemory(memory, block), 0, name + " output residue");
+    }
+  }
+});
+
+test("WASM glue leaves zero secret-key residue anywhere in linear memory (heap + shadow stack)", async () => {
+  const { glue: capturedGlue, memory } = await initWithMemory();
+  const count = (needle) => countSliceInLinearMemory(memory, needle);
 
   // ML-KEM-768 keygen + encaps + decaps
   const kem = capturedGlue.MlKem768.keygen();
   const kemEnc = capturedGlue.MlKem768.encaps(kem.ek);
   const kemSs = capturedGlue.MlKem768.decaps(kem.dk, kemEnc.ct);
-  assert.equal(countSliceInLinearMemory(kem.dk.subarray(0, 32)), 0, "ML-KEM-768 s_hat leaked in WASM linear memory");
-  assert.equal(countSliceInLinearMemory(kem.dk.subarray(2368, 2400)), 0, "ML-KEM-768 z leaked in WASM linear memory");
-  assert.equal(countSliceInLinearMemory(kemSs), 0, "ML-KEM-768 shared secret leaked in WASM linear memory");
+  assert.equal(count(kem.dk.subarray(0, 32)), 0, "ML-KEM-768 s_hat leaked in WASM linear memory");
+  assert.equal(count(kem.dk.subarray(2368, 2400)), 0, "ML-KEM-768 z leaked in WASM linear memory");
+  assert.equal(count(kemSs), 0, "ML-KEM-768 shared secret leaked in WASM linear memory");
 
   // X-Wing keygen + encaps + decaps
   const xw = capturedGlue.XWing.keygen();
   const xwEnc = capturedGlue.XWing.encaps(xw.ek);
   const xwSs = capturedGlue.XWing.decaps(xw.dk, xwEnc.ct);
-  assert.equal(countSliceInLinearMemory(xw.dk), 0, "X-Wing dk leaked in WASM linear memory");
-  assert.equal(countSliceInLinearMemory(xwSs), 0, "X-Wing shared secret leaked in WASM linear memory");
+  assert.equal(count(xw.dk), 0, "X-Wing dk leaked in WASM linear memory");
+  assert.equal(count(xwSs), 0, "X-Wing shared secret leaked in WASM linear memory");
 
   // ML-DSA-87 (deepest shadow-stack frame: ~80.6 KiB) keygen + sign
   const dsa87 = capturedGlue.MlDsa87.keygen();
   capturedGlue.MlDsa87.sign(dsa87.sk, "zero-residue-test-payload", "ctx");
-  assert.equal(countSliceInLinearMemory(dsa87.sk.subarray(32, 64)), 0, "ML-DSA-87 secret K leaked in WASM linear memory");
-  assert.equal(countSliceInLinearMemory(dsa87.sk.subarray(128, 160)), 0, "ML-DSA-87 s1 leaked in WASM linear memory");
+  assert.equal(count(dsa87.sk.subarray(32, 64)), 0, "ML-DSA-87 secret K leaked in WASM linear memory");
+  assert.equal(count(dsa87.sk.subarray(128, 160)), 0, "ML-DSA-87 s1 leaked in WASM linear memory");
 
   // Composite MLDSA65-Ed25519 keygen + sign
   const comp = capturedGlue.MlDsa65Ed25519.keygen();
   capturedGlue.MlDsa65Ed25519.sign(comp.sk, "zero-residue-composite", "ctx");
-  assert.equal(countSliceInLinearMemory(comp.sk.subarray(0, 32)), 0, "Composite ML-DSA seed leaked in WASM linear memory");
-  assert.equal(countSliceInLinearMemory(comp.sk.subarray(32, 64)), 0, "Composite Ed25519 seed leaked in WASM linear memory");
+  assert.equal(count(comp.sk.subarray(0, 32)), 0, "Composite ML-DSA seed leaked in WASM linear memory");
+  assert.equal(count(comp.sk.subarray(32, 64)), 0, "Composite Ed25519 seed leaked in WASM linear memory");
 });

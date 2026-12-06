@@ -194,7 +194,7 @@ pub unsafe extern "C" fn quantaegis_wasm_zeroize_free(ptr: *mut u8, len: usize) 
 }
 
 /// Overwrites `depth * 16 KiB` of unused shadow stack below the current WASM stack frame
-/// using DSE-resistant volatile writes (`Zeroize`), clearing transient secret copies left
+/// using `Zeroize`, clearing transient secret copies left
 /// by earlier Rust/LLVM stack frames in linear memory.
 ///
 /// The post-recursion zeroize prevents tail-call optimization so all `depth` stack frames are
@@ -233,20 +233,22 @@ pub unsafe extern "C" fn quantaegis_wasm_sha3_256(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {
-    if out.is_null() || out_len != 32 {
+    if out.is_null() {
+        return -1;
+    }
+    if out_len != 32 {
         return -2;
     }
     let mut digest = {
-        let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
-            return -1;
+        let inp = match unsafe { in_slice(input, input_len, true) } {
+            Ok(inp) => inp,
+            Err(status) => return status,
         };
         Sha3_256::digest(inp)
     };
     // The input reference is dead here, so the output reference may overlap `input`.
-    let Ok(dst) = (unsafe { exact_out::<32>(out, out_len) }) else {
-        return -2;
-    };
-    *dst = digest;
+    // SAFETY: The caller supplies writable storage, with null and length checked above.
+    unsafe { out.cast::<[u8; 32]>().write(digest) };
     digest.zeroize();
     0
 }
@@ -262,20 +264,25 @@ pub unsafe extern "C" fn quantaegis_wasm_shake256(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {
-    if (out.is_null() && out_len != 0) || out_len > MAX_SLICE_LEN {
+    if out.is_null() && out_len != 0 {
         return -1;
     }
+    if out_len > MAX_SLICE_LEN {
+        return -2;
+    }
     let mut reader = {
-        let Ok(inp) = (unsafe { in_slice(input, input_len, true) }) else {
-            return -1;
+        let inp = match unsafe { in_slice(input, input_len, true) } {
+            Ok(inp) => inp,
+            Err(status) => return status,
         };
         let mut hasher = Shake256::new();
         hasher.update(inp);
         hasher.finalize_xof()
     };
     // The input reference is dead here, so the output reference may overlap `input`.
-    let Ok(dst) = (unsafe { out_slice(out, out_len, true) }) else {
-        return -1;
+    let dst = match unsafe { out_slice(out, out_len, true) } {
+        Ok(dst) => dst,
+        Err(status) => return status,
     };
     reader.squeeze(dst);
     0
@@ -1260,10 +1267,10 @@ mod tests {
             assert_eq!(inplace, expected_xof);
 
             // Null required output, wrong fixed length, and oversized lengths are rejected before
-            // constructing slices (preserving ABI v1 status codes).
+            // constructing slices, with the same status codes as the C ABI.
             assert_eq!(
                 quantaegis_wasm_sha3_256(msg.as_ptr(), msg.len(), ptr::null_mut(), 32),
-                -2
+                -1
             );
             assert_eq!(
                 quantaegis_wasm_sha3_256(msg.as_ptr(), msg.len(), digest.as_mut_ptr(), 16),
@@ -1271,7 +1278,15 @@ mod tests {
             );
             assert_eq!(
                 quantaegis_wasm_sha3_256(msg.as_ptr(), MAX_SLICE_LEN + 1, digest.as_mut_ptr(), 32),
+                -2
+            );
+            assert_eq!(
+                quantaegis_wasm_sha3_256(ptr::null(), 1, digest.as_mut_ptr(), 32),
                 -1
+            );
+            assert_eq!(
+                quantaegis_wasm_shake256(msg.as_ptr(), MAX_SLICE_LEN + 1, xof.as_mut_ptr(), 64),
+                -2
             );
             assert_eq!(
                 quantaegis_wasm_shake256(
@@ -1280,7 +1295,7 @@ mod tests {
                     xof.as_mut_ptr(),
                     MAX_SLICE_LEN + 1
                 ),
-                -1
+                -2
             );
             assert_eq!(
                 quantaegis_wasm_shake256(ptr::null(), 1, xof.as_mut_ptr(), xof.len()),

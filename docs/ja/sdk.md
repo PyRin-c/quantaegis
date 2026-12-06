@@ -77,6 +77,6 @@ python docs/examples/import_recipient_key.py
 {{#include ../examples/import_recipient_key.py}}
 ```
 
-この例は公開鍵を交換する手順です。秘密鍵の移行や、ML-DSA・SLH-DSA のコーデックを選ぶときは、[対応方式と鍵形式の注意点](api.md)を確認してください。
+標準コーデックに渡す生の公開鍵は `AgileKem.public_to_raw` で取り出せます。Rust は `AgileSignature::from_raw` で生の署名を格納し、`raw_bytes` で取り出せます。変換した署名の認証には検証鍵を使います。DER 鍵コーデックは長さフィールドを最大 3 オクテットまで扱います。PEM の読み取りも、復号した DER に同じ上限を適用します。[Python の変換一覧](python.md#生の鍵署名を変換する) · [対応方式と鍵形式](api.md)
 
 この版は 1.0 未満の評価版です。公開 API の成熟度、独立監査、検証の範囲は[セキュリティ方針](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status)で確認できます。

@@ -1,4 +1,4 @@
-//! One-shot misuse-resistant Envelope Encryption (`KEM + SHAKE256 KDF + 256-bit AEAD`).
+//! One-shot envelope encryption (`KEM + SHAKE256 KDF + 256-bit AEAD`).
 //!
 //! # Wire Format (`v1`)
 //! ```text
@@ -15,10 +15,10 @@
 //! - All transient shared secrets and AEAD keys are zeroized immediately after use.
 //! - Supports zero-downtime migration via [`Envelope::open_with_keyring`].
 
+use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
-use quantaegis_core::{Error, Result, Zeroize};
+use chacha20poly1305::ChaCha20Poly1305;
+use quantaegis_core::{Error, Result, SecretBytes};
 use quantaegis_sha3::Shake256;
 
 use crate::agility::{AgilePublicKey, AgileSecretKey};
@@ -45,17 +45,17 @@ pub struct EnvelopeHeader {
 fn derive_aead_key_and_nonce(
     header_bytes: &[u8],
     shared_secret: &[u8; 32],
-) -> ([u8; 32], [u8; 12]) {
+) -> (SecretBytes<32>, SecretBytes<12>) {
     let mut xof = Shake256::new();
     xof.update(KDF_DOMAIN);
     xof.update(header_bytes);
     xof.update(shared_secret);
     let mut reader = xof.finalize_xof();
 
-    let mut key = [0u8; 32];
-    let mut nonce = [0u8; 12];
-    reader.squeeze(&mut key);
-    reader.squeeze(&mut nonce);
+    let mut key = SecretBytes::new([0; 32]);
+    let mut nonce = SecretBytes::new([0; 12]);
+    reader.squeeze(key.expose_secret_mut());
+    reader.squeeze(nonce.expose_secret_mut());
     (key, nonce)
 }
 
@@ -97,8 +97,9 @@ impl Envelope {
         header.extend_from_slice(&ct_len_u16.to_be_bytes());
         header.extend_from_slice(&kem_ct);
 
-        let (mut key, mut nonce) = derive_aead_key_and_nonce(&header, ss.expose_secret());
         let bound_aad = build_bound_aad(&header, associated_data);
+        let (key, nonce) = derive_aead_key_and_nonce(&header, ss.expose_secret());
+        drop(ss);
         let payload = Payload {
             msg: plaintext,
             aad: &bound_aad,
@@ -106,25 +107,20 @@ impl Envelope {
 
         let aead_ct = match aead {
             AeadAlgorithm::Aes256Gcm => {
-                let cipher =
-                    Aes256Gcm::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
-                let aes_nonce = AesNonce::from(nonce);
+                let cipher = Aes256Gcm::new(key.expose_secret().into());
                 cipher
-                    .encrypt(&aes_nonce, payload)
+                    .encrypt(nonce.expose_secret().into(), payload)
                     .map_err(|_| Error::InvalidCiphertext)?
             }
             AeadAlgorithm::ChaCha20Poly1305 => {
-                let cipher =
-                    ChaCha20Poly1305::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
-                let chacha_nonce = ChaChaNonce::from(nonce);
+                let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
                 cipher
-                    .encrypt(&chacha_nonce, payload)
+                    .encrypt(nonce.expose_secret().into(), payload)
                     .map_err(|_| Error::InvalidCiphertext)?
             }
         };
 
-        key.zeroize();
-        nonce.zeroize();
+        drop((key, nonce));
 
         let mut out = header;
         out.extend_from_slice(&aead_ct);
@@ -149,36 +145,25 @@ impl Envelope {
         let aead_ct = &envelope[header_end..];
 
         let ss = recipient_secret.decaps(policy, kem_ct)?;
-        let (mut key, mut nonce) = derive_aead_key_and_nonce(header_bytes, ss.expose_secret());
         let bound_aad = build_bound_aad(header_bytes, aad);
+        let (key, nonce) = derive_aead_key_and_nonce(header_bytes, ss.expose_secret());
+        drop(ss);
         let payload = Payload {
             msg: aead_ct,
             aad: &bound_aad,
         };
 
-        let plaintext_res = match hdr.aead {
+        match hdr.aead {
             AeadAlgorithm::Aes256Gcm => {
-                let cipher =
-                    Aes256Gcm::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
-                let aes_nonce = AesNonce::from(nonce);
-                cipher
-                    .decrypt(&aes_nonce, payload)
-                    .map_err(|_| Error::InvalidCiphertext)
+                let cipher = Aes256Gcm::new(key.expose_secret().into());
+                cipher.decrypt(nonce.expose_secret().into(), payload)
             }
             AeadAlgorithm::ChaCha20Poly1305 => {
-                let cipher =
-                    ChaCha20Poly1305::new_from_slice(&key).map_err(|_| Error::InvalidCiphertext)?;
-                let chacha_nonce = ChaChaNonce::from(nonce);
-                cipher
-                    .decrypt(&chacha_nonce, payload)
-                    .map_err(|_| Error::InvalidCiphertext)
+                let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
+                cipher.decrypt(nonce.expose_secret().into(), payload)
             }
-        };
-
-        key.zeroize();
-        nonce.zeroize();
-
-        plaintext_res
+        }
+        .map_err(|_| Error::InvalidCiphertext)
     }
 
     /// Attempts decryption across a keyring of active/previous keys for zero-downtime key rotation

@@ -110,7 +110,9 @@ QUANTAEGIS_DEMO_LOCAL=1 python app.py
 ## メモリ衛生（誠実な適用範囲）
 
 - **WASM の KEM / 署名エクスポート**: `@quantaegis/wasm` は秘密領域を `quantaegis_wasm_zeroize_free` で消去し、128 KiB のシャドウスタックを `quantaegis_wasm_scrub_stack` で消去します。隔離テスト（`wasm/test/quantaegis.test.mjs` および `WebAssembly.instantiate` のモンキーパッチを使わない UI の独立プローブ）では **指定 32 B パターンの検出数 0** を確認しています（ブラウザ・OS メモリ全体での完全無残留を保証するものではありません）。
-- **`v0.1.1` の `qa.shake256` / `qa.sha3_256` 制約**: `v0.1.1` では `qa.shake256` と `qa.sha3_256` が `freePublic` で解放され `scrubStack()` を呼びません。そのため `static/qaen.mjs` の KDF 経路では WASM 線形メモリ内のエフェメラル中間値が明示消去されません（短命 `WebAssembly.Instance` も決定的な明示消去を提供しません）。長期秘密鍵（`dk`, `sk`）は `qa.shake256` に渡しません。
+- **`qa.shake256` / `qa.sha3_256` の挙動（公開済み `0.1.1` と現行 `main` チェックアウトの違い）**:
+  - **公開済み npm `@quantaegis/wasm@0.1.1`（既定モード）**: `qa.shake256` と `qa.sha3_256` は WASM バッファを `freePublic` で解放し `scrubStack()` を呼び出しません。そのため公開 `0.1.1` 使用時は、`static/qaen.mjs` の KDF 経路にある WASM 線形メモリ内エフェメラル中間値は明示消去されません（短命 `WebAssembly.Instance` も決定的な明示消去を提供しません）。長期秘密鍵（`dk`, `sk`）は `qa.shake256` に渡しません。
+  - **現行 `main` / 未公開チェックアウト（`QUANTAEGIS_DEMO_LOCAL=1`）**: `wasm/quantaegis.mjs` が SHA-3 / SHAKE の WASM 入出力バッファも `freeSecret`（`quantaegis_wasm_zeroize_free`）で消去し、終了時に `scrubStack()` を実行します。
 - **JS 所有バッファ**: `sharedSecret`・`kdfInput`・`derived`・`key`・`nonce`・`plaintextBytes`・エフェメラル `clientSk` は `finally { buf.fill(0); }` および `pagehide` で消去します。
 - **範囲外**: DOM `<textarea>` 文字列、不変 JS 文字列、WebCrypto 内部の `CryptoKey` 記憶領域、および Python の不変 `bytes`（`dk`, `sk`, 復号平文）はアプリコードからゼロ化できません。
 

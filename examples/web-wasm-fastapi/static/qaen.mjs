@@ -13,13 +13,14 @@
  * Bound AAD:
  *   header || u64_be(caller_aad.length) || caller_aad
  *
- * Memory hygiene note (`@quantaegis/wasm@0.1.1`):
+ * Memory hygiene note (published `@quantaegis/wasm@0.1.1` vs current `main` checkout):
  *   - KEM encapsulation/decapsulation zeroizes secret WASM heap allocations and scrubs
  *     the 128 KiB WASM shadow stack.
- *   - `qa.shake256()` in v0.1.1 releases its input/output WASM buffers via `freePublic`
- *     without calling `scrubStack()`. Therefore KDF intermediates inside WASM linear memory
- *     are NOT explicitly zeroized by `qa.shake256` in v0.1.1 (a short-lived Instance also
- *     does not provide deterministic explicit zeroization).
+ *   - Published npm `@quantaegis/wasm@0.1.1` releases `qa.shake256()` / `qa.sha3_256()`
+ *     WASM buffers via `freePublic` without calling `scrubStack()` (a short-lived
+ *     Instance also does not provide deterministic explicit zeroization). In the current
+ *     `main` checkout (`QUANTAEGIS_DEMO_LOCAL=1`), `wasm/quantaegis.mjs` wipes SHA-3 and
+ *     SHAKE WASM input/output buffers via `freeSecret` and calls `scrubStack()`.
  *   - All JS-owned secret Uint8Array buffers (`sharedSecret`, `kdfInput`, `derived`, `key`,
  *     `nonce`) are overwritten with `.fill(0)` in `finally` blocks. WebCrypto internal
  *     `CryptoKey` backing storage and JS/DOM strings are outside JS zeroization scope.
@@ -104,8 +105,9 @@ export function deriveAeadKeyAndNonce(qa, headerBytes, sharedSecret) {
     kdfInput.set(KDF_DOMAIN, 0);
     kdfInput.set(headerBytes, KDF_DOMAIN.length);
     kdfInput.set(sharedSecret, KDF_DOMAIN.length + headerBytes.length);
-    // Note: in @quantaegis/wasm@0.1.1, qa.shake256() releases linear-memory allocations via
-    // freePublic without scrubStack(). Only JS-owned buffers are wiped below.
+    // Note: published npm `@quantaegis/wasm@0.1.1` releases `qa.shake256()` WASM buffers via
+    // `freePublic` without `scrubStack()`, while the current `main` checkout (`QUANTAEGIS_DEMO_LOCAL=1`)
+    // wipes them via `freeSecret` + `scrubStack()`. JS-owned buffers are always wiped below.
     derived = qa.shake256(kdfInput, 44);
     const key = derived.slice(0, 32);
     const nonce = derived.slice(32, 44);

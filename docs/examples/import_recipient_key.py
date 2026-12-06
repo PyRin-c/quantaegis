@@ -13,6 +13,7 @@ recipient_pem = ml_kem_public_to_spki_pem("ml-kem-768", raw_public)
 # The sender loads a trusted copy of the PEM and adapts the key for Envelope.
 algorithm, raw_public = ml_kem_public_from_spki_pem(recipient_pem)
 recipient = AgileKem.public_from_raw(algorithm, raw_public)
+assert AgileKem.public_to_raw(recipient) == raw_public
 packet = Envelope.seal(recipient, b"ship on Friday", aad=b"order=42")
 
 # The recipient adapts the private key locally and recovers the message.

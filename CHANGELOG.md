@@ -13,7 +13,20 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ### Added
 
+- Python raw import and export for Agile signature keys and signatures, raw KEM key export, and `MlDsa65Ed25519.SEED_LEN`. The Rust SDK adds `AgileSignature::from_raw` and `AgileSignature::wire_algorithm`.
 - Zero-bundler Browser WebAssembly (`@quantaegis/wasm`) <-> Python FastAPI (`quantaegis`) mini-app demo in `examples/web-wasm-fastapi/` demonstrating `QAEN` v1 hybrid encryption (`X-Wing` / `ML-KEM-768` + WebCrypto `AES-256-GCM`), u32-BE length-prefixed `MLDSA65-Ed25519-SHA512` signatures, live `SecurityPolicy` cutover (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`), strict CSP/Same-Origin/admin guards, isolated 32-byte WASM linear-memory pattern probing, automated Python + Node.js E2E CI smoke tests, and a dedicated `.github/ISSUE_TEMPLATE/demo_feedback.yml` issue template.
+
+### Changed
+
+- SDK policies explicitly enumerate the algorithms they admit. Existing policy decisions, defaults and wire IDs are preserved.
+- Documented the compatibility rules for X-Wing draft-11 wire ID `0x0201` and the published C ABI.
+
+### Fixed
+
+- C ABI v1 writes to caller-owned output buffers without assuming initialization. Regression tests cover write-only output, overlapping hash input and output, and zeroization after a failed call.
+- Wasm validates the module ABI at initialization and checks SHAKE256 lengths before allocating. The raw hash exports distinguish null pointers from invalid lengths, and the ESM wrapper wipes SHA-3 and SHAKE input and output buffers and scrubs the shadow stack.
+- Envelope key and nonce intermediates use drop guards. Python wipes temporary SHAKE output and reports `MemoryError` when allocating result bytes for envelope seal or open fails.
+- DER reads and writes use the same canonical length forms through three length octets. PEM decoding bounds its allocations by that DER limit while accepting the existing whitespace rules.
 
 ---
 
