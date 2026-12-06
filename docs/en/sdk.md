@@ -77,6 +77,6 @@ python docs/examples/import_recipient_key.py
 {{#include ../examples/import_recipient_key.py}}
 ```
 
-This example exchanges a public key. For private-key migration and the ML-DSA and SLH-DSA codecs, see [supported algorithms and key formats](api.md).
+Use `AgileKem.public_to_raw` to recover the raw public key when passing it to a standard codec. In Rust, `AgileSignature::from_raw` wraps a raw signature and `raw_bytes` exports its payload. Use the verifying key to authenticate the signature after conversion. The DER key codecs accept canonical lengths through three length octets. PEM readers apply the same size bound to the decoded DER. [Python conversion table](python.md#convert-raw-keys-and-signatures) · [Supported algorithms and key formats](api.md)
 
 This version is a pre-1.0 evaluation release. See the [security policy](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) for API maturity, independent audit status, and verification coverage.

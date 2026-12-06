@@ -68,18 +68,18 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<SignatureAlgorithm> {
 /// Encodes an ML-DSA verifying key into RFC 9881 **SPKI DER** (`SubjectPublicKeyInfo`).
 pub fn encode_spki_der(vk: &AgileVerifyingKey) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(vk.algorithm())?;
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
+    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid)?)?;
 
     let raw = vk.raw_bytes();
     let mut bit_string_val = Vec::with_capacity(1 + raw.len());
     bit_string_val.push(0x00); // 0 unused bits
     bit_string_val.extend_from_slice(raw);
-    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val);
+    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val)?;
 
     let mut spki_body = Vec::with_capacity(alg_id.len() + bit_string.len());
     spki_body.extend_from_slice(&alg_id);
     spki_body.extend_from_slice(&bit_string);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &spki_body))
+    encode_der_tlv(TAG_SEQUENCE, &spki_body)
 }
 
 /// Decodes an RFC 9881 **SPKI DER** verifying key while enforcing `policy`.
@@ -118,11 +118,12 @@ pub fn encode_pkcs8_seed_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result
     let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidSigningKey)?;
     pkcs8::encode_v1(
         oid,
-        der_tlv_len(seed.len()),
+        der_tlv_len(seed.len())?,
         Error::InvalidSigningKey,
         |out| {
-            push_der_header(out, TAG_CONTEXT_0_PRIMITIVE, seed.len());
+            push_der_header(out, TAG_CONTEXT_0_PRIMITIVE, seed.len())?;
             out.extend_from_slice(seed);
+            Ok(())
         },
     )
 }
@@ -135,11 +136,12 @@ pub fn encode_pkcs8_expanded_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
     let expanded = sk.expose_raw_bytes();
     pkcs8::encode_v1(
         oid,
-        der_tlv_len(expanded.len()),
+        der_tlv_len(expanded.len())?,
         Error::InvalidSigningKey,
         |out| {
-            push_der_header(out, TAG_OCTET_STRING, expanded.len());
+            push_der_header(out, TAG_OCTET_STRING, expanded.len())?;
             out.extend_from_slice(expanded);
+            Ok(())
         },
     )
 }
@@ -151,17 +153,18 @@ pub fn encode_pkcs8_expanded_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
 pub fn encode_pkcs8_both_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidSigningKey)?;
     with_keypair_from_seed(alg, seed, |_, expanded| {
-        let both_len = der_tlv_len(seed.len()) + der_tlv_len(expanded.len());
+        let both_len = der_tlv_len(seed.len())? + der_tlv_len(expanded.len())?;
         pkcs8::encode_v1(
             oid,
-            der_tlv_len(both_len),
+            der_tlv_len(both_len)?,
             Error::InvalidSigningKey,
             |out| {
-                push_der_header(out, TAG_SEQUENCE, both_len);
-                push_der_header(out, TAG_OCTET_STRING, seed.len());
+                push_der_header(out, TAG_SEQUENCE, both_len)?;
+                push_der_header(out, TAG_OCTET_STRING, seed.len())?;
                 out.extend_from_slice(seed);
-                push_der_header(out, TAG_OCTET_STRING, expanded.len());
+                push_der_header(out, TAG_OCTET_STRING, expanded.len())?;
                 out.extend_from_slice(expanded);
+                Ok(())
             },
         )
     })

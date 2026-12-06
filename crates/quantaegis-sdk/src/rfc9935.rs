@@ -25,7 +25,9 @@ use quantaegis_ml_kem::{ml_kem_512, ml_kem_768, ml_kem_1024};
 
 use crate::agility::{AgilePublicKey, AgileSecretKey};
 use crate::algorithm::KemAlgorithm;
-use crate::codec::pkcs8::{self, der_header, der_tlv_len, push_der_header};
+use crate::codec::pkcs8::{
+    self, MAX_DER_LEN, der_header, der_header_len, der_tlv_len, push_der_header,
+};
 use crate::codec::{SecretVec, base64};
 use crate::policy::SecurityPolicy;
 
@@ -66,12 +68,12 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<KemAlgorithm> {
 
 /// Encodes a DER TLV for **public** data (secret encoders write into a
 /// [`SecretVec`] via [`crate::codec::pkcs8`] instead).
-pub(crate) fn encode_der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    let (header, header_len) = der_header(tag, value.len());
+pub(crate) fn encode_der_tlv(tag: u8, value: &[u8]) -> Result<Vec<u8>> {
+    let (header, header_len) = der_header(tag, value.len())?;
     let mut out = Vec::with_capacity(header_len + value.len());
     out.extend_from_slice(&header[..header_len]);
     out.extend_from_slice(value);
-    out
+    Ok(out)
 }
 
 /// Strictly parses a canonical DER TLV element, returning `(tag, value, rest)`.
@@ -81,28 +83,22 @@ pub(crate) fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     }
     let tag = input[0];
     let first_len = input[1];
-    let (len, header_len) = if first_len < 0x80 {
-        (usize::from(first_len), 2usize)
-    } else if first_len == 0x81 {
-        if input.len() < 3 {
-            return Err(Error::InvalidEncapsulationKey);
+    let (len, header_len) = match first_len {
+        0..=0x7F => (usize::from(first_len), 2),
+        0x81..=0x83 => {
+            let header_len = 2 + usize::from(first_len & 0x7F);
+            let len_bytes = input
+                .get(2..header_len)
+                .ok_or(Error::InvalidEncapsulationKey)?;
+            let len = len_bytes
+                .iter()
+                .fold(0usize, |len, &byte| (len << 8) | usize::from(byte));
+            if der_header_len(len) != Ok(header_len) {
+                return Err(Error::InvalidEncapsulationKey); // non-canonical DER
+            }
+            (len, header_len)
         }
-        let l = usize::from(input[2]);
-        if l < 0x80 {
-            return Err(Error::InvalidEncapsulationKey); // non-canonical DER
-        }
-        (l, 3usize)
-    } else if first_len == 0x82 {
-        if input.len() < 4 {
-            return Err(Error::InvalidEncapsulationKey);
-        }
-        let l = usize::from(u16::from_be_bytes([input[2], input[3]]));
-        if l <= 0xFF {
-            return Err(Error::InvalidEncapsulationKey); // non-canonical DER
-        }
-        (l, 4usize)
-    } else {
-        return Err(Error::InvalidEncapsulationKey);
+        _ => return Err(Error::InvalidEncapsulationKey),
     };
 
     let end = header_len
@@ -117,18 +113,18 @@ pub(crate) fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
 /// Encodes an ML-KEM public key into RFC 9935 **SPKI DER** (`SubjectPublicKeyInfo`).
 pub fn encode_spki_der(pk: &AgilePublicKey) -> Result<Vec<u8>> {
     let oid = oid_bytes_for(pk.algorithm())?;
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid));
+    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid)?)?;
 
     let raw = pk.raw_bytes();
     let mut bit_string_val = Vec::with_capacity(1 + raw.len());
     bit_string_val.push(0x00); // 0 unused bits
     bit_string_val.extend_from_slice(raw);
-    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val);
+    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val)?;
 
     let mut spki_body = Vec::with_capacity(alg_id.len() + bit_string.len());
     spki_body.extend_from_slice(&alg_id);
     spki_body.extend_from_slice(&bit_string);
-    Ok(encode_der_tlv(TAG_SEQUENCE, &spki_body))
+    encode_der_tlv(TAG_SEQUENCE, &spki_body)
 }
 
 /// Decodes an RFC 9935 **SPKI DER** public key, enforcing `policy` and FIPS 203 Section 7.2 checks.
@@ -164,11 +160,12 @@ pub fn encode_pkcs8_seed_der(alg: KemAlgorithm, seed: &[u8; 64]) -> Result<Vec<u
     let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidDecapsulationKey)?;
     pkcs8::encode_v1(
         oid,
-        der_tlv_len(seed.len()),
+        der_tlv_len(seed.len())?,
         Error::InvalidDecapsulationKey,
         |out| {
-            push_der_header(out, TAG_CONTEXT_0_PRIMITIVE, seed.len());
+            push_der_header(out, TAG_CONTEXT_0_PRIMITIVE, seed.len())?;
             out.extend_from_slice(seed);
+            Ok(())
         },
     )
 }
@@ -181,11 +178,12 @@ pub fn encode_pkcs8_expanded_der(sk: &AgileSecretKey) -> Result<Vec<u8>> {
     let dk = sk.expose_raw_bytes();
     pkcs8::encode_v1(
         oid,
-        der_tlv_len(dk.len()),
+        der_tlv_len(dk.len())?,
         Error::InvalidDecapsulationKey,
         |out| {
-            push_der_header(out, TAG_OCTET_STRING, dk.len());
+            push_der_header(out, TAG_OCTET_STRING, dk.len())?;
             out.extend_from_slice(dk);
+            Ok(())
         },
     )
 }
@@ -336,6 +334,9 @@ pub(crate) fn encode_pem(label: &str, der: &[u8]) -> Result<String> {
     const END: &[u8] = b"-----END ";
     const DASHES_NL: &[u8] = b"-----\n";
 
+    if der.len() > MAX_DER_LEN {
+        return Err(Error::InvalidEncapsulationKey);
+    }
     let b64_len = base64::encoded_len(der.len());
     let total_len = BEGIN.len()
         + END.len()
@@ -414,9 +415,8 @@ fn find_boundary(text: &[u8], boundary: &[u8]) -> Option<usize> {
 ///   `-----END ...` over the body is deliberately avoided: its skip distances depend on whether
 ///   body characters such as `E`, `N` or `D` occur in the needle.
 /// - Whitespace may appear anywhere in the body, as before. It is classified with
-///   constant-time comparisons and removed by storing every byte at a cursor that only
-///   advances on non-whitespace. The store addresses therefore depend only on where the
-///   whitespace is.
+///   constant-time comparisons. The non-whitespace count bounds the allocation, and a second
+///   pass stores every byte at a cursor that only advances on non-whitespace.
 /// - The remaining characters go to the constant-time strict decoder in
 ///   [`crate::codec::base64`]. It accumulates errors instead of returning early and rejects
 ///   invalid characters, malformed padding and non-canonical trailing bits.
@@ -437,18 +437,22 @@ pub(crate) fn decode_pem(expected_label: &str, pem: &str) -> Result<SecretVec> {
     }
     let body = &after_begin[..body_len];
 
-    let mut clean = SecretVec::zeroed(body.len());
-    let mut kept = 0usize;
-    for &c in body {
-        // `kept` never exceeds the index of `c`, so this store is always in bounds.
-        clean[kept] = c;
-        kept += usize::from(1 - is_pem_whitespace(c));
-    }
-    clean.truncate(kept);
-    if clean.is_empty() {
+    let kept = body
+        .iter()
+        .map(|&c| usize::from(1 - is_pem_whitespace(c)))
+        .sum::<usize>();
+    if kept == 0 || kept > base64::encoded_len(MAX_DER_LEN) {
         return Err(Error::InvalidEncapsulationKey);
     }
-    base64::decode(&clean)
+    // Leave one spare byte for storing trailing whitespace at the final cursor.
+    let mut clean = SecretVec::zeroed(kept + 1);
+    let mut cursor = 0usize;
+    for &c in body {
+        clean[cursor] = c;
+        cursor += usize::from(1 - is_pem_whitespace(c));
+    }
+    clean.truncate(kept);
+    base64::decode(&clean, MAX_DER_LEN)
 }
 
 #[cfg(test)]

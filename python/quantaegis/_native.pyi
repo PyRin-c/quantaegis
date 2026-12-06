@@ -432,6 +432,7 @@ class MlDsa87:
 class MlDsa65Ed25519:
     PK_LEN: Final[int]
     SK_LEN: Final[int]
+    SEED_LEN: Final[int]
     SIG_LEN: Final[int]
     MAX_CTX_LEN: Final[int]
 
@@ -628,9 +629,60 @@ class AgileKem:
         *,
         policy: str = "cryptrec_category3_plus",
     ) -> bytes: ...
+    @staticmethod
+    def public_to_raw(
+        public_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def secret_to_raw(
+        secret_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
 
 @final
 class AgileSignature:
+    @staticmethod
+    def verifying_from_raw(
+        algorithm: str,
+        raw_vk: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def verifying_to_raw(
+        verifying_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def signing_from_raw(
+        algorithm: str,
+        raw_sk: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def signing_to_raw(
+        signing_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def signature_from_raw(
+        algorithm: str,
+        raw_sig: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def signature_to_raw(
+        signature: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
     @staticmethod
     def generate_keypair(
         algorithm: str = "ml-dsa-65",

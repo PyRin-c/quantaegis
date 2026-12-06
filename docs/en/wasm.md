@@ -21,6 +21,10 @@ node --test wasm/test/quantaegis.test.mjs
 
 In Node.js, read the compiled module with `readFile` and pass the bytes to `initQuantAegisWasm`, exported by `wasm/quantaegis.mjs`. In a browser, pass the `ArrayBuffer` returned by the fetched Wasm response. Key generation, KEM encapsulation and randomized signing require `globalThis.crypto.getRandomValues`.
 
+Use the ESM wrapper and binary from the same package. The initializer checks for Wasm ABI version 1 and rejects a missing or incompatible version with `WebAssembly.LinkError`.
+
 On the initialized instance, `qa.XWing.keygen()` returns `{ ek, dk }`. Calling `qa.XWing.encaps(ek)` returns `{ ct, sharedSecret }`. The recipient can recover the shared secret with `qa.XWing.decaps(dk, ct)`. Keys and ciphertexts are `Uint8Array` values. A signature mismatch throws an exception. Native failures expose a numeric code via `QuantAegisWasmError.code`. [TypeScript declarations](wasm-declarations.md)
 
-This release implements X-Wing draft-11. ML-KEM and X-Wing decapsulation return 32 bytes even for an invalid capsule of the correct length. A returned secret alone cannot authenticate a message. Keep secret keys, seeds and shared secrets in `Uint8Array` buffers and clear each owned copy with `.fill(0)` after use. Wiping Wasm memory cannot clear copies on the JavaScript heap.
+`qa.shake256(data, outLen)` takes an integer from 0 to 2,147,483,647. Out-of-range or non-integer values raise `RangeError` before allocation. Allowed lengths are subject to available memory. Raw hash exports return `-1` for a required null pointer and `-2` for an invalid length. Empty hash input and empty SHAKE output may use a null pointer with length zero.
+
+This release implements X-Wing draft-11. ML-KEM and X-Wing decapsulation return 32 bytes even for an invalid capsule of the correct length. A returned secret alone cannot authenticate a message. The wrapper wipes its Wasm copies of SHA-3 and SHAKE inputs and outputs and scrubs the Wasm shadow stack. Keep sensitive values in `Uint8Array` buffers and clear each JavaScript-owned copy with `.fill(0)` after use.

@@ -34,8 +34,11 @@ All language manifests share a **single lockstep version** per release so that e
 | Git release tag | `v` + PEP 440 | `v0.1.0a0` | `v0.2.0b1` | `v1.0.0` |
 
 ### C ABI Version (`QUANTAEGIS_ABI_VERSION`)
-- [`QUANTAEGIS_ABI_VERSION`](crates/quantaegis-ffi/include/quantaegis.h) is an independent integer (`1u` initially) representing binary ABI compatibility of `libquantaegis_ffi`.
-- It remains `1u` prior to public C ABI stability and increments only when a breaking change is made to exported C structs, symbol signatures, or error-code semantics after a published release.
+
+- [`QUANTAEGIS_ABI_VERSION`](crates/quantaegis-ffi/include/quantaegis.h) tracks compatibility of the published `libquantaegis_ffi` ABI independently of the package version.
+- Increment it when an already-published symbol is removed or renamed, or when its calling convention, signature, public layout, required buffer size, buffer contract, or status semantics change incompatibly. Change both the header constant and the Rust constant returned by `quantaegis_abi_version()`. Update the smoke test and document the migration in the changelog.
+- Keep the ABI version for compatible fixes and additive symbols. Applications that need an added symbol can check for it or require the package version that introduced it.
+- Wasm has its own ABI version. For an incompatible Wasm change, update the raw version export and the ESM loader's expected version together.
 
 ### Automated Verification
 - Both [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically verify that:
@@ -98,10 +101,10 @@ Cargo publishes incrementally. After a partial upload, check crates.io for the e
 QuantAegis distinguishes finalized standards from evolving Internet-Drafts:
 
 - **Finalized standards**: NIST FIPS 202 / 203 / 204 / 205, RFC 5958, RFC 9881, RFC 9909, RFC 9935, RFC 10073 (`id-MLDSA65-Ed25519-SHA512`). Wire formats and KATs follow the published specifications strictly.
-- **Internet-Drafts**: `X-Wing` currently implements `draft-connolly-cfrg-xwing-kem-11`.
-  - If a future revision or final RFC introduces wire-format or combiner changes:
-    - During `0.x`: migrate on a minor version bump (`0.x.0`) with an explicit entry in [CHANGELOG.md](CHANGELOG.md) and updated rustdoc/vector provenance.
-    - At `>= 1.0.0`: preserve backward compatibility (e.g., introduce the updated wire format under a distinct identifier/module or ship on a major bump `2.0.0`).
+- **Internet-Drafts**. X-Wing currently implements `draft-connolly-cfrg-xwing-kem-11`. The wire ID `0x0201` is already stored in Agile KEM keys and `QAEN` v1 envelopes.
+  - Before adopting the final RFC, verify key and ciphertext encodings, the combiner and derived shared secrets, and relevant OIDs and key containers. Keep `0x0201` if the RFC is interoperable with draft-11 for the data carried by that ID. Record the evidence and vector provenance.
+  - If the formats or cryptographic behavior are incompatible, assign a new wire ID to the RFC and retain `0x0201` for reading draft-11 Agile keys and opening draft-11 envelopes. Use distinct raw APIs and C/Wasm symbols for incompatible formats. Document the steps for new issuance, re-encryption of archived data, and retirement of legacy keys in the changelog and migration guides.
+  - Run the [archived v1 envelope test](crates/quantaegis-sdk/tests/rotation_and_envelope_v1.rs) as a release gate for the transition.
 
 ---
 

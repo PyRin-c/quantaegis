@@ -13,11 +13,25 @@ Import names from the public `quantaegis` module. Keys, packets, messages and si
 
 See the [SDK examples](sdk.md) for migrating stored envelopes, rotating signing keys, and importing recipient keys from PEM.
 
+## Convert raw keys and signatures
+
+| Value | Wrap raw bytes as an Agile frame | Export raw bytes |
+| --- | --- | --- |
+| KEM public key | `AgileKem.public_from_raw` | `AgileKem.public_to_raw` |
+| KEM secret key | `AgileKem.secret_from_raw` | `AgileKem.secret_to_raw` |
+| Verifying key | `AgileSignature.verifying_from_raw` | `AgileSignature.verifying_to_raw` |
+| Signing key | `AgileSignature.signing_from_raw` | `AgileSignature.signing_to_raw` |
+| Signature | `AgileSignature.signature_from_raw` | `AgileSignature.signature_to_raw` |
+
+Pass the algorithm name when wrapping raw bytes. The methods default to `cryptrec_category3_plus` and raise `PolicyViolationError` for a forbidden algorithm. Malformed keys raise `InvalidKeyError` and malformed signature lengths or frames raise `VerificationError`. Signature conversion checks framing and length. Call `AgileSignature.verify` to authenticate the message. Use the signing key bytes returned by the individual algorithm. For `MlDsa65Ed25519`, those bytes are the composite seed, whose length is `MlDsa65Ed25519.SEED_LEN`.
+
 ## Receiving packets and rotating keys
 
 Before checking the authentication tag, `open` checks the KEM declared in the header against the policy and recipient key. A forbidden KEM raises `PolicyViolationError`. An allowed KEM that differs from the key's algorithm raises `InvalidKeyError`. An AAD mismatch or failed tag check raises `DecryptionError`. Even `inspect` can raise `DecryptionError` for an unreadable header. After validating local keys and arguments, a receiver can catch the common base `QuantAegisError` to reject an incoming packet.
 
 `Envelope.open_with_keyring` accepts a sequence of `bytes` keys from different algorithms. It reads every key header and parses every matching key before trying decryption. An unreadable key header or malformed matching key raises `InvalidKeyError`, even when the ring contains a working key. Migrate archived envelopes before tightening the policy to exclude their KEM. Use `AgileSignature.verify_with_keyring` to verify signatures across a key rotation.
+
+`Envelope.seal`, `Envelope.open` and `Envelope.open_with_keyring` raise `MemoryError` if Python cannot allocate the result `bytes`. Python SHAKE allows up to 16 MiB of output per call. The binding wipes its temporary SHAKE output after copying it into Python-owned storage.
 
 ## SDK policies
 

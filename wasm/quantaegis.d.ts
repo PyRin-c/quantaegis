@@ -96,6 +96,7 @@ export interface SeededSignatureApi extends SignatureApi {
 export interface QuantAegisWasmInstance {
   readonly abiVersion: number;
   sha3_256(data: BytesLike): Uint8Array;
+  /** Takes an integer outLen from 0 to 2,147,483,647. Other lengths throw RangeError. */
   shake256(data: BytesLike, outLen: number): Uint8Array;
   readonly MlKem512: KemApi;
   readonly MlKem768: KemApi;
@@ -111,6 +112,7 @@ export interface QuantAegisWasmInstance {
   readonly hazmat: QuantAegisWasmHazmat;
 }
 
+/** Rejects with WebAssembly.LinkError if the module's ABI version is missing or incompatible. */
 export function initQuantAegisWasm(
   wasmSource: BufferSource | WebAssembly.Module,
 ): Promise<QuantAegisWasmInstance>;

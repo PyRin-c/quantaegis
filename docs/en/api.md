@@ -7,6 +7,7 @@
 | SLH-DSA-SHAKE (128 / 192 / 256) | s and f | s and f | s and f | f |
 | SHA3-256 / 512 and SHAKE128 / 256 | All four | All four | All four | SHA3-256 and SHAKE256 |
 | Envelope, policy checks and key rotation | SDK | SDK | — | — |
+| Convert raw keys and signatures to and from Agile frames | SDK | SDK | — | — |
 | SPKI / PKCS#8 DER and PEM for ML-KEM, ML-DSA and SLH-DSA | SDK | SDK | — | — |
 | Direct SHA-256, HMAC-SHA-256 and HMAC_DRBG calls | drbg crate | — | — | — |
 

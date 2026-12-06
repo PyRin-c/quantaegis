@@ -16,6 +16,7 @@ from quantaegis import (
     InvalidKeyError,
     MlDsa44,
     MlDsa65,
+    MlDsa65Ed25519,
     MlDsa87,
     MlDsaMuHasher,
     MlKem512,
@@ -41,6 +42,81 @@ from quantaegis import (
     slh_dsa_public_from_spki_der,
     slh_dsa_public_to_spki_der,
 )
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "kem", "policy"),
+    [
+        ("ml-kem-512", MlKem512, "permissive"),
+        ("ml-kem-768", MlKem768, "cryptrec_category3_plus"),
+        ("x-wing", XWing, "hybrid_required"),
+    ],
+)
+def test_agile_kem_raw_roundtrip(algorithm, kem, policy) -> None:
+    ek, dk = kem.keygen()
+    public = AgileKem.public_from_raw(algorithm, ek, policy=policy)
+    secret = AgileKem.secret_from_raw(algorithm, dk, policy=policy)
+    assert AgileKem.public_to_raw(public, policy=policy) == ek
+    assert AgileKem.secret_to_raw(secret, policy=policy) == dk
+    ct, expected = kem.encaps(ek)
+    assert AgileKem.decaps(secret, ct, policy=policy) == expected
+
+    with pytest.raises(InvalidKeyError):
+        AgileKem.public_to_raw(public[:-1], policy=policy)
+    with pytest.raises(InvalidKeyError):
+        AgileKem.secret_to_raw(secret[:-1], policy=policy)
+    if kem is MlKem512:
+        with pytest.raises(PolicyViolationError):
+            AgileKem.public_to_raw(public)
+        with pytest.raises(PolicyViolationError):
+            AgileKem.secret_to_raw(secret)
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "scheme", "policy"),
+    [
+        ("ml-dsa-65", MlDsa65, "cryptrec_category3_plus"),
+        ("slh-dsa-shake-128f", SlhDsaShake128f, "permissive"),
+        ("mldsa65-ed25519-sha512", MlDsa65Ed25519, "hybrid_required"),
+    ],
+)
+def test_agile_signature_raw_roundtrip(algorithm, scheme, policy) -> None:
+    msg, ctx = b"release manifest", b"raw-to-wire"
+    pk, sk = scheme.keygen()
+    sig = scheme.sign_deterministic(sk, msg, ctx=ctx)
+    verifying = AgileSignature.verifying_from_raw(algorithm, pk, policy=policy)
+    signing = AgileSignature.signing_from_raw(algorithm, sk, policy=policy)
+    signature = AgileSignature.signature_from_raw(algorithm, sig, policy=policy)
+    assert AgileSignature.verifying_to_raw(verifying, policy=policy) == pk
+    assert AgileSignature.signing_to_raw(signing, policy=policy) == sk
+    assert AgileSignature.signature_to_raw(signature, policy=policy) == sig
+    AgileSignature.verify(verifying, msg, signature, ctx=ctx, policy=policy)
+    assert AgileSignature.sign_deterministic(signing, msg, ctx=ctx, policy=policy) == signature
+
+    with pytest.raises(InvalidKeyError):
+        AgileSignature.verifying_from_raw(algorithm, pk[:-1], policy=policy)
+    with pytest.raises(InvalidKeyError):
+        AgileSignature.signing_from_raw(algorithm, sk[:-1], policy=policy)
+    with pytest.raises(VerificationError):
+        AgileSignature.signature_from_raw(algorithm, sig[:-1], policy=policy)
+    with pytest.raises(VerificationError):
+        AgileSignature.signature_to_raw(signature[:-1], policy=policy)
+    if scheme is SlhDsaShake128f:
+        with pytest.raises(PolicyViolationError):
+            AgileSignature.verifying_to_raw(verifying)
+        with pytest.raises(PolicyViolationError):
+            AgileSignature.signing_to_raw(signing)
+        with pytest.raises(PolicyViolationError):
+            AgileSignature.signature_to_raw(signature)
+
+
+def test_composite_seed_length_constant() -> None:
+    assert MlDsa65Ed25519.SEED_LEN == MlDsa65Ed25519.SK_LEN == 64
+    seed = bytes(MlDsa65Ed25519.SEED_LEN)
+    pk, sk = MlDsa65Ed25519.from_seed(seed)
+    assert len(pk) == MlDsa65Ed25519.PK_LEN and sk == seed
+    with pytest.raises(InvalidKeyError):
+        MlDsa65Ed25519.from_seed(seed[:-1])
 
 
 def test_exception_hierarchy_and_exact_subclass_mapping() -> None:
