@@ -276,8 +276,9 @@ pub(crate) fn sign_mu_internal_into<
     // FIPS 204 Algorithm 7, line 2: ExpandA(rho) from the public seed, before sampling y.
     // The caller has already checked the workspace length and no secret data is written to it.
     if let Some(entries) = matrix.as_deref_mut() {
-        let (rows, _) = entries.as_chunks_mut::<L>();
-        for (r, row) in rows.iter_mut().enumerate() {
+        // Bound the row count by K to avoid dividing the slice length in downstream wasm builds.
+        for r in 0..K {
+            let row = &mut entries[r * L..(r + 1) * L];
             for (s, a_rs) in row.iter_mut().enumerate() {
                 #[allow(clippy::cast_possible_truncation)]
                 let polynomial = rej_ntt_poly(&decoded.rho, s as u8, r as u8);
