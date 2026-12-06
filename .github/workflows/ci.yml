@@ -363,6 +363,11 @@ jobs:
             QUANTAEGIS_REQUIRE_C_ABI=1 QUANTAEGIS_C_ABI_PROFILE=release "$vpy" -m pytest -v
             "$vpy" -m mypy --strict python/quantaegis
             "$vpy" -m mypy.stubtest quantaegis._native
+            if [[ "$label" == "312" ]]; then
+              "$vpy" -m pip install --require-hashes --only-binary=:all: -r docs/examples/legacy-migration-requirements.txt
+              "$vpy" docs/examples/migrate_legacy_records.py
+              "$vpy" docs/examples/migrate_legacy_sqlite.py
+            fi
             rm -rf "$venv"
           }
 

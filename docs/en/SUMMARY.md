@@ -6,6 +6,7 @@
 
 # Tutorials
 
+- [Migrate from classical to post-quantum cryptography](legacy-migration.md)
 - [Use the SDK](sdk.md)
 - [Send an encrypted message](encrypt.md)
 - [Sign a release manifest](sign.md)

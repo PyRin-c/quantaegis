@@ -20,6 +20,8 @@ For encryption, the recipient generates a key pair and shares the public key thr
 
 ## Migrate stored envelopes to X-Wing
 
+This section covers data already stored in QuantAegis envelopes. For existing systems that use RSA or another classical scheme, see [migration from classical cryptography](legacy-migration.md).
+
 Suppose your service has existing orders encrypted with ML-KEM-768. By choosing policies separately for reads and writes, you can switch new writes to X-Wing while continuing to read stored data.
 
 1. Deploy both recipient keys to the readers first. During the transition, use `CRYPTREC_CATEGORY3_PLUS` to allow both ML-KEM-768 and X-Wing.

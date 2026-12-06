@@ -6,6 +6,7 @@
 
 # チュートリアル
 
+- [従来の暗号からポスト量子暗号へ移行する](legacy-migration.md)
 - [SDK を使う](sdk.md)
 - [受信者にメッセージを送る](encrypt.md)
 - [配布ファイルに署名する](sign.md)

@@ -34,7 +34,7 @@
 
 ## QuantAegis を選ぶ理由
 
-- **保存データを段階的に移行できる。** Rust・Python の SDK では、鍵リングで既存の QuantAegis エンベロープを読み続けながら、新規データを X-Wing で暗号化できます。移行後は `HybridRequired` で非ハイブリッド方式のエンベロープを拒否できます。 [SDK の移行テスト](crates/quantaegis-sdk/src/envelope.rs)
+- **保存データを段階的に移行できる。** RSA で保護したレコードには既存の読み込み処理を使いながら、新規書き込みを X-Wing に切り替えられます。QuantAegis のエンベロープをすでに保存している場合は、移行中も SDK の鍵リングで既存データを読み続けられます。その移行後は `HybridRequired` で非ハイブリッド方式のエンベロープを拒否できます。[従来の暗号からの移行ガイド](https://pyrin-c.github.io/quantaegis/ja/legacy-migration.html) · [SDK の方式切り替え](https://pyrin-c.github.io/quantaegis/ja/sdk.html#保存済みの暗号文を-x-wing-に切り替える)
 - **既存のツールと標準形式で鍵を交換できる。** ML-KEM・ML-DSA・SLH-DSA-SHAKE の鍵を、SPKI／PKCS#8 の DER・PEM で入出力できます。ML-KEM の共有秘密と ML-DSA の署名は、Go 標準ライブラリとの双方向相互運用を CI で検証しています。 [鍵形式の実装](crates/quantaegis-sdk/src/lib.rs) · [相互運用テスト](tests/interop)
 - **実行環境が変わっても同じ暗号コアを使える。** Rust・C・Python・WebAssembly が Layer 1 のコアを共有します。コアは `no_std`・`forbid(unsafe_code)` を採用し、ヒープ割り当てと外部ランタイム依存はいずれもゼロです。 [コアの検証範囲](SECURITY.md#evidence-for-the-current-stage)
 - **WebAssembly の処理後に秘密値の残留を検査する。** JS バインディングは、自身が WASM 内に確保した秘密バッファと、シャドウスタックの最大 128 KiB を消去します。回帰テストでは、対象の秘密値のバイト列を WASM 線形メモリ全域から検索します。 [WASM の回帰テスト](wasm/test/quantaegis.test.mjs)
