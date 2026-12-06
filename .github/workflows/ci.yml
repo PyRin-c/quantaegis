@@ -289,12 +289,13 @@ jobs:
   python-ubuntu:
     name: Python PyO3 + C ABI (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
+          targets: wasm32-unknown-unknown
       - id: py310
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -317,6 +318,9 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: python-ubuntu
@@ -385,6 +389,42 @@ jobs:
           verify_cpython "310" "${{ steps.py310.outputs.python-path }}"
           verify_cpython "312" "${{ steps.py312.outputs.python-path }}"
           verify_cpython "315" "${{ steps.py315.outputs.python-path }}"
+      - name: Verify Web/Wasm <-> FastAPI demo (local wheel + local Wasm) and sdist exclusion
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p quantaegis-wasm --target wasm32-unknown-unknown --release
+          test -f target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm
+
+          shopt -s nullglob
+          whls=(dist-abi3/quantaegis-*-cp310-abi3-*.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+
+          "${{ steps.py312.outputs.python-path }}" -m venv .venv-demo
+          vpy=".venv-demo/bin/python"
+          "$vpy" -m pip install --require-hashes --only-binary=:all: -r .github/requirements/requirements-demo-ci.txt
+          "$vpy" -m pip install --no-deps --force-reinstall "$whl"
+          QUANTAEGIS_DEMO_LOCAL=1 "$vpy" -m pytest -v examples/web-wasm-fastapi/tests/test_api.py
+          QUANTAEGIS_DEMO_LOCAL=1 DEMO_PYTHON="$vpy" node --test examples/web-wasm-fastapi/tests/e2e_interop.test.mjs
+          rm -rf .venv-demo
+
+          .venv-maturin/bin/maturin sdist --out dist-sdist
+          sdists=(dist-sdist/quantaegis-*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          "${{ steps.py312.outputs.python-path }}" - "${sdists[0]}" <<'PY'
+          import sys, tarfile
+          sdist = sys.argv[1]
+          with tarfile.open(sdist, "r:gz") as tf:
+              leaked = []
+              for m in tf.getmembers():
+                  rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
+                  if rel.startswith("examples/"):
+                      leaked.append(m.name)
+          assert not leaked, f"top-level examples/ leaked into PyPI sdist: {leaked[:10]}"
+          print(f"Verified sdist excludes top-level examples/: {sdist}")
+          PY
+          rm -rf dist-sdist
       - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
         shell: bash
         run: |
@@ -484,6 +524,9 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: windows
@@ -629,6 +672,9 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: macos-15

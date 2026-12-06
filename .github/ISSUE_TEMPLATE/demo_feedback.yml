@@ -1,0 +1,57 @@
+name: Demo Feedback (Web/Wasm <-> FastAPI)
+description: Share setup friction, API ergonomics, or real-world PQC migration feedback from the mini-app demo
+title: "[Demo Feedback]: "
+labels: ["feedback", "examples"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security Notice**: Do **not** submit suspected cryptographic vulnerabilities, side-channel leaks, or memory-safety bugs in a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/PyRin-c/quantaegis/security/advisories/new) instead. Also do **not** paste real secrets, keys, or sensitive payloads below.
+
+  - type: checkboxes
+    id: security-confirm
+    attributes:
+      label: Confirm this feedback contains no undisclosed security vulnerability or secrets
+      options:
+        - label: I confirm this report does not disclose an exploitable vulnerability and contains no secret material.
+          required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (OS, Python, Node.js, Browser, QuantAegis / Wasm ABI version)
+      placeholder: e.g. Windows 11, Python 3.12, Node 22, Chrome 131, Wasm ABI v1, quantaegis 0.1.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: setup-time
+    attributes:
+      label: Time to first successful encrypted drop
+      options:
+        - Under 1 minute
+        - 1 to 3 minutes
+        - Over 3 minutes
+        - Blocked / could not start
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: desired-capabilities
+    attributes:
+      label: What would help most in your PQC migration workflow?
+      options:
+        - label: Native Envelope (QAEN v1) / SecurityPolicy in @quantaegis/wasm
+        - label: Raw <-> Agile conversion helpers for AgileKem / AgileSignature
+        - label: Rust Axum backend variant using crates.io quantaegis-sdk
+        - label: C ABI integration example (shared library + header)
+        - label: Hybrid SPKI / PKCS#8 key codecs once standard codecs are implemented
+        - label: WebAuthn / hardware-backed client key protection example
+
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Friction points, API impressions, or real-world PQC use case
+      description: Tell us what felt clear, where you got stuck, or what your application needs for post-quantum migration.
+    validations:
+      required: true

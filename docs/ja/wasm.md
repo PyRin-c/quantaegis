@@ -36,3 +36,5 @@ assert.deepEqual(qa.XWing.decaps(dk, ct), sharedSecret);
 ブラウザでは `fetch` で取得した Wasm の `ArrayBuffer` を同じ初期化関数に渡します。鍵とカプセルは `Uint8Array` です。署名の `verify` は成功時に正常終了し、署名が一致しない場合は例外を送出します。ネイティブのエラーコードは `QuantAegisWasmError.code` で確認できます。[JS/WASM の型宣言](wasm-declarations.md) · [X-Wing の入出力](x-wing.md)
 
 ML-KEM と X-Wing の `decaps` は、正しい長さの不正なカプセルからも 32 バイトの値を返します。得られた値だけで通信相手や本文の正当性は確認できません。秘密鍵・シード・共有秘密には `Uint8Array` を使い、使用後に自分が所有する各コピーを `.fill(0)` で消去してください。Wasm 内の消去処理は JavaScript 側のコピーには及びません。
+
+バンドラ不要のブラウザ Wasm ⇔ Python FastAPI 連携デモ（`QAEN` v1 エンベロープ、`MLDSA65-Ed25519-SHA512` バイナリフレーム署名、`SecurityPolicy` 切替）は [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) を参照してください。

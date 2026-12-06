@@ -24,6 +24,7 @@ tarpaulin-report.*
 
 # Python / maturin / pytest artifacts
 /.venv/
+examples/**/.venv/
 /dist/
 /build/
 *.whl
@@ -36,6 +37,9 @@ __pycache__/
 python/quantaegis/*.pyd
 python/quantaegis/*.so
 python/quantaegis/*.dylib
+
+# Node.js / demo dependencies (never commit installed packages)
+node_modules/
 
 # IDE and editor files
 .vscode/
