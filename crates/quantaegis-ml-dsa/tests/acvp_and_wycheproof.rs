@@ -168,6 +168,22 @@ fn nist_acvp_fips204_all_480_non_prehash_vectors() {
                     }
                     .unwrap_or_else(|e| panic!("ACVP {param} sigGen failed tc={tc}: {e}"));
 
+                    if iface == "external" {
+                        let msg = b64_decode(&blk["msg"]);
+                        let ctx = blk.get("ctx").map(|s| b64_decode(s)).unwrap_or_default();
+                        let mut workspace = vec![u32::MAX; dsa::SIGNING_WORKSPACE_WORDS];
+                        let mut cached = [0; dsa::SIG_LEN];
+                        sk.sign_into_with_workspace(
+                            &msg,
+                            &ctx,
+                            &mut FixedRndRng(&rnd),
+                            &mut cached,
+                            &mut workspace,
+                        )
+                        .unwrap_or_else(|e| panic!("ACVP {param} workspace sigGen tc={tc}: {e}"));
+                        assert_eq!(&cached, sig.as_bytes(), "ACVP {param} workspace tc={tc}");
+                    }
+
                     assert_eq!(
                         sha3_hex(sig.as_bytes()),
                         blk["sig_sha3"],

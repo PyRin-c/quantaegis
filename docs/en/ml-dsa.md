@@ -11,3 +11,9 @@ How it works · [ML-DSA challenge and response](ml-dsa-mechanism.md)
 | ML-DSA-87 | 2592 | 4627 | `MlDsa87` |
 
 The standard `sign` operation uses fresh randomness for each signature. Signatures for the same message can differ, so use `verify` to check validity. The context can be 0 to 255 bytes long and must match between signing and verification. [Sign and verify a file](sign.md) · [Rust API](../rustdoc/quantaegis_ml_dsa/index.html) · [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)
+
+## Rust signing with caller-owned workspace
+
+Call `SigningKey::sign_into_with_workspace` when you can provide space for the expanded public matrix. Allocate at least `SIGNING_WORKSPACE_WORDS` words of type `u32` and a `SIG_LEN`-byte signature buffer from the same parameter-set module as your key. The used workspace prefix holds public matrix coefficients and is recomputed for each signature. Each concurrent signer needs its own workspace. Both buffer lengths are checked before the call requests randomness, and a length error leaves both buffers intact.
+
+The workspace requires 16 KiB for ML-DSA-44, 30 KiB for ML-DSA-65, and 56 KiB for ML-DSA-87. Allocate it outside the thread stack on memory-constrained systems, or use `sign_into` for the lower-memory path. [ML-DSA-65 Rust API](../rustdoc/quantaegis_ml_dsa/ml_dsa_65/index.html)

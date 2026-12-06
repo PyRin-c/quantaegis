@@ -11,6 +11,10 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Rust ML-DSA-44/65/87 signing with caller-owned workspace via `SigningKey::sign_into_with_workspace`. It expands the public matrix once per signature and reuses it across attempts without requiring an allocator in the crate.
+
 ---
 
 ## [0.1.0] — 2026-12-05

@@ -3,8 +3,8 @@
 //! Parameterized over compile-time FIPS 204 parameter constants so all buffers live on the stack
 //! with zero heap allocation (`#![no_std]`, no `alloc`) and zero external dependencies.
 //!
-//! Matrix `A_hat` is generated on the fly row-by-row across keygen, signing, and verification so
-//! stack usage remains well below the 128 KiB default worker-thread stack limit on musl/Alpine
+//! By default, matrix `A_hat` is generated on the fly row-by-row across keygen, signing, and
+//! verification so stack usage remains well below the 128 KiB default worker-thread stack limit on musl/Alpine
 //! Linux and embedded targets, even for ML-DSA-87.
 
 use quantaegis_core::{Error, Result, SecretBytes, Zeroize, ct::ct_eq_slice};
@@ -203,7 +203,7 @@ pub(crate) fn keygen_internal_into<
         for (s, s1_s) in s1_hat.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let a_rs = rej_ntt_poly(&rho, s as u8, r as u8);
-            Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs, s1_s);
+            Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs.coeffs, s1_s);
         }
         acc.reduce_from_u64_acc(&acc_u64);
         inv_ntt(&mut acc);
@@ -246,8 +246,8 @@ pub(crate) fn keygen_internal_into<
 /// Used by Pure ML-DSA (`Sign` / `sign_into`), internal `Sign_internal`, and RFC 9881
 /// `ExternalMu` signing.
 ///
-/// Streams public matrix `A_hat` row-by-row and computes `s1_hat`/`s2_hat`/`t0_hat`, `z`,
-/// `w - cs2`, and `ct0` in-place so peak stack usage stays well under 64 KiB even for ML-DSA-87.
+/// Uses caller-owned storage for the public matrix when supplied and streams it otherwise.
+/// Computes `s1_hat`/`s2_hat`/`t0_hat`, `z`, `w - cs2`, and `ct0` in-place.
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
 pub(crate) fn sign_mu_internal_into<
     const K: usize,
@@ -267,9 +267,25 @@ pub(crate) fn sign_mu_internal_into<
     mu: &[u8; MU_LEN],
     rnd: &[u8; RND_LEN],
     sig_out: &mut [u8; SIG_LEN],
+    mut matrix: Option<&mut [[u32; N]]>,
 ) -> Result<()> {
+    debug_assert!(matrix.as_ref().is_none_or(|entries| entries.len() == K * L));
     let mut decoded = DecodedSk::<K, L>::zero();
     sk_decode_into::<K, L, ETA, SK_LEN>(sk, &mut decoded)?;
+
+    // FIPS 204 Algorithm 7, line 2: ExpandA(rho) from the public seed, before sampling y.
+    // The caller has already checked the workspace length and no secret data is written to it.
+    if let Some(entries) = matrix.as_deref_mut() {
+        // Bound the row count by K to avoid dividing the slice length in downstream wasm builds.
+        for r in 0..K {
+            let row = &mut entries[r * L..(r + 1) * L];
+            for (s, a_rs) in row.iter_mut().enumerate() {
+                #[allow(clippy::cast_possible_truncation)]
+                let polynomial = rej_ntt_poly(&decoded.rho, s as u8, r as u8);
+                *a_rs = polynomial.coeffs;
+            }
+        }
+    }
 
     // Transform s1, s2, t0 to NTT domain in-place (zeroized automatically on drop).
     for p in &mut decoded.s1 {
@@ -320,13 +336,19 @@ pub(crate) fn sign_mu_internal_into<
         };
         kappa = next_kappa;
 
-        // 2. w <- INTT(A_hat * NTT(y)) row-by-row (avoids materializing the K*L matrix on stack).
+        // 2. w <- INTT(A_hat * NTT(y)) row-by-row.
         for r in 0..K {
             acc_u64.fill(0);
-            for s in 0..L {
-                #[allow(clippy::cast_possible_truncation)]
-                let a_rs = rej_ntt_poly(&decoded.rho, s as u8, r as u8);
-                Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs, &y_hat[s]);
+            if let Some(entries) = &matrix {
+                for (a_rs, y_s) in entries[r * L..(r + 1) * L].iter().zip(&y_hat) {
+                    Poly::pointwise_mul_acc_u64(&mut acc_u64, a_rs, y_s);
+                }
+            } else {
+                for (s, y_s) in y_hat.iter().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let a_rs = rej_ntt_poly(&decoded.rho, s as u8, r as u8);
+                    Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs.coeffs, y_s);
+                }
             }
             w[r].reduce_from_u64_acc(&acc_u64);
             inv_ntt(&mut w[r]);
@@ -465,7 +487,7 @@ pub(crate) fn sign_mu_internal<
         W1_LEN,
         SK_LEN,
         SIG_LEN,
-    >(sk, mu, rnd, &mut sig)?;
+    >(sk, mu, rnd, &mut sig, None)?;
     Ok(sig)
 }
 
@@ -545,7 +567,7 @@ pub(crate) fn verify_mu_internal<
         for (s, z_s) in z_hat.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let a_rs = rej_ntt_poly(&rho, s as u8, r as u8);
-            Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs, z_s);
+            Poly::pointwise_mul_acc_u64(&mut acc_u64, &a_rs.coeffs, z_s);
         }
         acc.reduce_from_u64_acc(&acc_u64);
 

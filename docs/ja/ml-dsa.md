@@ -11,3 +11,9 @@ ML-DSA は FIPS 204 の格子ベースの署名方式です。署名者は秘密
 | ML-DSA-87 | 2592 | 4627 | `MlDsa87` |
 
 通常の `sign` は署名ごとに乱数を用います。同一の本文でも署名のバイト列は変わり得るため、有効性は `verify` で確認します。コンテキストは 0〜255 バイトで、署名時と検証時で一致させます。[ファイルへの署名と検証](sign.md) · [Rust API](../rustdoc/quantaegis_ml_dsa/index.html) · [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)
+
+## Rust で呼び出し側の作業領域を使って署名する
+
+公開行列の作業領域を確保できる場合は、`SigningKey::sign_into_with_workspace` を使えます。鍵と同じパラメータセットのモジュールから、`SIGNING_WORKSPACE_WORDS` 個以上の `u32` と、`SIG_LEN` バイトの署名出力領域を用意します。作業領域の使用部分には署名ごとに再展開した公開行列が入ります。並行して署名する場合は、それぞれに別の領域を渡します。両方の長さは乱数取得より前に検査し、長さエラー時はどちらの内容も保持されます。
+
+作業領域は ML-DSA-44 で16 KiB、65で30 KiB、87で56 KiBです。スタック容量が限られる環境では、スタック外に確保するか、メモリ使用量を抑える `sign_into` を使います。[ML-DSA-65 の Rust API](../rustdoc/quantaegis_ml_dsa/ml_dsa_65/index.html)

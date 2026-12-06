@@ -113,6 +113,8 @@ macro_rules! define_ml_dsa_variant {
             pub const SK_LEN: usize = P::SK_LEN;
             /// Signature size in bytes.
             pub const SIG_LEN: usize = P::SIG_LEN;
+            /// Minimum workspace length in `u32` words for [workspace signing](SigningKey::sign_into_with_workspace).
+            pub const SIGNING_WORKSPACE_WORDS: usize = P::K * P::L * crate::params::N;
             /// Key generation seed `xi` size in bytes (`32`).
             pub const SEED_LEN: usize = crate::params::SEED_LEN;
 
@@ -292,6 +294,50 @@ macro_rules! define_ml_dsa_variant {
                     rng: &mut R,
                     sig_out: &mut [u8],
                 ) -> Result<()> {
+                    self.sign_into_impl(msg, ctx, rng, sig_out, None)
+                }
+
+                /// Signs as in FIPS 204 Algorithms 2 and 7 using caller-owned memory to expand
+                /// the public matrix once per signature and reuse it across rejection attempts.
+                ///
+                /// Pass exactly [`SIG_LEN`] bytes for the signature and at least
+                /// [`SIGNING_WORKSPACE_WORDS`] `u32` words for the matrix. The used workspace
+                /// prefix is overwritten with data derived from the public key seed. Use a
+                /// separate workspace for each concurrent signer.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`Error::InvalidLength`] for a short workspace or a signature buffer
+                /// of the wrong length. The error reports lengths in bytes. Both lengths are
+                /// checked before reading the key, calling `rng`, or changing either buffer.
+                /// Context and entropy errors behave as in [`Self::sign_into`].
+                pub fn sign_into_with_workspace<R: CryptoRng + ?Sized>(
+                    &self,
+                    msg: &[u8],
+                    ctx: &[u8],
+                    rng: &mut R,
+                    sig_out: &mut [u8],
+                    workspace: &mut [u32],
+                ) -> Result<()> {
+                    let actual = core::mem::size_of_val(workspace);
+                    let words = workspace.get_mut(..SIGNING_WORKSPACE_WORDS).ok_or(
+                        Error::InvalidLength {
+                            expected: SIGNING_WORKSPACE_WORDS * size_of::<u32>(),
+                            actual,
+                        },
+                    )?;
+                    let (matrix, _) = words.as_chunks_mut::<{ crate::params::N }>();
+                    self.sign_into_impl(msg, ctx, rng, sig_out, Some(matrix))
+                }
+
+                fn sign_into_impl<R: CryptoRng + ?Sized>(
+                    &self,
+                    msg: &[u8],
+                    ctx: &[u8],
+                    rng: &mut R,
+                    sig_out: &mut [u8],
+                    matrix: Option<&mut [[u32; crate::params::N]]>,
+                ) -> Result<()> {
                     let actual = sig_out.len();
                     let out_arr: &mut [u8; SIG_LEN] =
                         sig_out.try_into().map_err(|_| Error::InvalidLength {
@@ -320,6 +366,7 @@ macro_rules! define_ml_dsa_variant {
                         &mu,
                         rnd.expose_secret(),
                         out_arr,
+                        matrix,
                     )
                 }
 
