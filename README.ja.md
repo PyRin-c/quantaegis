@@ -30,7 +30,7 @@
 [日本語利用ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [English guide](https://pyrin-c.github.io/quantaegis/en/) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html) · [Web 版のビルド手順](docs/README.md)
 
 > [!NOTE]
-> **プレ `1.0.0` 版（`0.1.0`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
+> **プレ `1.0.0` 版（`0.1.1`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
 
 ## QuantAegis を選ぶ理由
 

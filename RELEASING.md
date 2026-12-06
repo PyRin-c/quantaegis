@@ -113,7 +113,7 @@ Every release MUST pass through all three gates in order.
 > **PyPI / TestPyPI Version Immutability**: Neither PyPI nor TestPyPI allows re-uploading a version string once published (even after deletion). If a post-upload issue occurs, bump to a new version (e.g., `0.1.0a1` or `0.1.0a0.post1`) before retrying.
 
 ### Pre-Release Checklist
-1. Update versions in lockstep across `Cargo.toml`, internal `quantaegis-*` dependency versions in `crates/*/Cargo.toml`, `wasm/package.json`, and `pyproject.toml`, then refresh both `Cargo.lock` and `fuzz/Cargo.lock` (so `--locked` CI and fuzz checks stay in sync).
+1. Update versions in lockstep across `Cargo.toml`, internal `quantaegis-*` dependency versions in `crates/*/Cargo.toml`, `wasm/package.json`, and `pyproject.toml`, then refresh `Cargo.lock`, `fuzz/Cargo.lock`, and `tests/interop/rustcrypto/Cargo.lock` (so `--locked` CI, interop, and fuzz checks stay in sync).
 2. Update [CHANGELOG.md](CHANGELOG.md) (move items from `[Unreleased]` under the new version heading with release date).
 3. Regenerate and verify third-party notices & workspace SBOM:
    ```bash

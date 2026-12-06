@@ -356,18 +356,18 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "quantaegis-drbg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
 ]
 
 [[package]]
 name = "quantaegis-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom",
  "quantaegis-core",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-fips"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-drbg",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-fips-cdylib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-drbg",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-hybrid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "quantaegis-core",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-ml-dsa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-ml-dsa",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-ml-kem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-ml-kem",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom",
  "pyo3",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -463,14 +463,14 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-sha3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
 ]
 
 [[package]]
 name = "quantaegis-slh-dsa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom",
  "quantaegis-core",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom",
  "quantaegis-core",
