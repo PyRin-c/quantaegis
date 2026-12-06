@@ -3,8 +3,8 @@
 //! Parameterized over compile-time FIPS 204 parameter constants so all buffers live on the stack
 //! with zero heap allocation (`#![no_std]`, no `alloc`) and zero external dependencies.
 //!
-//! By default, matrix `A_hat` is generated on the fly row-by-row across keygen, signing, and verification so
-//! stack usage remains well below the 128 KiB default worker-thread stack limit on musl/Alpine
+//! By default, matrix `A_hat` is generated on the fly row-by-row across keygen, signing, and
+//! verification so stack usage remains well below the 128 KiB default worker-thread stack limit on musl/Alpine
 //! Linux and embedded targets, even for ML-DSA-87.
 
 use quantaegis_core::{Error, Result, SecretBytes, Zeroize, ct::ct_eq_slice};
@@ -269,6 +269,7 @@ pub(crate) fn sign_mu_internal_into<
     sig_out: &mut [u8; SIG_LEN],
     mut matrix: Option<&mut [[u32; N]]>,
 ) -> Result<()> {
+    debug_assert!(matrix.as_ref().is_none_or(|entries| entries.len() == K * L));
     let mut decoded = DecodedSk::<K, L>::zero();
     sk_decode_into::<K, L, ETA, SK_LEN>(sk, &mut decoded)?;
 
