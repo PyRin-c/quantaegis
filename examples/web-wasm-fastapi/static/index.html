@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>QuantAegis PQC Secure Drop &amp; Policy Cutover</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script type="module" src="/static/app.mjs"></script>
+  </head>
+  <body>
+    <header class="hero">
+      <div class="hero-inner">
+        <div class="eyebrow">Zero-Bundler Browser Wasm (@quantaegis/wasm) &harr; Python FastAPI (quantaegis)</div>
+        <h1>QuantAegis PQC Secure Drop &amp; Policy Cutover</h1>
+        <p class="subtitle">
+          End-to-end <code>QAEN</code> v1 hybrid encryption (<code>X-Wing</code> / <code>ML-KEM-768</code> +
+          WebCrypto <code>AES-256-GCM</code>), RFC 10073 <code>MLDSA65-Ed25519-SHA512</code> binary-framed
+          signatures, live <code>SecurityPolicy</code> cutover, and honest memory-hygiene boundaries.
+        </p>
+        <div class="trust-banner" role="note">
+          <strong>Local Same-Origin Trust Demo &amp; Pre-1.0 Notice:</strong>
+          The server generates its signing keypair at startup. Verifying <code>/api/v1/bootstrap</code>
+          against the <code>server_sig_pk</code> returned in the same response checks
+          <strong>self-consistency only</strong>; defending against an active MITM requires TLS and an
+          out-of-band pre-trusted/pinned key. Ephemeral browser signing keys prove key possession only, not
+          user identity. QuantAegis is pre-1.0 (external audit not yet completed); see
+          <a href="https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status" target="_blank" rel="noopener noreferrer">SECURITY.md</a>
+          for maturity status and verification scope. Do not submit real secrets.
+        </div>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="column">
+        <!-- Step 0: Bootstrap & Key Bundle -->
+        <article class="card" id="card-bootstrap">
+          <div class="card-header">
+            <h2>0. Wasm Loader &amp; Signed Key Bundle</h2>
+            <span class="badge badge-pending" id="bundle-badge">Loading&hellip;</span>
+          </div>
+          <p class="muted" id="bootstrap-summary">Initializing @quantaegis/wasm (published npm <code>@quantaegis/wasm@0.1.1</code> binary: ~372 KiB / 381,144 B) and checking key bundle&hellip;</p>
+          <dl class="kv-grid" id="bundle-meta">
+            <div><dt>Wasm ABI / SDK</dt><dd id="meta-versions">&mdash;</dd></div>
+            <div><dt>Bundle ID</dt><dd id="meta-bundle-id" class="mono">&mdash;</dd></div>
+            <div><dt>Validity (UTC)</dt><dd id="meta-validity" class="mono">&mdash;</dd></div>
+            <div><dt>ML-KEM-768 SPKI</dt><dd id="meta-spki-status">&mdash;</dd></div>
+          </dl>
+          <details class="details-box">
+            <summary>Inspect RFC 9935 ML-KEM-768 SPKI PEM (derived &amp; matched against signed raw key)</summary>
+            <p class="small-note">
+              X-Wing public keys are exchanged as raw bytes inside the length-prefixed signed key bundle frame,
+              while the server's composite <code>MLDSA65-Ed25519-SHA512</code> verifying key
+              (OID <code>1.3.6.1.5.5.7.6.48</code> finalized in RFC 10073, SPKI/PKCS#8 codec not implemented in
+              <code>v0.1.1</code>) is delivered as Base64url-encoded raw bytes in the top-level
+              <code>/api/v1/bootstrap</code> field <code>server_sig_pk_b64u</code> outside the signed frame.
+            </p>
+            <pre class="code-box" id="spki-pem-pre">&mdash;</pre>
+          </details>
+        </article>
+
+        <!-- Step 1: Secure Drop Form -->
+        <article class="card" id="card-drop">
+          <div class="card-header">
+            <h2>1. Hybrid E2E Encrypted Drop</h2>
+            <span class="badge badge-info" id="policy-badge">Policy: &mdash;</span>
+          </div>
+
+          <form id="drop-form" class="stack">
+            <label class="field">
+              <span>Message to seal in browser (test data only; DOM text is outside JS zeroization scope)</span>
+              <textarea id="plaintext-input" rows="3" maxlength="8192">Incident #2026-042: test payload sealed in browser Wasm with X-Wing + QAEN v1.</textarea>
+            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>KEM Suite (AEAD fixed to AES-256-GCM)</span>
+                <select id="kem-select">
+                  <option value="X-Wing">X-Wing (1,120 B capsule &mdash; Hybrid ML-KEM-768 + X25519)</option>
+                  <option value="ML-KEM-768">ML-KEM-768 (1,088 B capsule &mdash; Non-hybrid PQ)</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="checkbox-field">
+              <input type="checkbox" id="client-sign-toggle" checked />
+              <span>
+                Sign submission with ephemeral <code>MLDSA65-Ed25519</code> browser key
+                (mode locked at challenge issuance; proves ephemeral key possession only)
+              </span>
+            </label>
+
+            <div class="actions">
+              <button type="submit" class="btn btn-primary" id="submit-btn" disabled>Encrypt &amp; Submit</button>
+              <button type="button" class="btn btn-secondary" id="regen-client-key-btn" disabled>Rotate Ephemeral Client Key</button>
+            </div>
+          </form>
+
+          <div class="status-box" id="submit-status" aria-live="polite">Waiting for Wasm initialization&hellip;</div>
+        </article>
+
+        <!-- Step 2: Policy Cutover -->
+        <article class="card" id="card-policy">
+          <div class="card-header">
+            <h2>2. Live SecurityPolicy Cutover</h2>
+            <span class="badge badge-muted" id="toggle-state-badge">Disabled (403)</span>
+          </div>
+          <p class="muted" id="policy-toggle-help">
+            <code>POST /api/v1/admin/policy</code> is disabled by default (HTTP 403). Restart locally with
+            <code>DEMO_ALLOW_POLICY_TOGGLE=1</code> and enter the startup session admin token printed on stderr.
+          </p>
+          <div class="stack">
+            <label class="field">
+              <span>Startup Session Admin Token (kept in JS memory only; cleared on pagehide)</span>
+              <input
+                type="password"
+                id="admin-token-input"
+                autocomplete="off"
+                placeholder="Paste QUANTAEGIS_DEMO_ADMIN_TOKEN from server stderr"
+                disabled
+              />
+            </label>
+            <div class="actions">
+              <button type="button" class="btn btn-secondary" id="policy-cryptrec-btn" disabled>
+                Set CRYPTREC_CATEGORY3_PLUS
+              </button>
+              <button type="button" class="btn btn-accent" id="policy-hybrid-btn" disabled>
+                Cutover to HYBRID_REQUIRED
+              </button>
+            </div>
+            <div class="status-box" id="policy-status" aria-live="polite">
+              Current policy: <strong id="current-policy-text">&mdash;</strong> (epoch <span id="current-epoch-text">&mdash;</span>)
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section class="column">
+        <!-- Wire Telemetry & Verified Receipt -->
+        <article class="card" id="card-telemetry">
+          <div class="card-header">
+            <h2>Wire Anatomy &amp; Verified Receipt</h2>
+            <span class="badge badge-muted" id="receipt-badge">No submission yet</span>
+          </div>
+          <div class="wire-bar" id="wire-bar" aria-label="QAEN v1 byte layout">
+            <span class="wire-seg wire-hdr">QAEN Hdr (10 B)</span>
+            <span class="wire-seg wire-kem" id="wire-kem-seg">KEM CT</span>
+            <span class="wire-seg wire-aead" id="wire-aead-seg">AES-256-GCM + Tag16</span>
+          </div>
+          <dl class="kv-grid">
+            <div><dt>Submission ID</dt><dd id="rcpt-sub-id" class="mono">&mdash;</dd></div>
+            <div><dt>Challenge ID</dt><dd id="rcpt-ch-id" class="mono">&mdash;</dd></div>
+            <div><dt>Suite</dt><dd id="rcpt-suite">&mdash;</dd></div>
+            <div><dt>Policy / Epoch</dt><dd id="rcpt-policy">&mdash;</dd></div>
+            <div><dt>Envelope SHA3-256</dt><dd id="rcpt-sha3" class="mono truncate">&mdash;</dd></div>
+            <div><dt>Client Signed / Sizes</dt><dd id="rcpt-sizes">&mdash;</dd></div>
+            <div><dt>Client Seal + Sign</dt><dd id="rcpt-timing">&mdash;</dd></div>
+            <div><dt>Strict Field Match</dt><dd id="rcpt-match">&mdash;</dd></div>
+          </dl>
+        </article>
+
+        <!-- Step 3: Tamper & Replay Lab -->
+        <article class="card" id="card-tamper">
+          <div class="card-header">
+            <h2>3. Tamper &amp; Replay Lab</h2>
+            <span class="badge badge-info">1-Click Verification</span>
+          </div>
+          <p class="muted">
+            Verify AAD binding (fresh valid challenge + valid client signature, wrong AAD), atomic single-use
+            challenge replay (<code>409</code>), and <code>MLDSA65-Ed25519</code> AND-gate failure on both PQ
+            and Ed25519 signature halves.
+          </p>
+          <div class="lab-grid">
+            <button type="button" class="btn btn-secondary" id="lab-wrong-aad-btn" disabled>
+              Wrong AAD (Expect 400)
+            </button>
+            <button type="button" class="btn btn-secondary" id="lab-replay-btn" disabled>
+              Replay Last Drop (Expect 409)
+            </button>
+            <button type="button" class="btn btn-secondary" id="lab-tamper-pq-btn" disabled>
+              Flip Receipt PQ Bit (sig[0])
+            </button>
+            <button type="button" class="btn btn-secondary" id="lab-tamper-ed-btn" disabled>
+              Flip Receipt Ed25519 Bit (sig[3372])
+            </button>
+          </div>
+          <pre class="code-box" id="lab-output">Submit at least one envelope to enable replay and receipt tamper tests.</pre>
+        </article>
+
+        <!-- Step 4: Honest Memory Hygiene -->
+        <article class="card" id="card-hygiene">
+          <div class="card-header">
+            <h2>4. Memory Hygiene Probe &amp; Honest Boundaries</h2>
+            <span class="badge badge-muted" id="hygiene-badge">Not run</span>
+          </div>
+          <p class="muted">
+            Runs a fresh isolated <code>WebAssembly.instantiate</code> probe (without monkey-patching global
+            <code>WebAssembly.instantiate</code>) and scans linear memory for selected 32-byte secret patterns
+            after <code>quantaegis_wasm_zeroize_free</code> + 128 KiB <code>quantaegis_wasm_scrub_stack</code>.
+          </p>
+          <div class="actions">
+            <button type="button" class="btn btn-secondary" id="hygiene-probe-btn" disabled>
+              Run Isolated 32 B Pattern Probe
+            </button>
+          </div>
+          <pre class="code-box" id="hygiene-output">Click the button above to scan an isolated WASM instance for selected 32-byte secret patterns.</pre>
+          <ul class="boundary-list">
+            <li><strong>Checked in isolated test / CI:</strong> 0 matches for selected 32-byte secret slices (not a blanket zero-residue guarantee across all runtime memory).</li>
+            <li><strong><code>qa.shake256</code> / <code>qa.sha3_256</code> (published <code>0.1.1</code> vs <code>main</code> checkout):</strong> published npm <code>@quantaegis/wasm@0.1.1</code> releases hash/XOF WASM buffers via <code>freePublic</code> without <code>scrubStack()</code> (short-lived Instances also do not provide deterministic explicit zeroization), whereas the current <code>main</code> checkout (<code>QUANTAEGIS_DEMO_LOCAL=1</code>) wipes SHA-3/SHAKE WASM buffers via <code>freeSecret</code> and calls <code>scrubStack()</code>.</li>
+            <li><strong>JS-owned <code>Uint8Array</code> buffers:</strong> cleared via <code>finally &#123; buf.fill(0); &#125;</code> and <code>pagehide</code>.</li>
+            <li><strong>Out of scope:</strong> DOM textarea strings, JS strings, WebCrypto internal <code>CryptoKey</code> storage, and Python immutable <code>bytes</code>.</li>
+          </ul>
+        </article>
+
+        <!-- Step 5: Checklist & Feedback -->
+        <article class="card" id="card-checklist">
+          <div class="card-header">
+            <h2>Demo Checklist &amp; Feedback</h2>
+            <span class="badge badge-muted" id="checklist-badge">0 / 4</span>
+          </div>
+          <ul class="checklist">
+            <li id="chk-xwing">&#9744; Sealed &amp; verified X-Wing drop + receipt</li>
+            <li id="chk-cutover">&#9744; Observed PolicyViolationError (422) after cutover to HYBRID_REQUIRED</li>
+            <li id="chk-tamper">&#9744; Verified tamper / replay / AND-gate rejection</li>
+            <li id="chk-hygiene">&#9744; Ran isolated 32-byte WASM linear-memory pattern probe</li>
+          </ul>
+          <p class="small-note">
+            The feedback link pre-fills only non-sensitive environment metadata (Wasm ABI version and SDK
+            version) &mdash; never plaintext or keys.
+          </p>
+          <a
+            id="feedback-link"
+            class="btn btn-secondary"
+            href="https://github.com/PyRin-c/quantaegis/issues/new?template=demo_feedback.yml"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Share Demo Feedback on GitHub
+          </a>
+        </article>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>
+        QuantAegis &middot; Apache-2.0 &middot; Pre-1.0 evaluation demo &middot;
+        <a href="https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">SECURITY.md</a>
+        &middot; Single-worker local server (<code>reload=False</code>) &middot; Strict CSP &middot; No CORS
+      </p>
+    </footer>
+  </body>
+</html>

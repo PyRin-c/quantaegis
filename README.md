@@ -175,7 +175,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Secrets returned to Python (keys, seeds, shared secrets, decrypted plaintexts, PEM text) live in immutable `bytes` / `str` objects, which the library cannot zeroize. The native side wipes its own copies; keep the lifetime of Python-side secret objects short.
 
 ### WebAssembly (`crates/quantaegis-wasm` + `wasm/`)
-Builds a single self-contained `quantaegis_wasm.wasm` binary (~397 KiB) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
+Builds a single self-contained `quantaegis_wasm.wasm` binary (~372 KiB / 381,144 B in `@quantaegis/wasm@0.1.1`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release
@@ -192,6 +192,9 @@ const { ek, dk } = qa.XWing.keygen();
 const { ct, sharedSecret } = qa.XWing.encaps(ek);
 const recovered = qa.XWing.decaps(dk, ct);
 ```
+
+### Runnable Full-Stack Demo (Browser Wasm <-> Python FastAPI)
+See [`examples/web-wasm-fastapi/`](examples/web-wasm-fastapi/README.md) for a zero-bundler browser `@quantaegis/wasm` <-> Python FastAPI (`quantaegis`) demo covering `X-Wing` / `ML-KEM-768` `QAEN` v1 envelopes, `MLDSA65-Ed25519-SHA512` binary-framed signatures, live `SecurityPolicy` cutover (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`), and an isolated 32-byte WASM linear-memory pattern probe.
 
 ## Toolchain
 

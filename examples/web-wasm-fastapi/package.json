@@ -1,0 +1,14 @@
+{
+  "name": "quantaegis-web-wasm-fastapi-demo",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Zero-bundler Browser Wasm (@quantaegis/wasm) <-> Python FastAPI (quantaegis) PQC Secure Drop & Policy Cutover demo",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@quantaegis/wasm": "0.1.1"
+  },
+  "scripts": {
+    "test": "node --test tests/e2e_interop.test.mjs"
+  }
+}

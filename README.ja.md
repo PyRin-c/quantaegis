@@ -178,7 +178,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Python に返される秘密値（鍵、シード、共有鍵、復号した平文、PEM 文字列）は不変の `bytes` / `str` オブジェクトであり、ライブラリからはゼロ化できません。ネイティブ側は自身のコピーを消去するので、Python 側の秘密オブジェクトはできるだけ短い期間だけ保持してください。
 
 ### WebAssembly（`crates/quantaegis-wasm` + `wasm/`）
-外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（約 397 KiB）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
+外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（`@quantaegis/wasm@0.1.1` で約 372 KiB / 381,144 B）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release
@@ -195,6 +195,9 @@ const { ek, dk } = qa.XWing.keygen();
 const { ct, sharedSecret } = qa.XWing.encaps(ek);
 const recovered = qa.XWing.decaps(dk, ct);
 ```
+
+### 実行可能なミニ構成デモ（ブラウザ Wasm ⇔ Python FastAPI）
+バンドラ不要のブラウザ `@quantaegis/wasm` ⇔ Python FastAPI（`quantaegis`）連携デモは [`examples/web-wasm-fastapi/`](examples/web-wasm-fastapi/README.ja.md) を参照してください。`X-Wing` / `ML-KEM-768` の `QAEN` v1 エンベロープ、長さプレフィックス付き `MLDSA65-Ed25519-SHA512` 署名、`SecurityPolicy` の無停止切替（`CRYPTREC_CATEGORY3_PLUS` → `HYBRID_REQUIRED`）、および独立 WASM インスタンスの指定 32 B パターン検査をローカルで確認できます。
 
 ## 開発環境
 
