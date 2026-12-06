@@ -130,6 +130,8 @@ All implemented components share a single maturity stage, tracked in [SECURITY.m
 
 ## Quick Start (Rust / C ABI / Python / WebAssembly)
 
+[Rust package installation](https://pyrin-c.github.io/quantaegis/en/rust.html) · [C ABI archives](https://pyrin-c.github.io/quantaegis/en/c.html) · [Wasm package installation](https://pyrin-c.github.io/quantaegis/en/wasm.html)
+
 ### Rust Workspace & Verification Gates
 ```bash
 cargo test --all-targets

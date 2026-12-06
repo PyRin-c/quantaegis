@@ -1,5 +1,7 @@
 # Rust の型とクレート
 
+SDK が crates.io に公開されているバージョンでは、アプリケーションに `cargo add quantaegis-sdk` で追加できます。
+
 本文の暗号化には高水準の `quantaegis-sdk` を使います。チェックアウトしたワークスペースのルートで `cargo run --locked -p quantaegis-sdk --example envelope` を実行すると、次の例が復号した本文を確認して終了します。
 
 ```rust

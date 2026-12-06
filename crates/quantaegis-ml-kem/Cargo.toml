@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/quantaegis-ml-kem"
+publish = ["crates-io"]
+categories = ["cryptography", "no-std"]
+keywords = ["post-quantum", "ml-kem", "fips203"]
+# This integration test reads vectors from the repository root.
+exclude = ["/tests/acvp_and_wycheproof.rs"]
 
 [features]
 default = []

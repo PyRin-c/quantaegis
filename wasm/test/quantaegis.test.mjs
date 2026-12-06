@@ -1,20 +1,18 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
-import { QuantAegisWasmError, initQuantAegisWasm } from "../quantaegis.mjs";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const WASM_PATH = resolve(
-  __dirname,
-  "../../target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm",
-);
+const installed = process.env.QUANTAEGIS_TEST_NPM === "1";
+const { QuantAegisWasmError, initQuantAegisWasm } = installed
+  ? await import("@quantaegis/wasm")
+  : await import("../quantaegis.mjs");
+const wasmUrl = installed
+  ? new URL(import.meta.resolve("@quantaegis/wasm/quantaegis_wasm.wasm"))
+  : new URL("../../target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm", import.meta.url);
 
 const toHex = (bytes) => Buffer.from(bytes).toString("hex");
 
-const wasmBytes = await readFile(WASM_PATH);
+const wasmBytes = await readFile(wasmUrl);
 const qa = await initQuantAegisWasm(wasmBytes);
 
 test("WASM ABI metadata and FIPS 202 SHA3-256 / SHAKE256", () => {

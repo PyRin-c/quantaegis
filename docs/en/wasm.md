@@ -1,5 +1,16 @@
 # JavaScript and WebAssembly
 
+For releases that include `@quantaegis/wasm`, install it with `npm install @quantaegis/wasm`. The package includes the ESM wrapper, TypeScript declarations and compiled Wasm. In a Node.js 20+ ESM module:
+
+```js
+import { readFile } from "node:fs/promises";
+import { initQuantAegisWasm } from "@quantaegis/wasm";
+
+const url = new URL(import.meta.resolve("@quantaegis/wasm/quantaegis_wasm.wasm"));
+const qa = await initQuantAegisWasm(await readFile(url));
+console.log(Buffer.from(qa.sha3_256("abc")).toString("hex"));
+```
+
 Build the Wasm module and run the Node.js integration tests from the repository root.
 
 ```sh

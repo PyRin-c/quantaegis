@@ -1,5 +1,7 @@
 # C ABI のヘッダとバッファ
 
+[GitHub Releases](https://github.com/PyRin-c/quantaegis/releases) に対象環境の `quantaegis-ffi` アーカイブがある場合は、同梱のヘッダと共有ライブラリを利用できます。添付の README に C11 サンプルのリンク方法と実行手順があります。
+
 公開ヘッダは関数宣言、鍵・署名・暗号文の長さ、戻り値、バッファの重なりに関する契約をまとめています。対応するライブラリを `cargo build --locked -p quantaegis-ffi --release` で生成し、アプリケーションにリンクします。[関数・定数の一覧](c-declarations.md) · [実行できる C11 サンプル](../reference/smoke.c)
 
 呼び出し側が出力バッファを確保し、ポインタとバイト長を渡します。以下はメッセージの SHA3-256 を計算する関数です。

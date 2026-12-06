@@ -16,6 +16,7 @@ as defined in [RELEASING.md](RELEASING.md).
 - Rust ML-DSA-44/65/87 signing with caller-owned workspace via `SigningKey::sign_into_with_workspace`. It expands the public matrix once per signature and reuses it across attempts without requiring an allocator in the crate.
 - English and Japanese guides for migrating from classical cryptography, with runnable RSA-OAEP/AES-GCM to X-Wing examples covering storage format selection and conditional SQLite updates.
 - Required CI interoperability checks with OpenSSL and RustCrypto for SPKI/PKCS#8 DER and PEM key exchange, with additional SLH-DSA-SHAKE and raw X-Wing coverage. An opt-in Bouncy Castle check verifies RFC 10073 composite signatures locally.
+- crates.io packaging and public API compatibility checks for seven Rust crates, a verified `@quantaegis/wasm` tarball, and standalone C ABI archives for Linux x86_64, macOS arm64 and Windows x64 with per-artifact SBOMs and checksums.
 
 ---
 

@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/quantaegis-sdk"
+publish = ["crates-io"]
+categories = ["cryptography"]
+keywords = ["post-quantum", "envelope-encryption", "crypto-agility"]
+# This integration test reads vectors from the repository root.
+exclude = ["/tests/wycheproof_sdk_and_der.rs"]
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }

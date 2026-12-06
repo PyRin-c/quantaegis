@@ -333,6 +333,10 @@ cleanup:
 
 int main(void) {
     printf("quantaegis-ffi ABI v%u (version %s)\n", quantaegis_abi_version(), quantaegis_version_string());
+    if (quantaegis_abi_version() != QUANTAEGIS_ABI_VERSION) {
+        fprintf(stderr, "Header and shared library ABI versions differ\n");
+        return 1;
+    }
 
     if (test_sha3_256() != 0) {
         return 1;
