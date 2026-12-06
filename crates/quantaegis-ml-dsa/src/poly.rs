@@ -88,8 +88,8 @@ impl Poly {
     /// Up to 8 terms (`L <= 7` in FIPS 204 ML-DSA-87) can be accumulated before calling
     /// [`Poly::reduce_from_u64_acc`], cutting modular reductions by `L`x.
     #[inline]
-    pub(crate) fn pointwise_mul_acc_u64(acc: &mut [u64; N], a: &Self, b: &Self) {
-        for ((slot, &lhs), &rhs) in acc.iter_mut().zip(&a.coeffs).zip(&b.coeffs) {
+    pub(crate) fn pointwise_mul_acc_u64(acc: &mut [u64; N], a: &[u32; N], b: &Self) {
+        for ((slot, &lhs), &rhs) in acc.iter_mut().zip(a).zip(&b.coeffs) {
             *slot += u64::from(lhs) * u64::from(rhs);
         }
     }
