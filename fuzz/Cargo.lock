@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "quantaegis-fuzz"
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-hybrid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "quantaegis-core",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-ml-dsa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-ml-kem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -387,14 +387,14 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-sha3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
 ]
 
 [[package]]
 name = "quantaegis-slh-dsa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",
