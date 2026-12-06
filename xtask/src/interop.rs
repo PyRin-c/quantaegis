@@ -1,10 +1,12 @@
-//! Live bidirectional ML-KEM-768 and ML-KEM-1024 interoperability verification against
-//! Go's official FIPS 140 standard library `crypto/mlkem`.
+//! Live bidirectional interoperability with Go, OpenSSL and Bouncy Castle.
 //!
-//! A missing Go toolchain is always an error. When Go is present but lacks `crypto/mldsa`
+//! Go is the default backend. A missing Go toolchain is an error. When Go lacks `crypto/mldsa`
 //! (Go 1.26+), the ML-DSA checks are reported as `[SKIP]`. By default a SKIP does not fail the run
 //! (convenient for local development with an older Go); in strict mode (`--strict` or
 //! `QUANTAEGIS_INTEROP_STRICT=1`, intended for CI) every SKIP is a failure.
+
+mod bouncycastle;
+mod openssl;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -114,11 +116,40 @@ fn go_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Runs the interop suite; `strict_flag` mirrors the `--strict` command-line flag.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn run(strict_flag: bool) -> Result<(), String> {
-    const ROUNDS: usize = 50;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Backend {
+    #[default]
+    Go,
+    OpenSsl,
+    BouncyCastle,
+}
+
+impl Backend {
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            Some("go") => Ok(Self::Go),
+            Some("openssl") => Ok(Self::OpenSsl),
+            Some("bouncycastle") => Ok(Self::BouncyCastle),
+            _ => Err(String::from(
+                "`--backend` requires `go`, `openssl` or `bouncycastle`",
+            )),
+        }
+    }
+}
+
+/// Runs the selected interop suite; `strict_flag` mirrors `--strict`.
+pub(crate) fn run(backend: Backend, strict_flag: bool) -> Result<(), String> {
     let strict = strict_mode(strict_flag)?;
+    match backend {
+        Backend::Go => run_go(strict),
+        Backend::OpenSsl => openssl::run().map_err(|e| format!("{e:#}")),
+        Backend::BouncyCastle => bouncycastle::run(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_go(strict: bool) -> Result<(), String> {
+    const ROUNDS: usize = 50;
     println!(
         "=== [Interop] Bidirectional Interop: Rust quantaegis-ml-kem <-> Go stdlib crypto/mlkem ==="
     );

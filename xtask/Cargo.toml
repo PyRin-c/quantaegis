@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Hardening, verification & supply-chain automation harness (Go interop, release assembly audit, dudect/ctgrind constant-time checks, SBOM, benchmarks)."
+description = "Hardening, verification & supply-chain automation harness (interop, release assembly audit, dudect/ctgrind constant-time checks, SBOM, benchmarks)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ quantaegis-fips = { path = "../crates/quantaegis-fips", default-features = false
 quantaegis-hybrid = { path = "../crates/quantaegis-hybrid", features = ["std", "hazmat"] }
 quantaegis-ml-dsa = { path = "../crates/quantaegis-ml-dsa", features = ["std", "hazmat"] }
 quantaegis-ml-kem = { path = "../crates/quantaegis-ml-kem", features = ["std", "hazmat"] }
+quantaegis-sdk = { path = "../crates/quantaegis-sdk" }
 quantaegis-sha3 = { path = "../crates/quantaegis-sha3", features = ["std"] }
 quantaegis-slh-dsa = { path = "../crates/quantaegis-slh-dsa", features = ["std", "hazmat"] }
 sha2 = { version = "0.11", default-features = false }

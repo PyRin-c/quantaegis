@@ -126,6 +126,10 @@ These tools are optional locally (not required to contribute) and complement CI:
   ```
 * **Background watch loop (`bacon`)** — run package-scoped `cargo check --locked` or targeted tests automatically on save during local iteration.
 
+### 5.2 Interoperability tests
+
+Run the [interop commands](tests/interop/README.md) from the repository root when changing a primitive or a key codec. The `hardening` CI job runs Go, OpenSSL and RustCrypto on pull requests. The test matrix records each peer's versions, key formats and algorithms.
+
 ---
 
 ## 6. Language & Documentation Policy / ドキュメント言語方針

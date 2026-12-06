@@ -42,6 +42,17 @@ updates:
     commit-message:
       prefix: "chore(deps)"
 
+  - package-ecosystem: "cargo"
+    directory: "/tests/interop/rustcrypto"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "test(deps)"
+
   - package-ecosystem: "docker"
     directory: "/.clusterfuzzlite"
     schedule:

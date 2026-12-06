@@ -35,7 +35,7 @@
 ## QuantAegis を選ぶ理由
 
 - **保存データを段階的に移行できる。** RSA で保護したレコードには既存の読み込み処理を使いながら、新規書き込みを X-Wing に切り替えられます。QuantAegis のエンベロープをすでに保存している場合は、移行中も SDK の鍵リングで既存データを読み続けられます。その移行後は `HybridRequired` で非ハイブリッド方式のエンベロープを拒否できます。[従来の暗号からの移行ガイド](https://pyrin-c.github.io/quantaegis/ja/legacy-migration.html) · [SDK の方式切り替え](https://pyrin-c.github.io/quantaegis/ja/sdk.html#保存済みの暗号文を-x-wing-に切り替える)
-- **既存のツールと標準形式で鍵を交換できる。** ML-KEM・ML-DSA・SLH-DSA-SHAKE の鍵を、SPKI／PKCS#8 の DER・PEM で入出力できます。ML-KEM の共有秘密と ML-DSA の署名は、Go 標準ライブラリとの双方向相互運用を CI で検証しています。 [鍵形式の実装](crates/quantaegis-sdk/src/lib.rs) · [相互運用テスト](tests/interop)
+- **既存のツールと標準形式で鍵を交換できる。** ML-KEM と ML-DSA は OpenSSL・RustCrypto、SLH-DSA-SHAKE は OpenSSL と、SPKI／PKCS#8 の DER・PEM を双方向で交換できることを CI で検証しています。ML-KEM の共有秘密と ML-DSA の署名は Go 標準ライブラリでも照合します。 [鍵形式の実装](crates/quantaegis-sdk/src/lib.rs) · [相互運用テスト](tests/interop)
 - **実行環境が変わっても同じ暗号コアを使える。** Rust・C・Python・WebAssembly が Layer 1 のコアを共有します。コアは `no_std`・`forbid(unsafe_code)` を採用し、ヒープ割り当てと外部ランタイム依存はいずれもゼロです。 [コアの検証範囲](SECURITY.md#evidence-for-the-current-stage)
 - **WebAssembly の処理後に秘密値の残留を検査する。** JS バインディングは、自身が WASM 内に確保した秘密バッファと、シャドウスタックの最大 128 KiB を消去します。回帰テストでは、対象の秘密値のバイト列を WASM 線形メモリ全域から検索します。 [WASM の回帰テスト](wasm/test/quantaegis.test.mjs)
 
@@ -46,7 +46,7 @@
 1. **0からの仕様準拠コア実装（Layer 1）**
    NIST FIPS 180-4（`SHA-256`）・FIPS 198-1（`HMAC-SHA-256`）・SP 800-90A Rev. 1（`HMAC_DRBG(SHA-256)`。SP 800-90B §4.4 RCT/APT ヘルスチェックおよび SP 800-90C RBG2 初期化・再シード規約を含む）・NIST PQC 標準（FIPS 202 / 203 / 204 / 205）を外部暗号ライブラリに頼らずゼロから実装し、`#![no_std]`・`#![forbid(unsafe_code)]`・**外部ランタイム依存ゼロ**を貫徹します（CAVP / CMVP 認証は未取得。[SECURITY.md](SECURITY.md#fips-140-3-validation-status-three-tier-distinction) 参照）。
 2. **暗号実装としての検証規律**
-   公式テストベクタ 6,499 件（NIST ACVP FIPS 180-4/198-1/202/203/204/205・SP 800-90A・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（WASM 線形メモリ内シャドウスタック消去・0 バイト残留検証を含む）、週次の `dudect` 定数時間統計検定（10 実験）および Valgrind `ctgrind` テイント解析、Rust / C / Python / JS 全言語でのオプトイン `hazmat` 分離、ファジング基盤、ライセンス全文同梱・成果物別 CycloneDX 1.5 SBOM、Go 標準ライブラリとの厳格な双方向相互運用テストを備えています。各検証が何を確認し何を確認しないかは [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
+   公式テストベクタ 6,499 件（NIST ACVP FIPS 180-4/198-1/202/203/204/205・SP 800-90A・C2SP Wycheproof v1・X-Wing `draft-11`・`RFC 10073`）、4 アーキテクチャ（`x86_64` / `aarch64` / `wasm32` / `thumbv7em`）のリリースアセンブリ除算命令検査（CI 強制）、秘密値の自動ゼロ化（WASM 線形メモリ内シャドウスタック消去・0 バイト残留検証を含む）、週次の `dudect` 定数時間統計検定（10 実験）および Valgrind `ctgrind` テイント解析、Rust / C / Python / JS 全言語でのオプトイン `hazmat` 分離、ファジング基盤、ライセンス全文同梱・成果物別 CycloneDX 1.5 SBOM、Go・OpenSSL・RustCrypto との厳格な双方向相互運用テストを備えています。各検証の範囲は [SECURITY.md](SECURITY.md#evidence-for-the-current-stage) を参照してください。
 3. **商用移行 SDK と多言語エコシステム展開（Layer 2 / Layer 3）**
    ハイブリッド暗号（CFRG X-Wing、IETF LAMPS Composite `MLDSA65-Ed25519-SHA512`）、ポリシー強制・AEAD エンベロープ・RFC 9935/9881/9909 PEM/DER 鍵交換を Layer 2 に集約し、C ABI・Python（`quantaegis`）・WebAssembly（`@quantaegis/wasm`）へ展開しています。
 
@@ -139,6 +139,8 @@ cargo test --all-targets
 cargo test --release -- --ignored         # 30,000サイクル FIPS 203 累積 + 全 396 件 SLH-DSA ACVP ベクタ
 cargo run --release -p xtask -- asm-audit # Layer 1 リリースアセンブリ監査（除算命令とゼロ化ストア）
 cargo run --release -p xtask -- interop   # Go 標準ライブラリ ML-KEM / ML-DSA 双方向検証
+cargo run --locked --release -p xtask -- interop --backend openssl --strict  # OpenSSL との鍵交換・演算検証
+cargo test --locked --release --manifest-path tests/interop/rustcrypto/Cargo.toml  # RustCrypto 相互運用
 cargo run --release -p xtask -- sbom      # サプライチェーン検証 + CycloneDX 1.5 SBOM 生成
 cargo run --release -p xtask -- ct-check  # dudect タイミング検定（nightly-security.yml 週次 & 手動実行）
 ```
