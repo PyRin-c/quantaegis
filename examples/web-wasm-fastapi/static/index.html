@@ -38,7 +38,7 @@
             <h2>0. Wasm Loader &amp; Signed Key Bundle</h2>
             <span class="badge badge-pending" id="bundle-badge">Loading&hellip;</span>
           </div>
-          <p class="muted" id="bootstrap-summary">Initializing @quantaegis/wasm (~372 KiB / 381,144 B) and checking key bundle&hellip;</p>
+          <p class="muted" id="bootstrap-summary">Initializing @quantaegis/wasm (published npm <code>@quantaegis/wasm@0.1.1</code> binary: ~372 KiB / 381,144 B) and checking key bundle&hellip;</p>
           <dl class="kv-grid" id="bundle-meta">
             <div><dt>Wasm ABI / SDK</dt><dd id="meta-versions">&mdash;</dd></div>
             <div><dt>Bundle ID</dt><dd id="meta-bundle-id" class="mono">&mdash;</dd></div>
@@ -48,9 +48,11 @@
           <details class="details-box">
             <summary>Inspect RFC 9935 ML-KEM-768 SPKI PEM (derived &amp; matched against signed raw key)</summary>
             <p class="small-note">
-              X-Wing and <code>MLDSA65-Ed25519-SHA512</code> (OID <code>1.3.6.1.5.5.7.6.48</code> finalized in
-              RFC 10073; SPKI/PKCS#8 codec not implemented in <code>v0.1.1</code>) are exchanged as raw bytes in
-              the length-prefixed signed bundle.
+              X-Wing public keys are exchanged as raw bytes inside the length-prefixed signed key bundle frame,
+              while the server's composite <code>MLDSA65-Ed25519-SHA512</code> verifying key
+              (<code>server_sig_pk</code>; OID <code>1.3.6.1.5.5.7.6.48</code> finalized in RFC 10073, SPKI/PKCS#8
+              codec not implemented in <code>v0.1.1</code>) is delivered as raw bytes in a top-level
+              <code>/api/v1/bootstrap</code> field outside the signed frame.
             </p>
             <pre class="code-box" id="spki-pem-pre">&mdash;</pre>
           </details>

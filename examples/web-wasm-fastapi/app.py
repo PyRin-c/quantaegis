@@ -143,7 +143,16 @@ def _format_utc_iso(dt: datetime) -> str:
 
 def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
     """Strictly parse an HTTP Host header without trusting X-Forwarded-*."""
-    if not raw_host or any(c.isspace() for c in raw_host) or "/" in raw_host or "@" in raw_host:
+    if (
+        not raw_host
+        or not raw_host.isascii()
+        or any(ord(c) < 0x21 or ord(c) > 0x7E for c in raw_host)
+        or "/" in raw_host
+        or "@" in raw_host
+        or "\\" in raw_host
+        or "?" in raw_host
+        or "#" in raw_host
+    ):
         return None
     if raw_host.startswith("["):
         end_bracket = raw_host.find("]")
@@ -165,7 +174,9 @@ def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
         else:
             return raw_host.lower(), None
 
-    if not port_str.isdigit():
+    if not hostname:
+        return None
+    if not port_str or not port_str.isascii() or not port_str.isdigit() or port_str.startswith("0"):
         return None
     port = int(port_str)
     if port < 1 or port > 65535:
@@ -182,26 +193,39 @@ def _canonical_origin(scheme: str, hostname: str, port: int | None) -> str:
 
 
 def _parse_origin_header(raw_origin: str) -> tuple[str, str, int | None] | None:
-    if not raw_origin or raw_origin == "null" or any(c.isspace() for c in raw_origin):
+    if (
+        not raw_origin
+        or raw_origin == "null"
+        or not raw_origin.isascii()
+        or any(ord(c) < 0x21 or ord(c) > 0x7E for c in raw_origin)
+        or "?" in raw_origin
+        or "#" in raw_origin
+        or "\\" in raw_origin
+    ):
         return None
-    parsed = urlsplit(raw_origin)
-    if parsed.scheme not in ("http", "https"):
+    try:
+        parsed = urlsplit(raw_origin)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
         return None
     if not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
+    if raw_origin.lower() != f"{scheme}://{parsed.netloc.lower()}":
+        return None
     host_parsed = _parse_host_header(parsed.netloc)
     if host_parsed is None:
         return None
     hostname, port = host_parsed
-    return parsed.scheme.lower(), hostname, port
+    return scheme, hostname, port
 
 
 def _check_json_content_type(request: Request) -> None:
-    raw_ct = request.headers.get("content-type", "")
-    parts = [p.strip() for p in raw_ct.split(";") if p.strip()]
-    if not parts or parts[0].lower() != "application/json":
+    ct_values = request.headers.getlist("content-type")
+    if len(ct_values) != 1:
         raise HTTPException(
             status_code=415,
             detail={
@@ -209,8 +233,36 @@ def _check_json_content_type(request: Request) -> None:
                 "detail": "Content-Type must be application/json.",
             },
         )
-    for param in parts[1:]:
-        if param.lower().replace(" ", "") not in ("charset=utf-8", 'charset="utf-8"'):
+    raw_ct = ct_values[0]
+    if not raw_ct or not raw_ct.isascii() or any(ord(c) < 0x20 or ord(c) > 0x7E for c in raw_ct):
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "error": "unsupported_media_type",
+                "detail": "Malformed Content-Type header.",
+            },
+        )
+    raw_parts = raw_ct.split(";")
+    if len(raw_parts) > 2:
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "error": "unsupported_media_type",
+                "detail": "Unsupported Content-Type parameter.",
+            },
+        )
+    media_type = raw_parts[0].strip(" \t")
+    if media_type.lower() != "application/json":
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "error": "unsupported_media_type",
+                "detail": "Content-Type must be application/json.",
+            },
+        )
+    if len(raw_parts) == 2:
+        param = raw_parts[1].strip(" \t")
+        if param.lower() not in ("charset=utf-8", 'charset="utf-8"'):
             raise HTTPException(
                 status_code=415,
                 detail={
@@ -220,8 +272,21 @@ def _check_json_content_type(request: Request) -> None:
             )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON object key")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(_value: str) -> Any:
+    raise ValueError("non-standard JSON constant")
+
+
 async def _read_json_object_bounded(request: Request, max_bytes: int) -> dict[str, Any]:
-    """Stream request body with a hard byte limit before JSON parsing."""
+    """Stream request body with a hard byte limit before strict JSON parsing."""
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
@@ -245,8 +310,12 @@ async def _read_json_object_bounded(request: Request, max_bytes: int) -> dict[st
             detail={"error": "invalid_json", "detail": "Request body must be a JSON object."},
         )
     try:
-        parsed = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(
+            raw_body.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise HTTPException(
             status_code=400,
             detail={"error": "invalid_json", "detail": "Malformed JSON payload."},
@@ -480,14 +549,28 @@ class DemoState:
         return MlDsa65Ed25519.sign(self._server_sig_sk, receipt_frame, ctx=CTX_RECEIPT)
 
     def verify_admin_token(self, provided_token: str | None) -> bool:
-        if not self.allow_policy_toggle or self.admin_token is None or not provided_token:
+        if (
+            not self.allow_policy_toggle
+            or self.admin_token is None
+            or not isinstance(provided_token, str)
+            or not provided_token
+            or not provided_token.isascii()
+        ):
             return False
-        return hmac.compare_digest(provided_token, self.admin_token)
+        return hmac.compare_digest(
+            provided_token.encode("ascii"),
+            self.admin_token.encode("ascii"),
+        )
 
 
 def _validate_host(request: Request, allowed_hosts: frozenset[str]) -> tuple[str, int | None]:
-    raw_host = request.headers.get("host", "")
-    parsed = _parse_host_header(raw_host)
+    host_values = request.headers.getlist("host")
+    if len(host_values) != 1:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "forbidden_host", "detail": "Disallowed Host header."},
+        )
+    parsed = _parse_host_header(host_values[0])
     if parsed is None or parsed[0] not in allowed_hosts:
         raise HTTPException(
             status_code=403,
@@ -506,20 +589,22 @@ def _enforce_same_origin(request: Request, allowed_hosts: frozenset[str]) -> Non
             detail={"error": "forbidden_origin", "detail": "Unsupported request scheme."},
         )
 
-    sec_fetch_site = request.headers.get("sec-fetch-site")
-    if sec_fetch_site is not None and sec_fetch_site.strip().lower() != "same-origin":
+    sec_fetch_values = request.headers.getlist("sec-fetch-site")
+    if len(sec_fetch_values) > 1 or (
+        len(sec_fetch_values) == 1 and sec_fetch_values[0].strip().lower() != "same-origin"
+    ):
         raise HTTPException(
             status_code=403,
             detail={"error": "forbidden_origin", "detail": "Cross-site fetch rejected."},
         )
 
-    raw_origin = request.headers.get("origin")
-    if raw_origin is None:
+    origin_values = request.headers.getlist("origin")
+    if len(origin_values) != 1:
         raise HTTPException(
             status_code=403,
             detail={"error": "forbidden_origin", "detail": "Origin header is required."},
         )
-    parsed_origin = _parse_origin_header(raw_origin)
+    parsed_origin = _parse_origin_header(origin_values[0])
     if parsed_origin is None:
         raise HTTPException(
             status_code=403,
@@ -532,6 +617,36 @@ def _enforce_same_origin(request: Request, allowed_hosts: frozenset[str]) -> Non
             status_code=403,
             detail={"error": "forbidden_origin", "detail": "Cross-origin request rejected."},
         )
+
+
+def _assert_policy_epoch_unchanged(
+    *,
+    current_policy: SecurityPolicy,
+    current_epoch: int,
+    snapshot_epoch: int,
+    kem_name: str,
+) -> None:
+    if current_epoch == snapshot_epoch:
+        return
+    if current_policy == SecurityPolicy.HYBRID_REQUIRED and kem_name != "X-Wing":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "policy_violation",
+                "detail": "Policy cutover to hybrid_required completed during request processing.",
+                "active_policy": current_policy.value,
+                "policy_epoch": current_epoch,
+            },
+        )
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "error": "policy_epoch_changed",
+            "detail": "Security policy changed during request; retry with a fresh challenge.",
+            "active_policy": current_policy.value,
+            "policy_epoch": current_epoch,
+        },
+    )
 
 
 def _apply_security_headers(response: Response) -> Response:
@@ -800,6 +915,17 @@ def create_app(
                 detail={"error": "invalid_request", "detail": "Envelope is too short."},
             )
 
+        vk_key_present = "client_vk_b64u" in body
+        sig_key_present = "client_sig_b64u" in body
+        if vk_key_present != sig_key_present:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_request",
+                    "detail": "client_vk_b64u and client_sig_b64u must either both be provided or both omitted.",
+                },
+            )
+
         vk_present = client_vk_b64u is not None
         sig_present = client_sig_b64u is not None
         if vk_present != sig_present:
@@ -953,26 +1079,12 @@ def create_app(
 
         # Immediate cutover enforcement: re-check policy epoch after decryption completes.
         current_policy, current_epoch = await state.get_policy_snapshot()
-        if current_epoch != snapshot_epoch:
-            if current_policy == SecurityPolicy.HYBRID_REQUIRED and kem_name != "X-Wing":
-                raise HTTPException(
-                    status_code=422,
-                    detail={
-                        "error": "policy_violation",
-                        "detail": "Policy cutover to hybrid_required completed during decryption.",
-                        "active_policy": current_policy.value,
-                        "policy_epoch": current_epoch,
-                    },
-                )
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "policy_epoch_changed",
-                    "detail": "Security policy changed during request; retry with a fresh challenge.",
-                    "active_policy": current_policy.value,
-                    "policy_epoch": current_epoch,
-                },
-            )
+        _assert_policy_epoch_unchanged(
+            current_policy=current_policy,
+            current_epoch=current_epoch,
+            snapshot_epoch=snapshot_epoch,
+            kem_name=kem_name,
+        )
 
         received_at = _format_utc_iso(_utc_now())
         receipt_frame = encode_receipt_frame(
@@ -990,6 +1102,16 @@ def create_app(
             receipt_sig = await anyio.to_thread.run_sync(
                 lambda: state.sign_receipt(receipt_frame)
             )
+
+        # Final commit guard: re-check policy epoch after receipt signing completes so a
+        # cutover finishing while receipt signing was in flight cannot yield a stale 200.
+        final_policy, final_epoch = await state.get_policy_snapshot()
+        _assert_policy_epoch_unchanged(
+            current_policy=final_policy,
+            current_epoch=final_epoch,
+            snapshot_epoch=snapshot_epoch,
+            kem_name=kem_name,
+        )
 
         return {
             "status": "accepted",
@@ -1031,7 +1153,8 @@ def create_app(
                 detail={"error": "rate_limit_exceeded", "detail": "Admin rate limit exceeded."},
             )
 
-        provided_token = request.headers.get("x-demo-admin-token")
+        token_values = request.headers.getlist("x-demo-admin-token")
+        provided_token = token_values[0] if len(token_values) == 1 else None
         if not state.verify_admin_token(provided_token):
             raise HTTPException(
                 status_code=403,

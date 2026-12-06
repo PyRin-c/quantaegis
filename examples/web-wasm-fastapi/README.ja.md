@@ -82,7 +82,7 @@ QUANTAEGIS_DEMO_LOCAL=1 python app.py
 | **受領証（Receipt）** | `quantaegis-demo-receipt-v1` | `submission_id`, `challenge_id`, `kem_name`, `aead_name`, `active_policy`, `policy_epoch`, `sha3_256(envelope)`（32 B）, `received_at`, `client_signed` |
 
 - **SPKI の等価性検証**: `ML-KEM-768` の RFC 9935 SPKI PEM は署名済みの生 `ML-KEM-768` 公開鍵からブラウザ側で直接導出し、`/api/v1/bootstrap` の値との完全一致を確認します。
-- **ハイブリッド鍵形式**: `X-Wing` および `MLDSA65-Ed25519-SHA512`（OID `1.3.6.1.5.5.7.6.48` は RFC 10073 で確定済みですが、QuantAegis `v0.1.1` では SPKI/PKCS#8 コーデック未実装）は署名済み Key Bundle 内で生バイトとして交換します。
+- **ハイブリッド鍵形式**: `X-Wing` 公開鍵は署名済み Key Bundle フレーム内で生バイトとして交換します。一方、サーバの複合署名検証鍵 `MLDSA65-Ed25519-SHA512`（`server_sig_pk`。OID `1.3.6.1.5.5.7.6.48` は RFC 10073 で確定済みですが、QuantAegis `v0.1.1` では SPKI/PKCS#8 コーデック未実装）は、署名フレーム外の `/api/v1/bootstrap` トップレベルフィールドとして生バイトで配信します。
 - **受領証の厳密照合**: ブラウザは `server_sig_pk` で署名を検証するだけでなく、送信時の `submission_id` / `challenge_id` / `kem_name` / `aead_name` / `sha3_256(envelope)` / `client_signed` との厳密一致を確認します。
 
 ### `QAEN` v1 形式と提出物検証順序

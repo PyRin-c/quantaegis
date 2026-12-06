@@ -82,7 +82,7 @@ All three signed payloads use unsigned 32-bit big-endian (`u32 BE`) length prefi
 | **Receipt** | `quantaegis-demo-receipt-v1` | `submission_id`, `challenge_id`, `kem_name`, `aead_name`, `active_policy`, `policy_epoch`, `sha3_256(envelope)` (32 B), `received_at`, `client_signed` |
 
 - **SPKI equivalence**: `ML-KEM-768` RFC 9935 SPKI PEM is derived directly from the verified signed raw `ML-KEM-768` encapsulation key and checked for exact equality with `/api/v1/bootstrap`.
-- **Hybrid key formats**: `X-Wing` and `MLDSA65-Ed25519-SHA512` (OID `1.3.6.1.5.5.7.6.48` is finalized in RFC 10073, while SPKI/PKCS#8 codecs are not implemented in QuantAegis `v0.1.1`) are exchanged as raw bytes inside the signed key bundle.
+- **Hybrid key formats**: `X-Wing` public keys are exchanged as raw bytes inside the signed key bundle frame, while the server's composite `MLDSA65-Ed25519-SHA512` verifying key (`server_sig_pk`, OID `1.3.6.1.5.5.7.6.48` finalized in RFC 10073; SPKI/PKCS#8 codecs not implemented in QuantAegis `v0.1.1`) is delivered as raw bytes in a top-level `/api/v1/bootstrap` field outside the signed key bundle frame.
 - **Receipt verification**: The browser verifies the receipt signature against `server_sig_pk` **and** strictly matches `submission_id`, `challenge_id`, `kem_name`, `aead_name`, `sha3_256(envelope)`, and `client_signed` against what it sent.
 
 ### `QAEN` v1 Wire Format & Submission Pipeline

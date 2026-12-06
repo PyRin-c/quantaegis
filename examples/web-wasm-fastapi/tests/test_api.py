@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import threading
 import uuid
 
 import httpx
@@ -689,5 +690,293 @@ def test_validation_boundaries_origin_limits_and_expiry() -> None:
                 json=p_expired,
             )
             assert r_exp.status_code == 409
+
+    _run(scenario())
+
+
+def test_epoch_cutover_during_receipt_signing_rejects_with_422_and_409() -> None:
+    """Synchronized regression test: policy cutover while receipt signing is in flight."""
+    for kem_name, expected_status, expected_error in (
+        ("ML-KEM-768", 422, "policy_violation"),
+        ("X-Wing", 409, "policy_epoch_changed"),
+    ):
+        app = demo_app.create_app(allow_policy_toggle=True)
+        state = app.state.demo
+        token = state.admin_token
+        assert token is not None
+
+        async def scenario(
+            target_kem: str = kem_name,
+            want_status: int = expected_status,
+            want_error: str = expected_error,
+        ) -> None:
+            loop = asyncio.get_running_loop()
+            entered_sign = asyncio.Event()
+            release_sign = threading.Event()
+            orig_sign = state.sign_receipt
+
+            def synced_sign_receipt(receipt_frame: bytes) -> bytes:
+                loop.call_soon_threadsafe(entered_sign.set)
+                assert release_sign.wait(timeout=5.0), "timed out waiting for cutover release"
+                return orig_sign(receipt_frame)
+
+            state.sign_receipt = synced_sign_receipt  # type: ignore[method-assign]
+
+            async with _build_client(app) as client:
+                boot = (await client.get("/api/v1/bootstrap")).json()
+                ch = (
+                    await client.post("/api/v1/challenge", headers=SAME_ORIGIN_HEADERS, json={})
+                ).json()
+                payload, _, _ = _make_submission_payload(
+                    boot,
+                    challenge_id=ch["challenge_id"],
+                    kem_name=target_kem,
+                    plaintext=b"receipt-signing-epoch-race",
+                    sign_client=True,
+                )
+
+                submit_task = asyncio.create_task(
+                    client.post("/api/v1/submissions", headers=SAME_ORIGIN_HEADERS, json=payload)
+                )
+                await asyncio.wait_for(entered_sign.wait(), timeout=5.0)
+
+                cutover_resp = await client.post(
+                    "/api/v1/admin/policy",
+                    headers={**SAME_ORIGIN_HEADERS, "X-Demo-Admin-Token": token},
+                    json={"policy": "hybrid_required"},
+                )
+                assert cutover_resp.status_code == 200
+                assert cutover_resp.json() == {"active_policy": "hybrid_required", "policy_epoch": 2}
+
+                release_sign.set()
+                submit_resp = await submit_task
+                assert submit_resp.status_code == want_status
+                body = submit_resp.json()
+                assert body["error"] == want_error
+                assert body["active_policy"] == "hybrid_required"
+                assert body["policy_epoch"] == 2
+
+        _run(scenario())
+
+
+def test_duplicate_json_keys_nonstandard_constants_and_one_sided_null_rejected() -> None:
+    app = demo_app.create_app(allow_policy_toggle=True)
+    token = app.state.demo.admin_token
+    assert token is not None
+
+    async def scenario() -> None:
+        async with _build_client(app) as client:
+            boot = (await client.get("/api/v1/bootstrap")).json()
+
+            # Duplicate keys rejected on /challenge, /admin/policy, and /submissions -> 400
+            r_dup_ch = await client.post(
+                "/api/v1/challenge",
+                headers=SAME_ORIGIN_HEADERS,
+                content=b'{"require_client_signature": false, "require_client_signature": true}',
+            )
+            assert r_dup_ch.status_code == 400
+            assert r_dup_ch.json()["error"] == "invalid_json"
+
+            r_dup_admin = await client.post(
+                "/api/v1/admin/policy",
+                headers={**SAME_ORIGIN_HEADERS, "X-Demo-Admin-Token": token},
+                content=b'{"policy": "cryptrec_category3_plus", "policy": "hybrid_required"}',
+            )
+            assert r_dup_admin.status_code == 400
+            assert r_dup_admin.json()["error"] == "invalid_json"
+
+            # Non-standard JSON constants (NaN / Infinity) rejected -> 400
+            for raw_bad in (b'{"require_client_signature": NaN}', b'{"require_client_signature": Infinity}'):
+                r_const = await client.post(
+                    "/api/v1/challenge",
+                    headers=SAME_ORIGIN_HEADERS,
+                    content=raw_bad,
+                )
+                assert r_const.status_code == 400
+                assert r_const.json()["error"] == "invalid_json"
+
+            # Duplicate key on /submissions rejected -> 400
+            ch_opt = (
+                await client.post(
+                    "/api/v1/challenge",
+                    headers=SAME_ORIGIN_HEADERS,
+                    json={"require_client_signature": False},
+                )
+            ).json()
+            base_payload, _, _ = _make_submission_payload(
+                boot,
+                challenge_id=ch_opt["challenge_id"],
+                kem_name="X-Wing",
+                plaintext=b"optional-sig-checks",
+                sign_client=False,
+            )
+            dup_sub_raw = (
+                '{"challenge_id": "'
+                + str(base_payload["challenge_id"])
+                + '", "challenge_id": "'
+                + str(base_payload["challenge_id"])
+                + '", "submission_id": "'
+                + str(base_payload["submission_id"])
+                + '", "envelope_b64u": "'
+                + str(base_payload["envelope_b64u"])
+                + '"}'
+            ).encode("utf-8")
+            r_dup_sub = await client.post(
+                "/api/v1/submissions",
+                headers=SAME_ORIGIN_HEADERS,
+                content=dup_sub_raw,
+            )
+            assert r_dup_sub.status_code == 400
+            assert r_dup_sub.json()["error"] == "invalid_json"
+
+            # Optional signature mode: one-sided explicit null MUST be rejected with 400
+            signed_sample, _, _ = _make_submission_payload(
+                boot,
+                challenge_id=ch_opt["challenge_id"],
+                kem_name="X-Wing",
+                plaintext=b"one-sided-null",
+                sign_client=True,
+            )
+            one_sided_cases = [
+                {**base_payload, "client_vk_b64u": None},
+                {**base_payload, "client_sig_b64u": None},
+                {**signed_sample, "client_vk_b64u": None},
+                {**signed_sample, "client_sig_b64u": None},
+            ]
+            for bad_payload in one_sided_cases:
+                r_bad = await client.post(
+                    "/api/v1/submissions",
+                    headers=SAME_ORIGIN_HEADERS,
+                    json=bad_payload,
+                )
+                assert r_bad.status_code == 400
+                assert r_bad.json()["error"] == "invalid_request"
+
+            # Omitting both keys still succeeds under require_client_signature=False
+            r_ok = await client.post(
+                "/api/v1/submissions",
+                headers=SAME_ORIGIN_HEADERS,
+                json=base_payload,
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["client_signed"] is False
+
+    _run(scenario())
+
+
+def test_malformed_origin_non_ascii_admin_token_and_broken_content_type_guards() -> None:
+    app = demo_app.create_app(allow_policy_toggle=True)
+    token = app.state.demo.admin_token
+    assert token is not None
+
+    async def scenario() -> None:
+        async with _build_client(app) as client:
+            # Malformed Origin headers must return 403 (never 500)
+            bad_origins: list[str | bytes] = [
+                "http://[::1",
+                "http://[bad",
+                "http://127.0.0.1:99999",
+                "http://127.0.0.1:08000",
+                "http://127.0.0.1:8000?",
+                "http://127.0.0.1:8000#",
+                "http://127.0.0.1:8000/",
+                "http://user@127.0.0.1:8000",
+                "null",
+                b"http://127.0.0.1:\xb2",
+            ]
+            for bad_origin in bad_origins:
+                r = await client.post(
+                    "/api/v1/challenge",
+                    headers=[(b"origin", bad_origin if isinstance(bad_origin, bytes) else bad_origin.encode("ascii")), (b"content-type", b"application/json")],
+                    json={},
+                )
+                assert r.status_code == 403, f"expected 403 for Origin={bad_origin!r}, got {r.status_code}"
+
+            # Duplicate Origin headers -> 403
+            r_dup_origin = await client.post(
+                "/api/v1/challenge",
+                headers=[
+                    ("Origin", BASE_URL),
+                    ("Origin", "https://evil.example"),
+                    ("Content-Type", "application/json"),
+                ],
+                json={},
+            )
+            assert r_dup_origin.status_code == 403
+
+            # Non-ASCII admin token must return 403 (never 500 from hmac.compare_digest TypeError)
+            r_non_ascii_tok = await client.post(
+                "/api/v1/admin/policy",
+                headers=[
+                    (b"origin", BASE_URL.encode("ascii")),
+                    (b"content-type", b"application/json"),
+                    (b"sec-fetch-site", b"same-origin"),
+                    (b"x-demo-admin-token", b"tok\xe9n-non-ascii"),
+                ],
+                json={"policy": "hybrid_required"},
+            )
+            assert r_non_ascii_tok.status_code == 403
+            assert r_non_ascii_tok.json()["error"] == "invalid_admin_token"
+
+            # Duplicate X-Demo-Admin-Token headers -> 403
+            r_dup_tok = await client.post(
+                "/api/v1/admin/policy",
+                headers=[
+                    ("Origin", BASE_URL),
+                    ("Content-Type", "application/json"),
+                    ("X-Demo-Admin-Token", token),
+                    ("X-Demo-Admin-Token", "extra"),
+                ],
+                json={"policy": "hybrid_required"},
+            )
+            assert r_dup_tok.status_code == 403
+
+            # Malformed Content-Type headers -> 415
+            bad_content_types: list[str | bytes] = [
+                "application/json;",
+                ";application/json",
+                "application/json;;",
+                "application/json; ch arset=utf-8",
+                "application/json; charset=utf-8; charset=utf-8",
+                "application/json; charset=latin-1",
+                b"application/json; charset=\xe9",
+                "text/plain",
+                "",
+            ]
+            for bad_ct in bad_content_types:
+                r = await client.post(
+                    "/api/v1/challenge",
+                    headers=[
+                        (b"origin", BASE_URL.encode("ascii")),
+                        (b"content-type", bad_ct if isinstance(bad_ct, bytes) else bad_ct.encode("ascii")),
+                    ],
+                    content=b"{}",
+                )
+                assert r.status_code == 415, f"expected 415 for Content-Type={bad_ct!r}, got {r.status_code}"
+
+            # Duplicate Content-Type headers -> 415
+            r_dup_ct = await client.post(
+                "/api/v1/challenge",
+                headers=[
+                    ("Origin", BASE_URL),
+                    ("Content-Type", "application/json"),
+                    ("Content-Type", "text/plain"),
+                ],
+                content=b"{}",
+            )
+            assert r_dup_ct.status_code == 415
+
+            # Valid Content-Type with canonical charset=utf-8 accepted -> 200
+            for good_ct in (
+                "application/json",
+                "application/json; charset=utf-8",
+                'application/json; charset="utf-8"',
+            ):
+                r_ok = await client.post(
+                    "/api/v1/challenge",
+                    headers={"Origin": BASE_URL, "Content-Type": good_ct},
+                    content=b"{}",
+                )
+                assert r_ok.status_code == 200, f"expected 200 for Content-Type={good_ct!r}, got {r_ok.status_code}"
 
     _run(scenario())
