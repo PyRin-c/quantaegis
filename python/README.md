@@ -97,6 +97,8 @@ algorithm, decoded_ek = ml_kem_public_from_spki_pem(pem)
 assert algorithm == "ML-KEM-768" and decoded_ek == ek
 ```
 
+`AgileKem` converts raw public and private KEM keys with `public_from_raw` / `public_to_raw` and `secret_from_raw` / `secret_to_raw`. `AgileSignature` provides `verifying_*_raw`, `signing_*_raw` and `signature_*_raw` conversions with the same `policy` argument. `MlDsa65Ed25519.SEED_LEN` gives the length accepted by `from_seed`. [Conversion methods and exceptions](https://pyrin-c.github.io/quantaegis/en/python.html#convert-raw-keys-and-signatures)
+
 ## Implemented Standards
 
 | Standard | Algorithms / APIs | Role |
@@ -113,7 +115,8 @@ assert algorithm == "ML-KEM-768" and decoded_ek == ek
 ## Security & Memory Hygiene Notes
 
 - **Verified Core & Layered Architecture:** Layer 1 core primitives (`SHA-3`/`SHAKE`, `ML-KEM`, `ML-DSA`, and `SLH-DSA`) are implemented in pure Rust with `#![no_std]`, `#![forbid(unsafe_code)]`, zero external runtime dependencies, and a 4-target release assembly audit (`x86_64`, `aarch64`, `wasm32`, `thumbv7em`). Layer 2 builds hybrid schemes (`XWing`, `MlDsa65Ed25519`) and crypto-agile `Envelope` encryption on top of Layer 1. Verification across the repository includes 6,499 official NIST ACVP (FIPS 180-4/198-1/202/203/204/205 & SP 800-90A), Wycheproof v1, X-Wing (`draft-11`), and RFC 10073 vectors plus bidirectional Go standard library interoperability checks for ML-KEM and ML-DSA. See [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage) for full verification scope.
-- **Python Secret Lifetime:** The native Rust layer zeroizes its own copies of secret material on every exit path, including errors. However, secret values held in Python `bytes` or `str` objects (secret keys, seeds, shared secrets, decrypted plaintexts, private-key PEM text) are immutable and owned by the Python allocator, so the library cannot zeroize them. Keep their lifetime short and avoid logging or unnecessary copies.
+- The native binding uses drop guards for its temporary buffers, including secret key copies, opened plaintext, and SHAKE output. The Python allocator owns the immutable `bytes` and `str` returned to callers. Keep their lifetime short and avoid logging or unnecessary copies.
+- `Envelope.seal`, `Envelope.open` and `Envelope.open_with_keyring` raise `MemoryError` if Python cannot allocate the result `bytes`.
 - **Policy Defaults:** `SecurityPolicy.CRYPTREC_CATEGORY3_PLUS` is the default for SDK key generation, decryption, and key decoding (excluding Category 1/2 algorithms such as `ml-kem-512` and `ml-dsa-44` unless an explicit `policy` is passed).
 - **Hazardous APIs:** Deterministic caller-randomness (`*_derand`) functions for KAT verification are isolated in `quantaegis.hazmat` and should not be used in production code.
 - **Structured Exceptions:** Cryptographic, policy, and serialization failures raise exceptions inheriting from `QuantAegisError(ValueError)` (`VerificationError`, `DecryptionError`, `InvalidKeyError`, `InvalidCiphertextError`, `PolicyViolationError`, `SerializationError`, `UnsupportedAlgorithmError`).

@@ -9,6 +9,7 @@
 | SLH-DSA-SHAKE（128 / 192 / 256） | s・f | s・f | s・f | f |
 | SHA3-256 / 512、SHAKE128 / 256 | 4 種 | 4 種 | 4 種 | SHA3-256、SHAKE256 |
 | Envelope、ポリシー、鍵ローテーション | SDK | SDK | — | — |
+| 生の鍵・署名と Agile フレームの相互変換 | SDK | SDK | — | — |
 | ML-KEM・ML-DSA・SLH-DSA の SPKI / PKCS#8（DER / PEM） | SDK | SDK | — | — |
 | SHA-256、HMAC-SHA-256、HMAC_DRBG の直接呼び出し | drbg クレート | — | — | — |
 

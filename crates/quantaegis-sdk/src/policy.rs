@@ -36,13 +36,20 @@ impl SecurityPolicy {
     ///
     /// Returns [`Error::PolicyViolation`] if `alg` is disallowed.
     pub const fn validate_kem(self, alg: KemAlgorithm) -> Result<()> {
-        let allowed = match self {
-            // `NistPost2030`: every supported KEM is FIPS 203 ML-KEM or the X-Wing hybrid over
-            // ML-KEM-768, all permitted by NIST IR 8547 (see the variant docs). A classical-only
-            // KEM added later must be rejected here.
-            Self::Permissive | Self::NistPost2030 => true,
-            Self::CryptrecCategory3Plus => alg.nist_category() >= 3,
-            Self::HybridRequired => alg.is_hybrid(),
+        // Exhaustive by algorithm so every addition requires a policy decision.
+        let allowed = match alg {
+            KemAlgorithm::MlKem512 => matches!(self, Self::Permissive | Self::NistPost2030),
+            KemAlgorithm::MlKem768 | KemAlgorithm::MlKem1024 => matches!(
+                self,
+                Self::Permissive | Self::NistPost2030 | Self::CryptrecCategory3Plus
+            ),
+            KemAlgorithm::XWing => matches!(
+                self,
+                Self::Permissive
+                    | Self::NistPost2030
+                    | Self::CryptrecCategory3Plus
+                    | Self::HybridRequired
+            ),
         };
 
         if allowed {
@@ -62,13 +69,28 @@ impl SecurityPolicy {
     ///
     /// Returns [`Error::PolicyViolation`] if `alg` is disallowed.
     pub const fn validate_signature(self, alg: SignatureAlgorithm) -> Result<()> {
-        let allowed = match self {
-            // `NistPost2030`: every supported signature is FIPS 204 ML-DSA, FIPS 205 SLH-DSA or
-            // the ML-DSA-65 + Ed25519 composite, all permitted by NIST IR 8547 (see the variant
-            // docs). A classical-only signature added later must be rejected here.
-            Self::Permissive | Self::NistPost2030 => true,
-            Self::CryptrecCategory3Plus => alg.nist_category() >= 3,
-            Self::HybridRequired => alg.is_hybrid(),
+        let allowed = match alg {
+            SignatureAlgorithm::MlDsa44
+            | SignatureAlgorithm::SlhDsaShake128s
+            | SignatureAlgorithm::SlhDsaShake128f => {
+                matches!(self, Self::Permissive | Self::NistPost2030)
+            }
+            SignatureAlgorithm::MlDsa65
+            | SignatureAlgorithm::MlDsa87
+            | SignatureAlgorithm::SlhDsaShake192s
+            | SignatureAlgorithm::SlhDsaShake192f
+            | SignatureAlgorithm::SlhDsaShake256s
+            | SignatureAlgorithm::SlhDsaShake256f => matches!(
+                self,
+                Self::Permissive | Self::NistPost2030 | Self::CryptrecCategory3Plus
+            ),
+            SignatureAlgorithm::MlDsa65Ed25519 => matches!(
+                self,
+                Self::Permissive
+                    | Self::NistPost2030
+                    | Self::CryptrecCategory3Plus
+                    | Self::HybridRequired
+            ),
         };
 
         if allowed {

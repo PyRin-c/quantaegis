@@ -6,6 +6,8 @@ How it works · [X-Wing key combination](x-wing-mechanism.md)
 
 QuantAegis implements revision 11 of the Internet-Draft. The public key is 1,216 bytes, the private key is 32 bytes, and the ciphertext is 1,120 bytes. When checking interoperability, confirm that the other implementation targets the same revision.
 
+Agile KEM keys and `QAEN` v1 envelopes store the draft-11 identifier `0x0201`. If the final RFC is incompatible, it will use a new identifier and `0x0201` will remain readable for draft-11 data. [Release compatibility policy](https://github.com/PyRin-c/quantaegis/blob/main/RELEASING.md#4-draft-standard-compatibility-policy)
+
 ```python
 from quantaegis import XWing
 

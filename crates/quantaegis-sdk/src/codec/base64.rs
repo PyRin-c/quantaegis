@@ -105,9 +105,9 @@ pub(crate) fn encode(src: &[u8], mut emit: impl FnMut(u8)) {
 ///
 /// Rejects lengths that are not a multiple of 4, characters outside the alphabet, `=` anywhere but
 /// the final one or two positions, and non-zero unused bits in the last data character. The empty
-/// string decodes to an empty buffer.
+/// string decodes to an empty buffer. A decoded length above `max_len` is rejected before allocation.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub(crate) fn decode(src: &[u8]) -> Result<SecretVec> {
+pub(crate) fn decode(src: &[u8], max_len: usize) -> Result<SecretVec> {
     let blocks = src.len() / 4;
     if blocks * 4 != src.len() {
         return Err(Error::InvalidEncapsulationKey);
@@ -122,8 +122,12 @@ pub(crate) fn decode(src: &[u8]) -> Result<SecretVec> {
     let second_last = ct_eq_byte(src[src.len() - 2], b'=') & last;
     let pad = usize::from(last) + usize::from(second_last);
 
+    let decoded_len = blocks * 3 - pad;
+    if decoded_len > max_len {
+        return Err(Error::InvalidEncapsulationKey);
+    }
     let full_blocks = blocks - usize::from(pad != 0);
-    let mut out = SecretVec::with_capacity(blocks * 3 - pad);
+    let mut out = SecretVec::with_capacity(decoded_len);
     // Negative as soon as any decoded value is -1 (invalid) or a canonicality check fails.
     let mut err: i16 = 0;
 
@@ -176,7 +180,7 @@ mod tests {
     }
 
     fn dec(src: &[u8]) -> Option<Vec<u8>> {
-        decode(src).ok().map(|v| v.to_vec())
+        decode(src, usize::MAX).ok().map(|v| v.to_vec())
     }
 
     #[test]
@@ -214,6 +218,19 @@ mod tests {
             assert_eq!(encoded_len(plain.len()), encoded.len());
             assert_eq!(dec(encoded).as_deref(), Some(plain));
         }
+    }
+
+    #[test]
+    fn checks_decoded_length_including_padding() {
+        assert_eq!(decode(b"Zm8=", 2).ok().as_deref(), Some(&b"fo"[..]));
+        assert_eq!(
+            decode(b"Zm8=", 1).err(),
+            Some(Error::InvalidEncapsulationKey)
+        );
+        assert_eq!(
+            decode(b"Zm9v", 2).err(),
+            Some(Error::InvalidEncapsulationKey)
+        );
     }
 
     #[test]

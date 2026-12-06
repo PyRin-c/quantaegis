@@ -2,22 +2,21 @@
 //! - **FIPS 202**: SHA3-256, SHA3-512, SHAKE128, SHAKE256
 //! - **FIPS 203**: ML-KEM-512, ML-KEM-768, ML-KEM-1024
 //! - **FIPS 204**: ML-DSA-44, ML-DSA-65, ML-DSA-87
-//! - **CFRG Hybrid**: X-Wing (`ML-KEM-768` + `X25519`)
-//! - **Commercial Migration SDK**: `Envelope` (KEM + AEAD + Policy + Keyring rotation) and
-//!   **RFC 9935** / **RFC 9881** SPKI / PKCS#8 PEM codecs.
+//! - **FIPS 205**: All six SLH-DSA SHAKE parameter sets
+//! - **Hybrid and composite**: X-Wing (draft-11) and MLDSA65-Ed25519-SHA512 (RFC 10073)
+//! - **SDK**: `Envelope`, agile KEM and signature framing, policies, keyrings, and SPKI /
+//!   PKCS#8 DER and PEM codecs for ML-KEM, ML-DSA, and SLH-DSA.
 //!
-//! All heavy cryptographic operations release the Python GIL via `Python::detach`.
+//! Cryptographic operations such as key generation, signing, and envelope encryption release
+//! the Python GIL via `Python::detach`.
 //!
 //! # Secret memory hygiene
-//! Every Rust-side copy of secret material (keys, seeds, derandomization inputs, shared secrets,
-//! decrypted plaintexts, PKCS#8 DER/PEM buffers) is held in a zeroize-on-drop container
-//! (`SecretBytes`, `SecretVec`, `SecretString`), so it is cleared on success, on `?` early
-//! returns, and on unwinding. Secret arguments are borrowed from the caller's `bytes` objects, so
-//! a failed argument conversion leaves no Rust-side copy behind. Python `bytes` / `str` objects
-//! passed in or returned are immutable and owned by the Python allocator; this library cannot
-//! zeroize them.
+//! Binding-owned buffers for copied keys and seeds, decrypted plaintext, SHAKE output, and
+//! PKCS#8 DER/PEM use drop guards (`SecretBytes`, `SecretVec`, `SecretString`). Secret arguments
+//! are borrowed from the caller's `bytes` objects. Python owns the immutable `bytes` and `str`
+//! objects passed in or returned and controls their lifetime.
 
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
 use pyo3::create_exception;
@@ -209,6 +208,12 @@ impl Deref for SecretVec {
     }
 }
 
+impl DerefMut for SecretVec {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 impl Drop for SecretVec {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -241,7 +246,7 @@ const MAX_XOF_OUTPUT: usize = 16 * 1024 * 1024;
 ///
 /// Raises `QuantAegisError` (a `ValueError`) above [`MAX_XOF_OUTPUT`] and `MemoryError` if the
 /// allocation fails.
-fn xof_output_buffer(output_len: usize) -> PyResult<Vec<u8>> {
+fn xof_output_buffer(output_len: usize) -> PyResult<SecretVec> {
     if output_len > MAX_XOF_OUTPUT {
         return Err(QuantAegisError::new_err(format!(
             "output_len {output_len} exceeds the maximum XOF output length of {MAX_XOF_OUTPUT} bytes (16 MiB)"
@@ -251,7 +256,7 @@ fn xof_output_buffer(output_len: usize) -> PyResult<Vec<u8>> {
     buf.try_reserve_exact(output_len)
         .map_err(|_| PyMemoryError::new_err("cannot allocate XOF output buffer"))?;
     buf.resize(output_len, 0);
-    Ok(buf)
+    Ok(SecretVec(buf))
 }
 
 fn parse_policy(name: &str) -> PyResult<SecurityPolicy> {
@@ -302,11 +307,11 @@ fn sha3_512<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
     PyBytes::new(py, &digest)
 }
 
-/// Copies an XOF output into a new Python `bytes` object.
+/// Copies a Rust buffer into a new Python `bytes` object.
 ///
 /// `PyBytes::new` panics if Python cannot allocate the object, and a `PanicException` is not an
 /// `Exception`. `PyBytes::new_with` reports the failure as `MemoryError` instead.
-fn xof_output_to_bytes<'py>(py: Python<'py>, buf: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+fn copy_to_py_bytes<'py>(py: Python<'py>, buf: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
     PyBytes::new_with(py, buf.len(), |out| {
         out.copy_from_slice(buf);
         Ok(())
@@ -321,7 +326,7 @@ fn xof_output_to_bytes<'py>(py: Python<'py>, buf: &[u8]) -> PyResult<Bound<'py, 
 fn shake128<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bound<'py, PyBytes>> {
     let mut buf = xof_output_buffer(output_len)?;
     py.detach(|| Shake128::xof(data, &mut buf));
-    xof_output_to_bytes(py, &buf)
+    copy_to_py_bytes(py, &buf)
 }
 
 /// Computes `SHAKE256(data, output_len * 8)`.
@@ -332,7 +337,7 @@ fn shake128<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bo
 fn shake256<'py>(py: Python<'py>, data: &[u8], output_len: usize) -> PyResult<Bound<'py, PyBytes>> {
     let mut buf = xof_output_buffer(output_len)?;
     py.detach(|| Shake256::xof(data, &mut buf));
-    xof_output_to_bytes(py, &buf)
+    copy_to_py_bytes(py, &buf)
 }
 
 macro_rules! define_py_ml_kem {
@@ -678,7 +683,7 @@ impl PyEnvelope {
             let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
             Envelope::seal(pol, &pk, aead_alg, plaintext, aad).map_err(map_qa_err)
         })?;
-        Ok(PyBytes::new(py, &ct).unbind())
+        Ok(copy_to_py_bytes(py, &ct)?.unbind())
     }
 
     /// Decrypts `envelope` with `secret_key` (agile wire bytes) under `policy`.
@@ -699,7 +704,7 @@ impl PyEnvelope {
                 .map(SecretVec)
                 .map_err(map_decryption_err)
         })?;
-        Ok(PyBytes::new(py, &pt).unbind())
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
     }
 
     /// Decrypts `envelope` using a keyring of agile secret keys for zero-downtime key rotation.
@@ -742,7 +747,7 @@ impl PyEnvelope {
                 .map(SecretVec)
                 .map_err(map_decryption_err)
         })?;
-        Ok(PyBytes::new(py, &pt).unbind())
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
     }
 
     /// Inspects `(kem_name, aead_name, kem_ct_len)` from an envelope header without decrypting.
@@ -864,6 +869,28 @@ impl PyAgileKem {
         let wire = SecretVec(sk.expose_wire_bytes());
         Ok(PyBytes::new(py, &wire).unbind())
     }
+
+    /// Returns the raw encapsulation key from a validated agile public key.
+    #[staticmethod]
+    #[pyo3(signature = (public_key, *, policy = "cryptrec_category3_plus"))]
+    fn public_to_raw(py: Python<'_>, public_key: &[u8], policy: &str) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let pk = py
+            .detach(|| AgilePublicKey::from_wire_bytes(pol, public_key))
+            .map_err(map_key_err)?;
+        Ok(copy_to_py_bytes(py, pk.raw_bytes())?.unbind())
+    }
+
+    /// Returns the raw decapsulation key from a validated agile secret key.
+    #[staticmethod]
+    #[pyo3(signature = (secret_key, *, policy = "cryptrec_category3_plus"))]
+    fn secret_to_raw(py: Python<'_>, secret_key: &[u8], policy: &str) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let sk = py
+            .detach(|| AgileSecretKey::from_wire_bytes(pol, secret_key))
+            .map_err(map_key_err)?;
+        Ok(copy_to_py_bytes(py, sk.expose_raw_bytes())?.unbind())
+    }
 }
 
 /// Self-describing crypto-agile digital signatures and cross-family keyring verification
@@ -873,6 +900,94 @@ struct PyAgileSignature;
 
 #[pymethods]
 impl PyAgileSignature {
+    /// Wraps a raw verifying key in a self-describing agile wire frame.
+    #[staticmethod]
+    #[pyo3(signature = (algorithm, raw_vk, *, policy = "cryptrec_category3_plus"))]
+    fn verifying_from_raw(
+        py: Python<'_>,
+        algorithm: &str,
+        raw_vk: &[u8],
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let alg = parse_sig_alg(algorithm)?;
+        let pol = parse_policy(policy)?;
+        let vk = py
+            .detach(|| AgileVerifyingKey::from_raw(pol, alg, raw_vk))
+            .map_err(map_key_err)?;
+        Ok(copy_to_py_bytes(py, &vk.to_wire_bytes())?.unbind())
+    }
+
+    /// Returns the raw verifying key from a validated agile verifying key.
+    #[staticmethod]
+    #[pyo3(signature = (verifying_key, *, policy = "cryptrec_category3_plus"))]
+    fn verifying_to_raw(
+        py: Python<'_>,
+        verifying_key: &[u8],
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let vk = py
+            .detach(|| AgileVerifyingKey::from_wire_bytes(pol, verifying_key))
+            .map_err(map_key_err)?;
+        Ok(copy_to_py_bytes(py, vk.raw_bytes())?.unbind())
+    }
+
+    /// Wraps a raw signing key in a self-describing agile wire frame.
+    #[staticmethod]
+    #[pyo3(signature = (algorithm, raw_sk, *, policy = "cryptrec_category3_plus"))]
+    fn signing_from_raw(
+        py: Python<'_>,
+        algorithm: &str,
+        raw_sk: &[u8],
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let alg = parse_sig_alg(algorithm)?;
+        let pol = parse_policy(policy)?;
+        let sk = py
+            .detach(|| AgileSigningKey::from_raw(pol, alg, raw_sk))
+            .map_err(map_key_err)?;
+        let wire = SecretVec(sk.expose_wire_bytes());
+        Ok(copy_to_py_bytes(py, &wire)?.unbind())
+    }
+
+    /// Returns the raw signing key from a validated agile signing key.
+    #[staticmethod]
+    #[pyo3(signature = (signing_key, *, policy = "cryptrec_category3_plus"))]
+    fn signing_to_raw(py: Python<'_>, signing_key: &[u8], policy: &str) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let sk = py
+            .detach(|| AgileSigningKey::from_wire_bytes(pol, signing_key))
+            .map_err(map_key_err)?;
+        Ok(copy_to_py_bytes(py, sk.expose_raw_bytes())?.unbind())
+    }
+
+    /// Wraps a correctly sized raw signature in a self-describing agile wire frame.
+    #[staticmethod]
+    #[pyo3(signature = (algorithm, raw_sig, *, policy = "cryptrec_category3_plus"))]
+    fn signature_from_raw(
+        py: Python<'_>,
+        algorithm: &str,
+        raw_sig: &[u8],
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let alg = parse_sig_alg(algorithm)?;
+        let pol = parse_policy(policy)?;
+        pol.validate_signature(alg).map_err(map_qa_err)?;
+        let sig = AgileSignature::from_raw(alg, raw_sig).map_err(map_signature_err)?;
+        Ok(copy_to_py_bytes(py, &sig.to_wire_bytes())?.unbind())
+    }
+
+    /// Returns the raw signature from a well-formed agile signature frame.
+    #[staticmethod]
+    #[pyo3(signature = (signature, *, policy = "cryptrec_category3_plus"))]
+    fn signature_to_raw(py: Python<'_>, signature: &[u8], policy: &str) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
+        pol.validate_signature(sig.algorithm())
+            .map_err(map_qa_err)?;
+        Ok(copy_to_py_bytes(py, sig.raw_bytes())?.unbind())
+    }
+
     /// Generates a self-describing `(verifying_key_wire, signing_key_wire)` agile signing keypair.
     #[staticmethod]
     #[pyo3(signature = (algorithm = "ml-dsa-65", policy = "cryptrec_category3_plus"))]
@@ -1014,8 +1129,8 @@ impl PyAgileSignature {
     /// Inspects and returns the algorithm name declared by an agile signature wire frame.
     #[staticmethod]
     fn inspect_signature(signature: &[u8]) -> PyResult<String> {
-        let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
-        Ok(sig.algorithm().name().to_string())
+        let alg = AgileSignature::wire_algorithm(signature).map_err(map_signature_err)?;
+        Ok(alg.name().to_string())
     }
 }
 
@@ -1568,6 +1683,9 @@ impl PyMlDsa65Ed25519 {
     /// Composite signing key seed size (`64` bytes).
     #[classattr]
     const SK_LEN: usize = mldsa65_ed25519::SK_LEN;
+    /// Length of the seed accepted by `from_seed`.
+    #[classattr]
+    const SEED_LEN: usize = mldsa65_ed25519::SK_LEN;
     /// Composite signature size (`3373` bytes).
     #[classattr]
     const SIG_LEN: usize = mldsa65_ed25519::SIG_LEN;
@@ -1593,7 +1711,7 @@ impl PyMlDsa65Ed25519 {
     /// Derives a `(pk, sk)` composite keypair deterministically from a 64-byte composite seed.
     #[staticmethod]
     fn from_seed(py: Python<'_>, seed: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let seed_arr = exact_secret::<64>(seed, "seed", InvalidKeyError::new_err)?;
+        let seed_arr = exact_secret::<{ Self::SEED_LEN }>(seed, "seed", InvalidKeyError::new_err)?;
         let (vk, sk) = py.detach(|| MlDsa65Ed25519::from_seed(seed_arr.expose_secret()));
         Ok((
             PyBytes::new(py, vk.as_bytes()).unbind(),

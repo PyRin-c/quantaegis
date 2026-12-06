@@ -6,6 +6,8 @@ X-Wing は ML-KEM-768 と楕円曲線鍵共有 X25519 を組み合わせたハ�
 
 QuantAegis が実装する版は Internet-Draft の第 11 版です。公開鍵は 1,216 バイト、秘密鍵は 32 バイト、カプセルは 1,120 バイトです。相互運用先とはこの仕様版も合わせます。
 
+Agile KEM 鍵と `QAEN` v1 エンベロープは draft-11 の識別子 `0x0201` を保存します。最終 RFC に互換性がない場合は新しい識別子を割り当て、`0x0201` の draft-11 データは引き続き読み取れるようにします。[リリース互換性方針](https://github.com/PyRin-c/quantaegis/blob/main/RELEASING.md#4-draft-standard-compatibility-policy)
+
 ```python
 from quantaegis import XWing
 
