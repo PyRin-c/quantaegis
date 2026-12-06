@@ -1,9 +1,10 @@
 # Using QuantAegis
 
-QuantAegis is a Rust toolkit for post-quantum key establishment and digital signatures. The SDK combines key encapsulation with authenticated encryption so you can send a message to someone who has published a recipient key.
+QuantAegis is a Rust toolkit for post-quantum key establishment and digital signatures. To migrate an existing system in stages, protect new data with post-quantum cryptography while keeping your existing reader available for older records.
 
 | What do you want to do? | Start here |
 | --- | --- |
+| Move stored data protected by RSA or another classical scheme to post-quantum cryptography | [Migrate from classical cryptography](legacy-migration.md) |
 | Add encryption and signing to an application and plan a key or algorithm change | [Use the SDK](sdk.md) |
 | Encrypt an order for a recipient and recover its contents | [Send an encrypted message](encrypt.md) |
 | Check the publisher and contents of a release manifest | [Sign a release manifest](sign.md) |
