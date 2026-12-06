@@ -8,6 +8,9 @@
 //! - `interop [--strict]`: Runs live bidirectional ML-KEM-768/1024 and ML-DSA-44/65/87 interop tests
 //!   against Go's official standard library (`crypto/mlkem` and `crypto/mldsa`). In strict mode
 //!   (`--strict` or `QUANTAEGIS_INTEROP_STRICT=1`) every SKIP is a failure.
+//! - `interop --backend openssl`: Exchanges DER/PEM keys with OpenSSL 3.5+ and tests
+//!   bidirectional ML-KEM, ML-DSA, and SLH-DSA-SHAKE operations.
+//! - `interop --backend bouncycastle`: Tests RFC 10073 composite signatures with Bouncy Castle.
 //! - `ct-check`: Executes `dudect`-style interleaved Welch's t-test statistical timing leakage
 //!   checks on ML-KEM-768 decapsulation and constant-time primitives
 //!   (`QUANTAEGIS_CT_SAMPLES` samples per class, default 100,000).
@@ -37,7 +40,8 @@ Commands:
   asm-audit [--target <triple>]  Release assembly audit: no hardware division instructions in the
                                  Layer 1 crates and surviving zero stores in quantaegis-core
                                  zeroize_* routines (default target: host)
-  interop [--strict]             Live ML-KEM / ML-DSA interop against Go's standard library
+  interop [--backend go|openssl|bouncycastle] [--strict]
+                                 Live interop against Go (default), OpenSSL or Bouncy Castle
   ct-check                       dudect-style constant-time timing check (10 experiments)
   ctgrind                        Valgrind Memcheck taint-tracking CT check (run under valgrind)
   bench                          Release benchmarks (alongside Go when available)
@@ -55,7 +59,9 @@ Commands:
 
 Environment:
   QUANTAEGIS_CT_SAMPLES=<n>      ct-check timing samples per class (default 100000, minimum 100)
-  QUANTAEGIS_INTEROP_STRICT=1    interop: treat every SKIP as a failure (same as --strict)";
+  QUANTAEGIS_INTEROP_STRICT=1    interop: treat every SKIP as a failure (same as --strict)
+  QUANTAEGIS_OPENSSL=<path>      interop: alternate OpenSSL executable (default: openssl on PATH)
+  QUANTAEGIS_BCPROV_JAR=<path>   interop: required bcprov-jdk18on jar for the Bouncy Castle backend";
 
 /// Options accepted after the subcommand.
 #[allow(clippy::struct_excessive_bools)]
@@ -63,6 +69,7 @@ Environment:
 struct Options {
     target: Option<String>,
     strict: bool,
+    interop_backend: interop::Backend,
     release_dir: Option<String>,
     release_out: Option<String>,
     fips_path: Option<String>,
@@ -84,6 +91,12 @@ fn parse_options(cmd: &str, args: &[String]) -> Result<Options, String> {
                 opts.target = Some(triple.clone());
             }
             ("interop" | "all", "--strict") => opts.strict = true,
+            ("interop", "--backend") => {
+                opts.interop_backend = interop::Backend::parse(iter.next().map(String::as_str))?;
+            }
+            ("interop", flag) if flag.starts_with("--backend=") => {
+                opts.interop_backend = interop::Backend::parse(flag.strip_prefix("--backend="))?;
+            }
             ("asm-audit", flag) => {
                 let triple = flag
                     .strip_prefix("--target=")
@@ -206,7 +219,7 @@ fn main() -> ExitCode {
 
     let res = match cmd {
         "asm-audit" => asm_audit::run(opts.target.as_deref()),
-        "interop" => interop::run(opts.strict),
+        "interop" => interop::run(opts.interop_backend, opts.strict),
         "ct-check" => ct_check::run(),
         "ctgrind" => ctgrind::run(),
         "bench" => bench::run(),
@@ -223,7 +236,7 @@ fn main() -> ExitCode {
             opts.skip_cargo_tree,
         ),
         _ => asm_audit::run(None)
-            .and_then(|()| interop::run(opts.strict))
+            .and_then(|()| interop::run(interop::Backend::Go, opts.strict))
             .and_then(|()| ct_check::run())
             .and_then(|()| bench::run())
             .and_then(|()| sbom::run(None, None)),
@@ -257,6 +270,13 @@ mod tests {
         let opts =
             parse_options("interop", &args(&["--strict"])).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(opts.strict);
+        let opts = parse_options("interop", &args(&["--backend", "openssl", "--strict"]))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(opts.interop_backend, super::interop::Backend::OpenSsl);
+        assert!(opts.strict);
+        let opts = parse_options("interop", &args(&["--backend=bouncycastle"]))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(opts.interop_backend, super::interop::Backend::BouncyCastle);
         let opts = parse_options(
             "fips-seal",
             &args(&[
@@ -285,6 +305,9 @@ mod tests {
         assert!(parse_options("asm-audit", &args(&["--target="])).is_err());
         assert!(parse_options("asm-audit", &args(&["--strict"])).is_err());
         assert!(parse_options("interop", &args(&["--target", "x"])).is_err());
+        assert!(parse_options("interop", &args(&["--backend"])).is_err());
+        assert!(parse_options("interop", &args(&["--backend", "unknown"])).is_err());
+        assert!(parse_options("interop", &args(&["--backend="])).is_err());
         assert!(parse_options("sbom", &args(&["--verbose"])).is_err());
         assert!(parse_options("ct-check", &args(&["10"])).is_err());
         assert!(parse_options("fips-seal", &args(&[])).is_err());

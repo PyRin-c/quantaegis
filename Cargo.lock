@@ -621,6 +621,7 @@ dependencies = [
  "quantaegis-hybrid",
  "quantaegis-ml-dsa",
  "quantaegis-ml-kem",
+ "quantaegis-sdk",
  "quantaegis-sha3",
  "quantaegis-slh-dsa",
  "sha2",

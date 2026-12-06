@@ -56,7 +56,9 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown,thumbv7em-none-eabihf
       - name: Check formatting (rustfmt)
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path tests/interop/rustcrypto/Cargo.toml -- --check
       - name: Verify lockstep versions across Cargo.toml, workspace crates, wasm/package.json, and pyproject.toml
         run: |
           python3 - <<'PY'
@@ -99,6 +101,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: lint
+          workspaces: |
+            . -> target
+            tests/interop/rustcrypto -> target
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Clippy (Rust + C ABI + FIPS cdylib + PyO3 + WASM)
         run: |
@@ -109,6 +114,7 @@ jobs:
           cargo clippy --locked -p quantaegis-python --features extension-module,abi3-py310,abi3t-py315 -- -D warnings
           cargo clippy --locked -p quantaegis-wasm --all-targets -- -D warnings
           cargo clippy --locked -p quantaegis-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked --manifest-path tests/interop/rustcrypto/Cargo.toml --all-targets -- -D warnings
       - name: no_std Check (thumbv7em + wasm32)
         run: |
           cargo check --locked -p quantaegis-core -p quantaegis-sha3 -p quantaegis-drbg -p quantaegis-ml-kem -p quantaegis-ml-dsa -p quantaegis-slh-dsa -p quantaegis-fips -p quantaegis-hybrid --no-default-features --target thumbv7em-none-eabihf
@@ -146,8 +152,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: msrv-1.88
+          workspaces: |
+            . -> target
+            tests/interop/rustcrypto -> target
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets --locked
+      - name: Check RustCrypto interop at the MSRV
+        run: cargo check --locked --manifest-path tests/interop/rustcrypto/Cargo.toml --all-targets
 
   # ---------------------------------------------------------------------------
   # 3. Ubuntu Rust workspace, C11 smoke, and full release ignored KAT suite
@@ -755,7 +766,8 @@ jobs:
   # ---------------------------------------------------------------------------
   hardening:
     name: Hardening, Interop & SBOM
-    runs-on: ubuntu-latest
+    # The 26.04 runner includes OpenSSL 3.5 LTS with the default PQ algorithms.
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -770,6 +782,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: hardening
+          workspaces: |
+            . -> target
+            tests/interop/rustcrypto -> target
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Release assembly audit across x86_64, aarch64, wasm32 and thumbv7em
         run: |
@@ -779,6 +794,12 @@ jobs:
           cargo run --locked --release -p xtask -- asm-audit --target thumbv7em-none-eabihf
       - name: Live bidirectional interop against Go stdlib (strict mode)
         run: cargo run --locked --release -p xtask -- interop --strict
+      - name: Live bidirectional interop and DER/PEM key exchange against OpenSSL
+        env:
+          QUANTAEGIS_OPENSSL: /usr/bin/openssl
+        run: cargo run --locked --release -p xtask -- interop --backend openssl --strict
+      - name: Live bidirectional interop and DER/PEM key exchange against RustCrypto
+        run: cargo test --locked --manifest-path tests/interop/rustcrypto/Cargo.toml --release
       - name: Supply-chain gate, CycloneDX 1.5 SBOM & THIRD_PARTY_NOTICES check
         run: |
           cargo run --locked --release -p xtask -- sbom
@@ -791,6 +812,11 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           manifest-path: ./fuzz/Cargo.toml
+          arguments: --all-features --locked --config ./deny.toml
+      - name: Enforce deny.toml supply-chain policy on RustCrypto interop (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ./tests/interop/rustcrypto/Cargo.toml
           arguments: --all-features --locked --config ./deny.toml
 
   # ---------------------------------------------------------------------------

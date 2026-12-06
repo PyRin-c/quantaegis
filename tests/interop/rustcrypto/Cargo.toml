@@ -1,0 +1,21 @@
+[package]
+name = "quantaegis-rustcrypto-interop"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+
+# Keep reference implementations and their lockfile outside the product workspace.
+[workspace]
+
+[dependencies]
+ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
+ml-kem = { version = "=0.3.4", features = ["getrandom", "pem", "zeroize"] }
+x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
+quantaegis-core = { path = "../../../crates/quantaegis-core" }
+quantaegis-hybrid = { path = "../../../crates/quantaegis-hybrid", features = ["hazmat"] }
+quantaegis-ml-dsa = { path = "../../../crates/quantaegis-ml-dsa" }
+quantaegis-ml-kem = { path = "../../../crates/quantaegis-ml-kem", features = ["hazmat"] }
+quantaegis-sdk = { path = "../../../crates/quantaegis-sdk" }

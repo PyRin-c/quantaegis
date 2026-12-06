@@ -28,7 +28,7 @@ default-members = [
     "crates/quantaegis-sdk",
     "crates/quantaegis-ffi",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "tests/interop/rustcrypto"]
 
 [workspace.package]
 version = "0.1.0"
