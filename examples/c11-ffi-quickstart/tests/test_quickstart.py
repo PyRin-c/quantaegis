@@ -312,6 +312,45 @@ class TestC11FfiQuickstart(unittest.TestCase):
                 finally:
                     in_place_payload.unlink()
 
+            # 4. Existing hardlink aliasing --payload -> rejected via samefile, payload untouched
+            hardlink_to_payload = root / "pk_hardlink_to_payload.bin"
+            os.link(payload, hardlink_to_payload)
+            try:
+                with self.assertRaises(ValueError):
+                    sign_manifest_files(
+                        payload_path=payload,
+                        product="quantaegis-agent",
+                        version="0.2.0",
+                        out_dir=out_dir,
+                        pk_out=hardlink_to_payload,
+                    )
+                self.assertEqual(payload.read_bytes(), original_bytes)
+                self.assertFalse((out_dir / "manifest.bin").exists())
+                self.assertFalse((out_dir / "manifest.sig").exists())
+            finally:
+                hardlink_to_payload.unlink()
+
+            # 5. Existing hardlink aliasing output manifest.sig -> rejected via samefile, existing file untouched
+            existing_sig = out_dir / "manifest.sig"
+            existing_sig_bytes = b"pre-existing-signature-sentinel"
+            existing_sig.write_bytes(existing_sig_bytes)
+            hardlink_to_sig = root / "pk_hardlink_to_sig.bin"
+            os.link(existing_sig, hardlink_to_sig)
+            try:
+                with self.assertRaises(ValueError):
+                    sign_manifest_files(
+                        payload_path=payload,
+                        product="quantaegis-agent",
+                        version="0.2.0",
+                        out_dir=out_dir,
+                        pk_out=hardlink_to_sig,
+                    )
+                self.assertEqual(existing_sig.read_bytes(), existing_sig_bytes)
+                self.assertFalse((out_dir / "manifest.bin").exists())
+            finally:
+                hardlink_to_sig.unlink()
+                existing_sig.unlink()
+
     def test_flow1_negative_stage_by_stage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

@@ -73,13 +73,12 @@ def verify_macos_relocation(dylib_path: Path, exe_path: Path, expected_rpath: st
     otool_id = subprocess.check_output(["otool", "-D", str(dylib_path)], text=True)
     id_lines = [line.strip() for line in otool_id.splitlines() if line.strip()]
     if len(id_lines) < 2 or id_lines[-1] != "@rpath/libquantaegis_ffi.dylib":
-        ffi_root = dylib_path.parent.parent
         raise RuntimeError(
             f"macOS dylib {dylib_path} has non-relocatable LC_ID_DYLIB ({id_lines[-1] if id_lines else otool_id!r}); "
-            "if using the initially published v0.2.0 macOS archive, extract the archive first, run:\n"
-            f"  install_name_tool -id @rpath/libquantaegis_ffi.dylib '{dylib_path}'\n"
-            f"  codesign --force --sign - '{dylib_path}'\n"
-            f"and re-run with --ffi-dir '{ffi_root}' (instead of --archive)."
+            "if using the initially published v0.2.0 macOS archive, extract the archive to a persistent directory <FFI_DIR>, run:\n"
+            '  install_name_tool -id @rpath/libquantaegis_ffi.dylib "<FFI_DIR>/lib/libquantaegis_ffi.dylib"\n'
+            '  codesign --force --sign - "<FFI_DIR>/lib/libquantaegis_ffi.dylib"\n'
+            'and re-run with --ffi-dir "<FFI_DIR>" (instead of --archive).'
         )
 
     otool_deps = subprocess.check_output(["otool", "-L", str(exe_path)], text=True)

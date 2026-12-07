@@ -50,24 +50,39 @@ def _validate_no_path_collisions(
     manifest_path: Path,
     sig_path: Path,
 ) -> None:
-    """Rejects any alias/collision between input payload and all outputs before writing."""
+    """Rejects path aliases, hardlinks, and filesystem-equivalent collisions before writing."""
     labeled = (
         ("payload", payload_path),
         ("pk_out", pk_path),
         ("manifest", manifest_path),
         ("sig", sig_path),
     )
-    seen: dict[str, tuple[str, Path]] = {}
+    resolved_entries: list[tuple[str, Path]] = []
+    seen_keys: dict[str, tuple[str, Path]] = {}
     for label, path in labeled:
         resolved = path.resolve()
         key = os.path.normcase(str(resolved))
-        if key in seen:
-            prev_label, prev_path = seen[key]
+        if key in seen_keys:
+            prev_label, prev_path = seen_keys[key]
             raise ValueError(
                 f"path collision between {prev_label} ({prev_path}) and {label} ({resolved}); "
                 "refusing to overwrite"
             )
-        seen[key] = (label, resolved)
+        seen_keys[key] = (label, resolved)
+        resolved_entries.append((label, resolved))
+
+    # Also catch existing hardlinks and case-insensitive filesystem aliases via os.path.samefile.
+    for i, (label_a, path_a) in enumerate(resolved_entries):
+        for label_b, path_b in resolved_entries[i + 1 :]:
+            try:
+                is_same = os.path.samefile(path_a, path_b)
+            except OSError:
+                is_same = False
+            if is_same:
+                raise ValueError(
+                    f"filesystem identity collision (samefile) between {label_a} ({path_a}) "
+                    f"and {label_b} ({path_b}); refusing to overwrite"
+                )
 
 
 def sign_manifest_files(
