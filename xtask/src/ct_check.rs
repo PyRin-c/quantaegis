@@ -565,7 +565,9 @@ mod tests {
         let ones: usize = order.iter().map(|&c| usize::from(c)).sum();
         assert_eq!(ones, 40);
         assert!(order.iter().all(|&c| c <= 1));
-        for (pair_idx, pair) in order.chunks_exact(2).enumerate() {
+        let (pairs, rem) = order.as_chunks::<2>();
+        assert!(rem.is_empty());
+        for (pair_idx, pair) in pairs.iter().enumerate() {
             if pair_idx % 2 == 0 {
                 assert_eq!(pair, &[0, 1]);
             } else {
@@ -575,7 +577,9 @@ mod tests {
 
         // All-ones bits select (1, 0) for every pair while remaining balanced at every pair boundary.
         let ones_order = class_order(40, &[0xFFu8; 5]);
-        assert!(ones_order.chunks_exact(2).all(|pair| pair == [1, 0]));
+        let (ones_pairs, ones_rem) = ones_order.as_chunks::<2>();
+        assert!(ones_rem.is_empty());
+        assert!(ones_pairs.iter().all(|pair| pair == &[1, 0]));
     }
 
     const _: () = assert!(DEFAULT_SAMPLES_PER_CLASS >= 100_000);
