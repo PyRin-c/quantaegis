@@ -271,15 +271,43 @@ class TestOpenSslX509Interop(unittest.TestCase):
                         os_name="nt", version_info=ver, implementation_name="cpython"
                     )
 
-        # Non-CPython implementations on Windows are rejected conservatively.
-        for ver in ((3, 11, 10), (3, 13, 0)):
-            with self.subTest(rejected_windows_pypy=ver):
+        # Pre-releases (such as 3.13.0a6 before CVE-2024-4030 landed) and non-CPython
+        # implementations on Windows are rejected conservatively.
+        prerelease_cases = [
+            ((3, 10, 15), "alpha"),
+            ((3, 11, 10), "beta"),
+            ((3, 12, 4), "candidate"),
+            ((3, 13, 0), "alpha"),
+            ((3, 13, 0), "beta"),
+            ((3, 13, 0), "candidate"),
+            ((3, 14, 0), "alpha"),
+        ]
+        for ver, level in prerelease_cases:
+            with self.subTest(rejected_windows_prerelease=(ver, level)):
                 self.assertFalse(
-                    interop.is_windows_private_tempdir_supported(ver, "pypy")
+                    interop.is_windows_private_tempdir_supported(
+                        ver, "cpython", level
+                    )
                 )
                 with self.assertRaises(RuntimeError):
                     interop.ensure_private_tempdir_supported(
-                        os_name="nt", version_info=ver, implementation_name="pypy"
+                        os_name="nt",
+                        version_info=ver,
+                        implementation_name="cpython",
+                        releaselevel=level,
+                    )
+
+        for ver in ((3, 11, 10), (3, 13, 0)):
+            with self.subTest(rejected_windows_pypy=ver):
+                self.assertFalse(
+                    interop.is_windows_private_tempdir_supported(ver, "pypy", "final")
+                )
+                with self.assertRaises(RuntimeError):
+                    interop.ensure_private_tempdir_supported(
+                        os_name="nt",
+                        version_info=ver,
+                        implementation_name="pypy",
+                        releaselevel="final",
                     )
 
         accepted_versions = [
@@ -293,18 +321,35 @@ class TestOpenSslX509Interop(unittest.TestCase):
         for ver in accepted_versions:
             with self.subTest(accepted_windows_cpython=ver):
                 self.assertTrue(
-                    interop.is_windows_private_tempdir_supported(ver, "cpython")
+                    interop.is_windows_private_tempdir_supported(
+                        ver, "cpython", "final"
+                    )
                 )
                 interop.ensure_private_tempdir_supported(
-                    os_name="nt", version_info=ver, implementation_name="cpython"
+                    os_name="nt",
+                    version_info=ver,
+                    implementation_name="cpython",
+                    releaselevel="final",
                 )
 
         # POSIX enforces 0700/0600 explicitly regardless of Windows CVE-2024-4030 patch level.
         interop.ensure_private_tempdir_supported(
-            os_name="posix", version_info=(3, 10, 0), implementation_name="cpython"
+            os_name="posix",
+            version_info=(3, 10, 0),
+            implementation_name="cpython",
+            releaselevel="final",
         )
         interop.ensure_private_tempdir_supported(
-            os_name="posix", version_info=(3, 11, 0), implementation_name="pypy"
+            os_name="posix",
+            version_info=(3, 13, 0),
+            implementation_name="cpython",
+            releaselevel="alpha",
+        )
+        interop.ensure_private_tempdir_supported(
+            os_name="posix",
+            version_info=(3, 11, 0),
+            implementation_name="pypy",
+            releaselevel="final",
         )
 
     def test_csr_requested_extensions_are_not_copied_to_leaf(self) -> None:

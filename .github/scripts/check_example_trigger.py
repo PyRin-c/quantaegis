@@ -46,8 +46,15 @@ WATCH_EXACT: frozenset[str] = frozenset(
 
 
 def sanitize_for_console(text: str) -> str:
-    """Return a pure-ASCII representation safe for cp1252 and non-UTF-8 streams."""
-    return text.encode("ascii", errors="backslashreplace").decode("ascii")
+    """Return printable ASCII only, escaping non-ASCII and ASCII control characters."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E:
+            out.append(ch)
+        else:
+            out.append(ch.encode("unicode_escape").decode("ascii"))
+    return "".join(out)
 
 
 def is_watched_path(path: str) -> bool:
@@ -109,7 +116,7 @@ def decide_trigger(
         return True, f"git cat-file failed to execute ({type(exc).__name__}); fail-open"
 
     if has_base.returncode != 0:
-        return True, f"base commit {sanitize_for_console(base)} unreachable; fail-open"
+        return True, "base commit unreachable; fail-open"
 
     try:
         diff = subprocess.run(
@@ -128,9 +135,8 @@ def decide_trigger(
     changed = parse_git_diff_z(diff.stdout)
     matched = [path for path in changed if is_watched_path(path)]
     if matched:
-        sample = sanitize_for_console(matched[0])
-        return True, f"matched {len(matched)} path(s), e.g. {sample}"
-    return False, f"no relevant changes across {len(changed)} path(s)"
+        return True, f"matched {len(matched)} of {len(changed)} changed path(s)"
+    return False, f"no relevant changes across {len(changed)} changed path(s)"
 
 
 def write_github_output(output_path: str | None, should_run: bool) -> None:

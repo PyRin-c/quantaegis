@@ -162,13 +162,15 @@ def ensure_supported_openssl(
 def is_windows_private_tempdir_supported(
     version_info: tuple[int, int, int],
     implementation_name: str = "cpython",
+    releaselevel: str = "final",
 ) -> bool:
     """Return True iff the Windows Python runtime enforces private ACLs in mkdtemp.
 
     CPython added private owner-only DACLs for `tempfile.TemporaryDirectory()`
-    on Windows (CVE-2024-4030) in 3.10.15, 3.11.10, 3.12.4, and 3.13.0+.
+    on Windows (CVE-2024-4030) in final releases 3.10.15, 3.11.10, 3.12.4, and
+    3.13.0+. Pre-releases (e.g., 3.13.0a6) and non-CPython builds are rejected.
     """
-    if implementation_name != "cpython":
+    if implementation_name != "cpython" or releaselevel != "final":
         return False
     if version_info < (3, 10, 15):
         return False
@@ -184,6 +186,7 @@ def ensure_private_tempdir_supported(
     os_name: str | None = None,
     version_info: tuple[int, int, int] | None = None,
     implementation_name: str | None = None,
+    releaselevel: str | None = None,
 ) -> None:
     """Reject Windows Python runtimes whose TemporaryDirectory lacks private ACLs."""
     active_os = os.name if os_name is None else os_name
@@ -197,12 +200,16 @@ def ensure_private_tempdir_supported(
     active_impl = (
         sys.implementation.name if implementation_name is None else implementation_name
     )
-    if not is_windows_private_tempdir_supported(active_ver, active_impl):
+    active_level = (
+        sys.version_info.releaselevel if releaselevel is None else releaselevel
+    )
+    if not is_windows_private_tempdir_supported(active_ver, active_impl, active_level):
         ver_str = ".".join(str(part) for part in active_ver)
         raise RuntimeError(
-            "On Windows, this example requires CPython 3.10.15+, 3.11.10+, 3.12.4+, "
-            "or 3.13+ so tempfile.TemporaryDirectory() enforces private owner-only "
-            f"ACLs for temporary private-key files (CVE-2024-4030); found {active_impl} {ver_str}."
+            "On Windows, this example requires a final (stable) CPython release "
+            "(3.10.15+, 3.11.10+, 3.12.4+, or 3.13.0+) so tempfile.TemporaryDirectory() "
+            "enforces private owner-only ACLs for temporary private-key files "
+            f"(CVE-2024-4030); found {active_impl} {ver_str} (releaselevel={active_level!r})."
         )
 
 
