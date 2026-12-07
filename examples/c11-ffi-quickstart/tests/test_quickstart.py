@@ -351,6 +351,33 @@ class TestC11FfiQuickstart(unittest.TestCase):
                 hardlink_to_sig.unlink()
                 existing_sig.unlink()
 
+            # 6. Case-only collision between two not-yet-created outputs (macOS APFS / WSL /mnt/*) ->
+            #    rejected BEFORE writing a single byte
+            for upper_name in ("MANIFEST.SIG", "MANIFEST.BIN"):
+                with self.assertRaises(ValueError):
+                    sign_manifest_files(
+                        payload_path=payload,
+                        product="quantaegis-agent",
+                        version="0.2.0",
+                        out_dir=out_dir,
+                        pk_out=out_dir / upper_name,
+                    )
+                self.assertEqual(list(out_dir.iterdir()), [])
+
+            # 7. Case-only collision across not-yet-created subdirectory + leaf name -> rejected, nothing created
+            missing_out_dir = root / "BundleSub"
+            missing_pk_out = root / "bundlesub" / "MANIFEST.SIG"
+            with self.assertRaises(ValueError):
+                sign_manifest_files(
+                    payload_path=payload,
+                    product="quantaegis-agent",
+                    version="0.2.0",
+                    out_dir=missing_out_dir,
+                    pk_out=missing_pk_out,
+                )
+            self.assertFalse(missing_out_dir.exists())
+            self.assertFalse(missing_pk_out.parent.exists())
+
     def test_flow1_negative_stage_by_stage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

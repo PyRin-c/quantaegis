@@ -43,6 +43,28 @@ def read_payload_bounded(payload_path: Path, max_bytes: int = PAYLOAD_MAX_BYTES)
     return data
 
 
+def _ancestor_casefold_key(path: Path) -> tuple[object, ...]:
+    """Computes a collision key from the deepest existing ancestor's (st_dev, st_ino)
+    plus the `casefold()` of every non-existent trailing path component.
+
+    This catches collisions between not-yet-created outputs (e.g. `bundle/MANIFEST.SIG`
+    vs `bundle/manifest.sig`, or `BundleSub/MANIFEST.SIG` vs `bundlesub/manifest.sig`)
+    even on case-insensitive POSIX volumes (macOS APFS, WSL `/mnt/*`) where
+    `os.path.normcase` is a no-op and `os.path.samefile` cannot stat missing files.
+    """
+    resolved = path.resolve()
+    cur = resolved
+    tail: list[str] = []
+    while not cur.exists() and cur.parent != cur:
+        tail.append(cur.name.casefold())
+        cur = cur.parent
+    try:
+        st = cur.stat()
+        return ("inode", st.st_dev, st.st_ino, tuple(reversed(tail)))
+    except OSError:
+        return ("path", os.path.normcase(str(resolved)).casefold())
+
+
 def _validate_no_path_collisions(
     *,
     payload_path: Path,
@@ -50,7 +72,7 @@ def _validate_no_path_collisions(
     manifest_path: Path,
     sig_path: Path,
 ) -> None:
-    """Rejects path aliases, hardlinks, and filesystem-equivalent collisions before writing."""
+    """Rejects path aliases, hardlinks, and case-insensitive FS collisions before writing."""
     labeled = (
         ("payload", payload_path),
         ("pk_out", pk_path),
@@ -59,6 +81,8 @@ def _validate_no_path_collisions(
     )
     resolved_entries: list[tuple[str, Path]] = []
     seen_keys: dict[str, tuple[str, Path]] = {}
+    seen_ancestor_keys: dict[tuple[object, ...], tuple[str, Path]] = {}
+
     for label, path in labeled:
         resolved = path.resolve()
         key = os.path.normcase(str(resolved))
@@ -69,9 +93,18 @@ def _validate_no_path_collisions(
                 "refusing to overwrite"
             )
         seen_keys[key] = (label, resolved)
+
+        ancestor_key = _ancestor_casefold_key(resolved)
+        if ancestor_key in seen_ancestor_keys:
+            prev_label, prev_path = seen_ancestor_keys[ancestor_key]
+            raise ValueError(
+                f"case-insensitive path collision between {prev_label} ({prev_path}) "
+                f"and {label} ({resolved}); refusing to overwrite"
+            )
+        seen_ancestor_keys[ancestor_key] = (label, resolved)
         resolved_entries.append((label, resolved))
 
-    # Also catch existing hardlinks and case-insensitive filesystem aliases via os.path.samefile.
+    # Also catch existing hardlinks and filesystem-equivalent aliases via os.path.samefile.
     for i, (label_a, path_a) in enumerate(resolved_entries):
         for label_b, path_b in resolved_entries[i + 1 :]:
             try:
