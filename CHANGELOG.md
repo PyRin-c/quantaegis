@@ -11,6 +11,11 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Standalone Python + OpenSSL 3.5 LTS ML-DSA-65 X.509 PKI interoperability example in `examples/openssl-x509-interop/` covering separate 32-byte OS CSPRNG seeds (`MlDsa65.from_seed` + `ml_dsa_seed_to_pkcs8_pem`), local CA / CSR / leaf issuance with a dedicated `openssl.cnf` (`-provider default`, `-copy_extensions none`), strict trust-anchor chain verification (`-x509_strict`), RFC 9881 SPKI extraction (`ml_dsa_public_from_spki_pem`), domain-separated application-layer signing, automated positive and negative tests, hash-pinned `requirements.txt` (`quantaegis==0.2.0`), and `hardening` CI smoke execution on `ubuntu-26.04` (while keeping the PyPI `sdist` `examples/**` exclusion check as an independent always-run step).
+- Bilingual `Examples by use case` guide chapter (`docs/en/examples.md` and `docs/ja/examples.md`) linked from `SUMMARY.md`, `index.md`, and the top-level `README{,.ja}.md`.
+
 ---
 
 ## [0.2.0] — 2026-12-07
