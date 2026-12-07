@@ -15,8 +15,9 @@
 //!    - `decaps_internal` with tainted secret `s_hat` and implicit-rejection seed `z`
 //!      (both valid ciphertext and 1-bit tampered implicit-rejection ciphertext)
 //! 3. CFRG `X-Wing` (`draft-connolly-cfrg-xwing-kem-11`):
-//!    - `encaps_derand` with tainted 64-byte `eseed` (covers `ML-KEM-768` + `x25519-dalek`
-//!      Montgomery ladder + `SHA3-256` combiner)
+//!    - `encaps_derand` with tainted 64-byte `eseed` against both a valid peer key and an
+//!      all-zero X25519 peer point (covers `ML-KEM-768` + `x25519-dalek` Montgomery ladder
+//!      including the low-order zero-point path + `SHA3-256` combiner)
 //! 4. FIPS 205 `SLH-DSA-SHAKE-128f`:
 //!    - `keygen_internal` with tainted `SK.seed` and `SK.prf` (covers full WOTS+ secret leaf
 //!      generation, `PRF`, `F`, `H`, `T_l`, and XMSS Merkle treehash without public
@@ -220,20 +221,40 @@ fn check_xwing() -> Result<(), String> {
     let (expected_ct, expected_ss) =
         xwing::hazmat::encaps_derand(&ek, &eseed).map_err(|e| e.to_string())?;
 
+    // Construct a second public key with an all-zero X25519 peer point to exercise the exact
+    // `x25519-dalek` Montgomery ladder + X-Wing combiner zero-point path under Valgrind taint.
+    let mut ek_zero_x_bytes = *ek.as_bytes();
+    ek_zero_x_bytes[ml_kem_768::EK_LEN..].fill(0);
+    let ek_zero_x =
+        xwing::EncapsulationKey::from_bytes(&ek_zero_x_bytes).map_err(|e| e.to_string())?;
+    let (expected_zero_ct, expected_zero_ss) =
+        xwing::hazmat::encaps_derand(&ek_zero_x, &eseed).map_err(|e| e.to_string())?;
+
     // Taint all 64 bytes of `eseed` (32 B ML-KEM coins + 32 B X25519 ephemeral scalar).
     let eseed_ref = black_box(&eseed);
     valgrind::taint(eseed_ref);
+
     let (ct, ss) = xwing::hazmat::encaps_derand(black_box(&ek), black_box(eseed_ref))
         .map_err(|e| e.to_string())?;
     let ct_bytes = *ct.as_bytes();
     let ss_bytes = *ss.expose_secret();
     valgrind::declassify(&ct_bytes);
     valgrind::declassify(&ss_bytes);
-    valgrind::declassify(eseed_ref);
     assert_eq!(&ct_bytes, expected_ct.as_bytes());
     assert_eq!(&ss_bytes, expected_ss.expose_secret());
+
+    let (zero_ct, zero_ss) =
+        xwing::hazmat::encaps_derand(black_box(&ek_zero_x), black_box(eseed_ref))
+            .map_err(|e| e.to_string())?;
+    let zero_ct_bytes = *zero_ct.as_bytes();
+    let zero_ss_bytes = *zero_ss.expose_secret();
+    valgrind::declassify(&zero_ct_bytes);
+    valgrind::declassify(&zero_ss_bytes);
+    valgrind::declassify(eseed_ref);
+    assert_eq!(&zero_ct_bytes, expected_zero_ct.as_bytes());
+    assert_eq!(&zero_ss_bytes, expected_zero_ss.expose_secret());
     println!(
-        "  [PASS] X-Wing encaps_derand (tainted 64B eseed: ML-KEM-768 + x25519-dalek + combiner)"
+        "  [PASS] X-Wing encaps_derand (tainted 64B eseed: valid & all-zero X25519 peer point + ML-KEM-768 + combiner)"
     );
     Ok(())
 }

@@ -1,9 +1,11 @@
 //! `dudect`-style statistical constant-time timing leakage checker (Welch's t-test with
-//! randomized interleaving and percentile cropping to filter OS scheduling noise).
+//! randomized-pair interleaving and percentile cropping to filter OS scheduling noise).
 //!
 //! - The number of measurements per class defaults to 100,000 and can be changed with
 //!   `QUANTAEGIS_CT_SAMPLES` (e.g. `QUANTAEGIS_CT_SAMPLES=2000` for a quick smoke run).
-//! - The class interleaving order is drawn from the OS RNG on every run.
+//! - Each `(Class 0, Class 1)` pair is executed in a fresh OS-random order (`(0, 1)` or `(1, 0)`)
+//!   on every run so `|c0 - c1| <= 1` throughout the measurement, cancelling low-frequency CPU
+//!   frequency and shared-VM load drift without introducing execution-order bias.
 //! - An experiment fails if the uncropped (full-sample) Welch t-statistic or any of the
 //!   percentile-cropped t-statistics reaches the threshold, so a leak concentrated in the slowest
 //!   few percent of one class cannot be cropped away.
@@ -124,23 +126,25 @@ fn samples_per_class() -> Result<usize, String> {
     }
 }
 
-/// Builds a balanced random class order (`samples_per_class` zeros and ones) from `random_bits`
-/// (`total.div_ceil(8)` bytes).
+/// Builds a balanced, drift-resistant randomized-pair class order (`2 * samples_per_class`
+/// entries) from `random_bits` (`samples_per_class.div_ceil(8)` bytes).
+///
+/// Each pair executes both Class 0 and Class 1 in a fresh random order (`(0, 1)` or `(1, 0)`),
+/// keeping `|c0 - c1| <= 1` at every point in the run. This eliminates both first-order cache
+/// warming bias and the single-class tail run produced by independent coin flips, cancelling
+/// low-frequency CPU frequency and shared-VM load drift across classes.
 fn class_order(samples_per_class: usize, random_bits: &[u8]) -> Vec<u8> {
-    let total = samples_per_class * 2;
-    let mut order = Vec::with_capacity(total);
-    let mut c0 = 0usize;
-    let mut c1 = 0usize;
-    for i in 0..total {
+    let mut order = Vec::with_capacity(samples_per_class * 2);
+    for i in 0..samples_per_class {
         let bit = random_bits
             .get(i / 8)
             .map_or(0, |byte| (byte >> (i % 8)) & 1);
-        if (bit == 0 && c0 < samples_per_class) || c1 >= samples_per_class {
+        if bit == 0 {
             order.push(0u8);
-            c0 += 1;
+            order.push(1u8);
         } else {
             order.push(1u8);
-            c1 += 1;
+            order.push(0u8);
         }
     }
     order
@@ -240,9 +244,8 @@ where
         execute(state);
     }
 
-    // Fresh OS randomness for the class interleaving order on every run.
-    let total = samples_per_class * 2;
-    let mut rand_bits = vec![0u8; total.div_ceil(8)];
+    // Fresh OS randomness for the randomized-pair interleaving order on every run.
+    let mut rand_bits = vec![0u8; samples_per_class.div_ceil(8)];
     getrandom::fill(&mut rand_bits).map_err(|e| format!("OS RNG failure: {e}"))?;
     let order = class_order(samples_per_class, &rand_bits);
 
@@ -555,15 +558,24 @@ mod tests {
     }
 
     #[test]
-    fn class_order_is_balanced() {
-        let bits = [0xFFu8; 10];
+    fn class_order_is_balanced_and_paired() {
+        let bits = [0xAAu8; 5]; // alternating 0, 1, 0, 1, ... across 40 pairs
         let order = class_order(40, &bits);
         assert_eq!(order.len(), 80);
         let ones: usize = order.iter().map(|&c| usize::from(c)).sum();
         assert_eq!(ones, 40);
         assert!(order.iter().all(|&c| c <= 1));
-        // All-ones bits pick class 1 until its quota is exhausted.
-        assert!(order[..40].iter().all(|&c| c == 1));
+        for (pair_idx, pair) in order.chunks_exact(2).enumerate() {
+            if pair_idx % 2 == 0 {
+                assert_eq!(pair, &[0, 1]);
+            } else {
+                assert_eq!(pair, &[1, 0]);
+            }
+        }
+
+        // All-ones bits select (1, 0) for every pair while remaining balanced at every pair boundary.
+        let ones_order = class_order(40, &[0xFFu8; 5]);
+        assert!(ones_order.chunks_exact(2).all(|pair| pair == [1, 0]));
     }
 
     const _: () = assert!(DEFAULT_SAMPLES_PER_CLASS >= 100_000);
