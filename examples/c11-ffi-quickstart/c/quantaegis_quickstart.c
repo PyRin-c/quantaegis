@@ -34,12 +34,34 @@
  *        <archive>\lib\quantaegis_ffi.dll.lib /Fe:quantaegis_quickstart.exe /link /STACK:8388608
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <wchar.h>
+#ifdef _MSC_VER
+#pragma warning(push, 3)
+#pragma warning(disable : 5105)
+#endif
+#include <windows.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+#else
+#include <signal.h>
+#ifndef SIGPIPE
+#error "SIGPIPE must be defined on POSIX platforms"
+#endif
+#endif
 
 #include "quantaegis.h"
 
@@ -84,12 +106,61 @@ enum {
 /* Non-NULL 1-byte sentinel used when passing a 0-length buffer to APIs that forbid NULL. */
 static const uint8_t NON_NULL_SENTINEL = 0u;
 
-static FILE *open_binary_read(const char *path) {
-    FILE *fp = NULL;
-#ifdef _MSC_VER
-    if (fopen_s(&fp, path, "rb") != 0) {
+#ifdef _WIN32
+static wchar_t *utf8_to_wide(const char *utf8) {
+    if (utf8 == NULL) {
         return NULL;
     }
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (needed <= 0) {
+        return NULL;
+    }
+    wchar_t *wide = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
+    if (wide == NULL) {
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, needed) <= 0) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+
+static char *wide_to_utf8(const wchar_t *wide) {
+    if (wide == NULL) {
+        return NULL;
+    }
+    int needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
+    if (needed <= 0) {
+        return NULL;
+    }
+    char *utf8 = (char *)malloc((size_t)needed);
+    if (utf8 == NULL) {
+        return NULL;
+    }
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, utf8, needed, NULL, NULL) <= 0) {
+        free(utf8);
+        return NULL;
+    }
+    return utf8;
+}
+#endif
+
+static FILE *open_binary_read(const char *path) {
+    FILE *fp = NULL;
+#ifdef _WIN32
+    wchar_t *wide_path = utf8_to_wide(path);
+    if (wide_path == NULL) {
+        return NULL;
+    }
+#ifdef _MSC_VER
+    if (_wfopen_s(&fp, wide_path, L"rb") != 0) {
+        fp = NULL;
+    }
+#else
+    fp = _wfopen(wide_path, L"rb");
+#endif
+    free(wide_path);
 #else
     fp = fopen(path, "rb");
 #endif
@@ -528,12 +599,24 @@ cleanup:
     return exit_code;
 }
 
-static void print_hex_lower(const uint8_t *data, size_t len) {
+static int print_hex_lower_checked(const uint8_t *data, size_t len) {
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0u; i < len; ++i) {
-        putchar(hex[(data[i] >> 4) & 0x0Fu]);
-        putchar(hex[data[i] & 0x0Fu]);
+        if (putchar(hex[(data[i] >> 4) & 0x0Fu]) == EOF) {
+            return 1;
+        }
+        if (putchar(hex[data[i] & 0x0Fu]) == EOF) {
+            return 1;
+        }
     }
+    return 0;
+}
+
+static int flush_stdout_checked(void) {
+    if (ferror(stdout) != 0 || fflush(stdout) != 0) {
+        return 1;
+    }
+    return 0;
 }
 
 static int hex_nibble(char c) {
@@ -610,10 +693,13 @@ static int cmd_xwing_responder(void) {
         }
     }
 
-    printf("EK ");
-    print_hex_lower(ek, sizeof(ek));
-    putchar('\n');
-    fflush(stdout);
+    if (printf("EK ") < 0
+        || print_hex_lower_checked(ek, sizeof(ek)) != 0
+        || putchar('\n') == EOF
+        || flush_stdout_checked() != 0) {
+        fprintf(stderr, "[stage:kem] failed writing public ek to stdout\n");
+        goto cleanup;
+    }
 
     if (fgets(line, (int)sizeof(line), stdin) == NULL) {
         fprintf(stderr, "[stage:kem] expected 'CT <hex>' line on stdin\n");
@@ -642,8 +728,8 @@ static int cmd_xwing_responder(void) {
             ss, sizeof(ss)
         );
         if (st != QUANTAEGIS_OK) {
-            printf("DECAPS_ERR %d %s\n", (int)st, quantaegis_status_message(st));
-            fflush(stdout);
+            (void)printf("DECAPS_ERR %d %s\n", (int)st, quantaegis_status_message(st));
+            (void)flush_stdout_checked();
             exit_code = EXIT_STAGE_KEM;
             goto cleanup;
         }
@@ -652,11 +738,15 @@ static int cmd_xwing_responder(void) {
     /*
      * Production reminder: `quantaegis_xwing_decaps` uses implicit rejection and
      * returns QUANTAEGIS_OK even for modified 1,120-byte ciphertexts. Derive a
-     * session key (e.g. via HKDF/SHAKE) and authenticate the first AEAD message
-     * or MAC before trusting the peer. Never print or export `ss`.
+     * session key (e.g. via HKDF/SHAKE) and verify an AEAD tag or MAC to check
+     * shared-secret consistency (not sender identity; authenticate peers separately
+     * with a signature or authenticated channel). Never print or export `ss`.
      */
-    printf("DECAPS_OK\n");
-    fflush(stdout);
+    if (printf("DECAPS_OK\n") < 0 || flush_stdout_checked() != 0) {
+        fprintf(stderr, "[stage:kem] failed writing DECAPS_OK to stdout\n");
+        exit_code = EXIT_STAGE_KEM;
+        goto cleanup;
+    }
     exit_code = EXIT_OK;
 
 cleanup:
@@ -698,10 +788,13 @@ static int cmd_xwing_harness(void) {
         }
     }
 
-    printf("EK ");
-    print_hex_lower(ek, sizeof(ek));
-    putchar('\n');
-    fflush(stdout);
+    if (printf("EK ") < 0
+        || print_hex_lower_checked(ek, sizeof(ek)) != 0
+        || putchar('\n') == EOF
+        || flush_stdout_checked() != 0) {
+        fprintf(stderr, "[stage:kem] failed writing public ek to stdout\n");
+        goto cleanup;
+    }
 
     while (fgets(line, (int)sizeof(line), stdin) != NULL) {
         if (strchr(line, '\n') == NULL && !feof(stdin)) {
@@ -724,10 +817,11 @@ static int cmd_xwing_harness(void) {
             size_t ct_len = 0u;
             size_t ss_exp_len = 0u;
             quantaegis_status_t st = QUANTAEGIS_ERR_INTERNAL;
+            int write_err = 0;
 
             if (space == NULL) {
-                printf("RESULT USAGE missing expected_ss_hex\n");
-                fflush(stdout);
+                (void)printf("RESULT USAGE missing expected_ss_hex\n");
+                (void)flush_stdout_checked();
                 goto cleanup;
             }
             ct_hex_len = (size_t)(space - arg1);
@@ -736,8 +830,8 @@ static int cmd_xwing_harness(void) {
             if (decode_hex(arg1, ct_hex_len, bin_a, sizeof(bin_a), &ct_len) != 0
                 || decode_hex(space + 1u, ss_hex_len, ss_expected, sizeof(ss_expected), &ss_exp_len) != 0
                 || ss_exp_len != QUANTAEGIS_XWING_SHARED_SECRET_LEN) {
-                printf("RESULT USAGE invalid hex arguments\n");
-                fflush(stdout);
+                (void)printf("RESULT USAGE invalid hex arguments\n");
+                (void)flush_stdout_checked();
                 goto cleanup;
             }
 
@@ -747,13 +841,15 @@ static int cmd_xwing_harness(void) {
                 ss_dec, sizeof(ss_dec)
             );
             if (st != QUANTAEGIS_OK) {
-                printf("RESULT ERR %d %s\n", (int)st, quantaegis_status_message(st));
+                write_err = (printf("RESULT ERR %d %s\n", (int)st, quantaegis_status_message(st)) < 0);
             } else if (memcmp(ss_dec, ss_expected, QUANTAEGIS_XWING_SHARED_SECRET_LEN) == 0) {
-                printf("RESULT OK MATCH\n");
+                write_err = (printf("RESULT OK MATCH\n") < 0);
             } else {
-                printf("RESULT OK MISMATCH\n");
+                write_err = (printf("RESULT OK MISMATCH\n") < 0);
             }
-            fflush(stdout);
+            if (write_err || flush_stdout_checked() != 0) {
+                goto cleanup;
+            }
 
             quantaegis_zeroize(ss_dec, sizeof(ss_dec));
             quantaegis_zeroize(ss_expected, sizeof(ss_expected));
@@ -762,18 +858,21 @@ static int cmd_xwing_harness(void) {
         }
         if (strncmp(line, "VALIDATE_EK ", 12u) == 0) {
             size_t ek_len = 0u;
+            int write_err = 0;
             if (decode_hex(line + 12u, line_len - 12u, bin_a, sizeof(bin_a), &ek_len) != 0) {
-                printf("RESULT USAGE invalid ek hex\n");
-                fflush(stdout);
+                (void)printf("RESULT USAGE invalid ek hex\n");
+                (void)flush_stdout_checked();
                 goto cleanup;
             }
             quantaegis_status_t st = quantaegis_xwing_validate_ek(bin_a, ek_len);
             if (st == QUANTAEGIS_OK) {
-                printf("RESULT OK\n");
+                write_err = (printf("RESULT OK\n") < 0);
             } else {
-                printf("RESULT ERR %d %s\n", (int)st, quantaegis_status_message(st));
+                write_err = (printf("RESULT ERR %d %s\n", (int)st, quantaegis_status_message(st)) < 0);
             }
-            fflush(stdout);
+            if (write_err || flush_stdout_checked() != 0) {
+                goto cleanup;
+            }
             continue;
         }
 
@@ -798,7 +897,19 @@ static int cmd_version(void) {
     return EXIT_OK;
 }
 
-int main(int argc, char **argv) {
+static int run_main(int argc, char **argv) {
+#ifndef _WIN32
+    /*
+     * Ignore SIGPIPE so a closed stdout pipe yields a stdio write/flush error
+     * and routes through `cleanup:` (`quantaegis_zeroize`) instead of killing
+     * the process mid-flight.
+     */
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        fprintf(stderr, "[stage:init] failed to configure SIGPIPE handling\n");
+        return EXIT_STAGE_KEM;
+    }
+#endif
+
     if (quantaegis_abi_version() != QUANTAEGIS_ABI_VERSION) {
         fprintf(stderr, "[stage:abi] header ABI v%u != shared library ABI v%u\n",
                 (unsigned)QUANTAEGIS_ABI_VERSION, (unsigned)quantaegis_abi_version());
@@ -808,7 +919,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "Usage: %s <version | verify-manifest ... | xwing-responder | xwing-harness>\n",
-                argv[0]);
+                argc > 0 ? argv[0] : "quantaegis_quickstart");
         return EXIT_USAGE;
     }
 
@@ -828,3 +939,37 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[usage] unknown subcommand: %s\n", argv[1]);
     return EXIT_USAGE;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **wargv) {
+    int count = argc > 0 ? argc : 0;
+    char **utf8_argv = (char **)calloc((size_t)(count > 0 ? count : 1), sizeof(char *));
+    int exit_code = EXIT_USAGE;
+
+    if (utf8_argv == NULL) {
+        fprintf(stderr, "[usage] out of memory converting UTF-16 arguments\n");
+        return EXIT_USAGE;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        utf8_argv[i] = wide_to_utf8(wargv[i]);
+        if (utf8_argv[i] == NULL) {
+            fprintf(stderr, "[usage] failed to convert command-line argument %d to UTF-8\n", i);
+            goto cleanup;
+        }
+    }
+
+    exit_code = run_main(count, utf8_argv);
+
+cleanup:
+    for (int i = 0; i < count; ++i) {
+        free(utf8_argv[i]);
+    }
+    free(utf8_argv);
+    return exit_code;
+}
+#else
+int main(int argc, char **argv) {
+    return run_main(argc, argv);
+}
+#endif

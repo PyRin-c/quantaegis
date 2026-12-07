@@ -335,6 +335,27 @@ jobs:
           "${{ steps.py312.outputs.python-path }}" -m venv .venv-maturin
           .venv-maturin/bin/python -m pip install --require-hashes -r .github/requirements/requirements-maturin.txt
           .venv-maturin/bin/maturin --version
+      - name: Verify PyPI sdist excludes top-level examples/
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv-maturin/bin/maturin sdist --out dist-sdist
+          shopt -s nullglob
+          sdists=(dist-sdist/quantaegis-*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          "${{ steps.py312.outputs.python-path }}" - "${sdists[0]}" <<'PY'
+          import sys, tarfile
+          sdist = sys.argv[1]
+          with tarfile.open(sdist, "r:gz") as tf:
+              leaked = []
+              for m in tf.getmembers():
+                  rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
+                  if rel.startswith("examples/"):
+                      leaked.append(m.name)
+          assert not leaked, f"top-level examples/ leaked into PyPI sdist: {leaked[:10]}"
+          print(f"Verified sdist excludes top-level examples/: {sdist}")
+          PY
+          rm -rf dist-sdist
       - name: Build cp310-abi3 wheel (Python 3.10) and verify on CPython 3.10, 3.12, and 3.15
         shell: bash
         run: |
@@ -408,27 +429,6 @@ jobs:
           QUANTAEGIS_DEMO_LOCAL=1 "$vpy" -m pytest -v examples/web-wasm-fastapi/tests/test_api.py
           QUANTAEGIS_DEMO_LOCAL=1 DEMO_PYTHON="$vpy" node --test examples/web-wasm-fastapi/tests/e2e_interop.test.mjs
           rm -rf .venv-demo
-      - name: Verify PyPI sdist excludes top-level examples/
-        shell: bash
-        run: |
-          set -euo pipefail
-          .venv-maturin/bin/maturin sdist --out dist-sdist
-          shopt -s nullglob
-          sdists=(dist-sdist/quantaegis-*.tar.gz)
-          test "${#sdists[@]}" -eq 1
-          "${{ steps.py312.outputs.python-path }}" - "${sdists[0]}" <<'PY'
-          import sys, tarfile
-          sdist = sys.argv[1]
-          with tarfile.open(sdist, "r:gz") as tf:
-              leaked = []
-              for m in tf.getmembers():
-                  rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
-                  if rel.startswith("examples/"):
-                      leaked.append(m.name)
-          assert not leaked, f"top-level examples/ leaked into PyPI sdist: {leaked[:10]}"
-          print(f"Verified sdist excludes top-level examples/: {sdist}")
-          PY
-          rm -rf dist-sdist
       - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
         shell: bash
         run: |

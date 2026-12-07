@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -33,7 +34,12 @@ from manifest_format import (  # noqa: E402
     decode_manifest,
     encode_manifest,
 )
-from release_signer import run_xwing_exchange, sign_manifest_files  # noqa: E402
+from release_signer import (  # noqa: E402
+    _shutdown_process_gracefully,
+    read_payload_bounded,
+    run_xwing_exchange,
+    sign_manifest_files,
+)
 
 # Stage-specific exit codes mirrored from c/quantaegis_quickstart.c
 EXIT_OK = 0
@@ -126,7 +132,7 @@ class TestC11FfiQuickstart(unittest.TestCase):
         ]
         if ctx is not None:
             cmd.extend(["--ctx", ctx])
-        return subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
 
     # ------------------------------------------------------------------
     # ABI / Version Sanity
@@ -136,6 +142,7 @@ class TestC11FfiQuickstart(unittest.TestCase):
             [str(self._c_binary), "version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         self.assertIn("abi=1 ", res.stdout)
@@ -191,6 +198,65 @@ class TestC11FfiQuickstart(unittest.TestCase):
                 payload_path=empty_payload,
             )
             self.assertEqual(res_empty.returncode, EXIT_OK, msg=res_empty.stderr)
+
+    def test_flow1_utf8_non_ascii_product_version_and_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = root / "日本語ディレクトリ"
+            trust_dir = root / "信頼アンカー"
+            bundle_dir.mkdir()
+            payload = bundle_dir / "配布ペイロード.bin"
+            payload.write_bytes("UTF-8 非ASCII 検証ペイロード\n".encode("utf-8"))
+
+            product = "クオンタイージス-製品α"
+            version = "0.2.0-日本語"
+            pk_path, manifest_path, sig_path = sign_manifest_files(
+                payload_path=payload,
+                product=product,
+                version=version,
+                out_dir=bundle_dir,
+                pk_out=trust_dir / "ピン公開鍵.bin",
+            )
+            self.assertEqual(pk_path.parent, trust_dir)
+
+            res = self._run_verify(
+                pk_path=pk_path,
+                manifest_path=manifest_path,
+                sig_path=sig_path,
+                payload_path=payload,
+                expected_product=product,
+                expected_version=version,
+            )
+            self.assertEqual(res.returncode, EXIT_OK, msg=res.stderr)
+            self.assertIn(f"product={product}", res.stdout)
+            self.assertIn(f"version={version}", res.stdout)
+
+            # Different non-ASCII expected product must fail at Stage 4 (metadata)
+            res_mismatch = self._run_verify(
+                pk_path=pk_path,
+                manifest_path=manifest_path,
+                sig_path=sig_path,
+                payload_path=payload,
+                expected_product="クオンタイージス-製品β",
+                expected_version=version,
+            )
+            self.assertEqual(res_mismatch.returncode, EXIT_STAGE_METADATA, msg=res_mismatch.stderr)
+            self.assertIn("[stage:metadata]", res_mismatch.stderr)
+
+    def test_flow1_python_producer_bounded_read_rejects_oversized(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            oversized = d / "too_big.bin"
+            oversized.write_bytes(b"\x55" * (PAYLOAD_MAX_BYTES + 1))
+            with self.assertRaises(ValueError):
+                read_payload_bounded(oversized, PAYLOAD_MAX_BYTES)
+            with self.assertRaises(ValueError):
+                sign_manifest_files(
+                    payload_path=oversized,
+                    product="quantaegis-agent",
+                    version="0.2.0",
+                    out_dir=d / "out",
+                )
 
     def test_flow1_negative_stage_by_stage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -405,6 +471,7 @@ class TestC11FfiQuickstart(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         try:
@@ -427,9 +494,53 @@ class TestC11FfiQuickstart(unittest.TestCase):
                 msg=f"Unexpected reply: {reply!r}",
             )
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+            _shutdown_process_gracefully(proc)
+
+    def test_flow2_cli_relative_dot_slash_path(self) -> None:
+        """Regression test: `./quantaegis_quickstart` must work via CLI on POSIX and Windows."""
+        rel_binary = f"./{self._c_binary.name}"
+        signer_script = PYTHON_DIR / "release_signer.py"
+        res = subprocess.run(
+            [sys.executable, str(signer_script), "xwing-exchange", "--c-binary", rel_binary],
+            cwd=self._c_binary.parent,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        self.assertIn("[ok] completed C11 <-> Python X-Wing exchange", res.stdout)
+
+    def test_flow2_broken_stdout_pipe_exits_cleanly_not_sigpipe(self) -> None:
+        """Regression test: closed stdout must route to `cleanup:` (`quantaegis_zeroize`), not SIGPIPE."""
+        proc = subprocess.Popen(
+            [str(self._c_binary), "xwing-responder"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            ek_line = proc.stdout.readline()
+            self.assertTrue(ek_line.startswith("EK "))
+            ek = bytes.fromhex(ek_line[3:].strip())
+            ct, _ss = XWing.encaps(ek)
+
+            # Close our read end of stdout BEFORE sending `CT` so C11 hits a broken pipe on `DECAPS_OK`.
+            proc.stdout.close()
+            proc.stdin.write(f"CT {ct.hex()}\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+
+            rc = proc.wait(timeout=30)
+            stderr_text = proc.stderr.read()
+            # Must NEVER be killed by a signal (negative return code such as -13 / -SIGPIPE).
+            self.assertGreaterEqual(rc, 0, msg=f"Process terminated by signal {rc}: {stderr_text!r}")
+            self.assertEqual(rc, EXIT_STAGE_KEM, msg=f"Expected EXIT_STAGE_KEM on broken pipe, got {rc}: {stderr_text!r}")
+        finally:
+            _shutdown_process_gracefully(proc)
 
     def test_flow2_harness_shared_secret_match_implicit_rejection_and_invalid_lengths(self) -> None:
         proc = subprocess.Popen(
@@ -438,6 +549,7 @@ class TestC11FfiQuickstart(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         try:
@@ -491,9 +603,109 @@ class TestC11FfiQuickstart(unittest.TestCase):
             stderr_text = proc.stderr.read()
             self.assertEqual(rc, EXIT_OK, msg=stderr_text)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+            _shutdown_process_gracefully(proc)
+
+
+class TestCiGateScript(unittest.TestCase):
+    """Regression tests for `.github/scripts/check-c11-quickstart-gate.py` when present in repo."""
+
+    def test_gate_non_ascii_rename_and_fail_open(self) -> None:
+        gate_path = EXAMPLE_ROOT.parents[1] / ".github" / "scripts" / "check-c11-quickstart-gate.py"
+        if not gate_path.is_file():
+            self.skipTest("CI gate script not present outside repository checkout")
+
+        spec = importlib.util.spec_from_file_location("check_c11_quickstart_gate", gate_path)
+        assert spec is not None and spec.loader is not None
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+
+        # Mandatory events always run
+        should_run, _ = gate.evaluate_gate(
+            event="workflow_dispatch", ref="refs/heads/main", full_kats=False
+        )
+        self.assertTrue(should_run)
+        should_run, _ = gate.evaluate_gate(
+            event="push", ref="refs/tags/v0.2.0", full_kats=False
+        )
+        self.assertTrue(should_run)
+
+        # Exception during git invocation fails open
+        should_run, _ = gate.evaluate_gate(
+            event="pull_request",
+            ref="refs/pull/1/merge",
+            full_kats=False,
+            pr_base_sha="a" * 40,
+            git_executable="nonexistent-git-binary-for-test",
+        )
+        self.assertTrue(should_run)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", *args], cwd=repo, env=git_env, text=True, encoding="utf-8"
+                ).strip()
+
+            git("init")
+            watched = repo / "examples/c11-ffi-quickstart/tracked.txt"
+            watched.parent.mkdir(parents=True)
+            watched.write_text("initial\n", encoding="utf-8")
+            unrelated = repo / "docs/unrelated.txt"
+            unrelated.parent.mkdir(parents=True)
+            unrelated.write_text("initial\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "init")
+            base_sha = git("rev-parse", "HEAD")
+
+            # Case 1: Only unrelated file changed -> run=False
+            unrelated.write_text("changed\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "unrelated change")
+            should_run, reason = gate.evaluate_gate(
+                event="pull_request",
+                ref="refs/pull/1/merge",
+                full_kats=False,
+                pr_base_sha=base_sha,
+                cwd=repo,
+            )
+            self.assertFalse(should_run, msg=reason)
+
+            # Case 2: Non-ASCII (Japanese) filename inside watched directory -> run=True
+            base_non_ascii = git("rev-parse", "HEAD")
+            jp_file = repo / "examples/c11-ffi-quickstart/日本語テスト.txt"
+            jp_file.write_text("jp\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "add japanese file")
+            should_run, reason = gate.evaluate_gate(
+                event="pull_request",
+                ref="refs/pull/1/merge",
+                full_kats=False,
+                pr_base_sha=base_non_ascii,
+                cwd=repo,
+            )
+            self.assertTrue(should_run, msg=reason)
+
+            # Case 3: Rename from watched directory to unwatched directory -> run=True (--no-renames)
+            base_rename = git("rev-parse", "HEAD")
+            moved = repo / "docs/moved_out.txt"
+            git("mv", "examples/c11-ffi-quickstart/tracked.txt", str(moved.relative_to(repo)))
+            git("commit", "-m", "rename out of watched dir")
+            should_run, reason = gate.evaluate_gate(
+                event="pull_request",
+                ref="refs/pull/1/merge",
+                full_kats=False,
+                pr_base_sha=base_rename,
+                cwd=repo,
+            )
+            self.assertTrue(should_run, msg=reason)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -509,7 +721,13 @@ def main(argv: list[str] | None = None) -> int:
     _FFI_DIR = args.ffi_dir
     _EXPECTED_VERSION = args.expected_version
 
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestC11FfiQuickstart)
+    loader = unittest.defaultTestLoader
+    suite = unittest.TestSuite(
+        [
+            loader.loadTestsFromTestCase(TestC11FfiQuickstart),
+            loader.loadTestsFromTestCase(TestCiGateScript),
+        ]
+    )
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     return 0 if result.wasSuccessful() else 1

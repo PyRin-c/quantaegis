@@ -86,6 +86,14 @@
   ```
   *（バイナリを `<FFI_DIR>` 直下に配置する場合は `-Wl,-rpath,@loader_path/lib` を使用できます。）*
 
+  > [!IMPORTANT]
+  > **公開済み `v0.2.0` macOS アーカイブに関する注意（`LC_ID_DYLIB`）**: 初期公開の `quantaegis-ffi-0.2.0-aarch64-apple-darwin.tar.gz` では、`libquantaegis_ffi.dylib` の `LC_ID_DYLIB` にビルドランナーの絶対パスが残っていました（`main` 上では `@rpath/libquantaegis_ffi.dylib` へ修正済み）。公開済み `v0.2.0` macOS アーカイブに対してビルドする場合は、事前に一度だけ以下を実行して移設可能にしてください。
+  > ```sh
+  > install_name_tool -id @rpath/libquantaegis_ffi.dylib "<FFI_DIR>/lib/libquantaegis_ffi.dylib"
+  > codesign --force --sign - "<FFI_DIR>/lib/libquantaegis_ffi.dylib"
+  > ```
+  > `DYLD_LIBRARY_PATH` は macOS SIP 配下で破棄されたり他ライブラリの解決にも影響したりするため、`install_name_tool` で `LC_ID_DYLIB` を修正する方法を推奨します。
+
 - **Windows（x64 Native Tools Command Prompt / MSVC）**:
   ```bat
   cl /nologo /std:c11 /utf-8 /W4 /WX /I"<FFI_DIR>\include" c\quantaegis_quickstart.c ^
@@ -96,18 +104,25 @@
 ### 4. 両フローの手動実行
 
 ```sh
-# フロー 1: Python でペイロードの manifest に署名し、C11 で 5 段階検証を実行
-printf 'release payload bytes\n' > payload.bin
+# フロー 1: Python でペイロードの manifest に署名する。
+# 信頼アンカーとなる公開鍵（trust/pinned_pk.bin）は未信頼の配布物（bundle/）と分離して管理する。
+mkdir -p trust bundle
+printf 'release payload bytes\n' > bundle/payload.bin
 .venv/bin/python python/release_signer.py sign-manifest \
-  --payload payload.bin --product quantaegis-agent --version 0.2.0 --out-dir out
+  --payload bundle/payload.bin --product quantaegis-agent --version 0.2.0 \
+  --out-dir bundle --pk-out trust/pinned_pk.bin
 
+# C11 側は別経路で事前固定したピン鍵（trust/pinned_pk.bin）を用いて 5 段階検証を実行する:
 ./quantaegis_quickstart verify-manifest \
-  --pk out/pinned_pk.bin --manifest out/manifest.bin --sig out/manifest.sig \
-  --payload payload.bin --expected-product quantaegis-agent --expected-version 0.2.0
+  --pk trust/pinned_pk.bin --manifest bundle/manifest.bin --sig bundle/manifest.sig \
+  --payload bundle/payload.bin --expected-product quantaegis-agent --expected-version 0.2.0
 
 # フロー 2: 通常モードでの X-Wing 鍵交換（公開 ek / ct のみ受け渡し）
 .venv/bin/python python/release_signer.py xwing-exchange --c-binary ./quantaegis_quickstart
 ```
+
+> [!IMPORTANT]
+> **信頼アンカーの分離**: 配布アーカイブに同梱された公開鍵をそのまま信頼アンカーとして使用してはいけません。本番運用では `pinned_pk.bin` を別経路（バイナリ組込み・ファームウェア領域・OS トラストストア等）で検証側へ事前固定し、配布物には `manifest.bin`・`manifest.sig`・ペイロード本体のみを含めます。
 
 ### 5. 自動テストスイート（正例・段階別負例）の実行
 
@@ -131,8 +146,9 @@ printf 'release payload bytes\n' > payload.bin
   - 起動時に `quantaegis_abi_version() == QUANTAEGIS_ABI_VERSION` を検証し、すべての API 戻り値（`quantaegis_status_t`）を `QUANTAEGIS_OK` と照合してから出力を使用します。
   - 固定長バッファは文書化された `QUANTAEGIS_*_LEN` を厳守し（不一致は `QUANTAEGIS_ERR_INVALID_LENGTH`）、出力バッファが入力や他出力と重複しないようにします（`QUANTAEGIS_ERR_BUFFER_OVERLAP`。例外は SHA-3 / SHAKE のみ）。`NULL` は `quantaegis.h` が `len == 0` 時に許可すると明記した引数（`msg` / `ctx` / `input`）でのみ渡し、呼び出し中は他スレッドからの入力変更・出力アクセスを行いません。
   - 呼び出し側が所有する秘密バッファ（`dk`・`ss`・テストハーネス一時領域）は、単一 `cleanup:` ラベルで必ず `quantaegis_zeroize` により消去します。
-- **X-Wing の暗黙拒否（Implicit Rejection）**: `quantaegis_xwing_decaps` は 1,120 B 暗号文が改ざんされていてもエラーを返さず `QUANTAEGIS_OK` と予測不能な別共有秘密を返します。`decaps` の成功コードを認証成功と誤認せず、KDF で鍵導出したうえで AEAD タグや MAC による認証を行ってください。
-- **KEM や `QAEN` 単体には送信者認証がない**: `X-Wing` 単体や `QAEN` v1 エンベロープ単体では受信者公開鍵を知る誰でも封入できるため、送信者の本人認証はありません。送信者認証が必要な場合は `MLDSA65-Ed25519-SHA512` 等の署名または認証済みチャネルを組み合わせてください。
+- **X-Wing の暗黙拒否と送信者認証の区別（2 つの異なる性質）**:
+  - **共有鍵の整合確認（鍵一致の検知）**: `quantaegis_xwing_decaps` は 1,120 B 暗号文が改ざんされていてもエラーを返さず `QUANTAEGIS_OK` と予測不能な別共有秘密を返します。`decaps` の成功コードを鍵一致の証拠とみなさず、KDF で対称鍵を導出したうえで AEAD タグや MAC を検証し、双方の共有秘密が一致しているかを確認してください。
+  - **送信者・相手の本人認証**: 導出鍵による AEAD タグ検証が通っても、確認できるのは「`ek` に対してカプセル化した相手との鍵整合」のみであり、**送信者が誰であるかの本人認証ではありません**。`X-Wing` 単体や `QAEN` v1 エンベロープ単体では受信者公開鍵を知る誰でも封入できるため、送信者認証が必要な場合は事前信頼済み公開鍵による署名（`MLDSA65-Ed25519-SHA512` 等）または認証済みチャネルを別途組み合わせてください。
 - **`QAEN` v1 の対象範囲**: 高レベルな `QAEN` v1 `Envelope` API は Rust（`quantaegis-sdk`）・Python（`quantaegis`）・WebAssembly（`@quantaegis/wasm`）側の機能であり、C ヘッダ `quantaegis.h` には含まれません。
 - **鮮度・ロールバック耐性**: フロー 1 は改ざん検知と期待 `product`/`version` の一致を保証しますが、過去に正当署名された旧版リリース自体の再提示は署名だけでは防げません。鮮度・ロールバック耐性には検証側で安全に保持する信頼済みローカル状態（最小許可バージョンや単調カウンタ等）が別途必要です。
 - **Python 不変 `bytes` のゼロ化限界**: Rust ネイティブ層は自身の秘密コピーをゼロ化しますが、Python 側に返る `bytes` オブジェクト（`sk`・`ss`）は不変であり Python アロケータ管理下にあるため、ライブラリやアプリコードから明示的にゼロ化できません。Python 側での秘密オブジェクトの生存期間は可能な限り短く保ってください。

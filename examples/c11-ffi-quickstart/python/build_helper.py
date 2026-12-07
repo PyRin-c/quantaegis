@@ -68,6 +68,51 @@ def extract_ffi_archive(archive_path: Path, dest_dir: Path) -> Path:
     return candidates[0].resolve()
 
 
+def verify_macos_relocation(dylib_path: Path, exe_path: Path, expected_rpath: str) -> None:
+    """Verifies macOS dylib LC_ID_DYLIB, executable LC_LOAD_DYLIB, and LC_RPATH relocation."""
+    otool_id = subprocess.check_output(["otool", "-D", str(dylib_path)], text=True)
+    id_lines = [line.strip() for line in otool_id.splitlines() if line.strip()]
+    if len(id_lines) < 2 or id_lines[-1] != "@rpath/libquantaegis_ffi.dylib":
+        raise RuntimeError(
+            f"macOS dylib {dylib_path} has non-relocatable LC_ID_DYLIB ({id_lines[-1] if id_lines else otool_id!r}); "
+            "if using the published v0.2.0 macOS archive, run: "
+            f"install_name_tool -id @rpath/libquantaegis_ffi.dylib '{dylib_path}'"
+        )
+
+    otool_deps = subprocess.check_output(["otool", "-L", str(exe_path)], text=True)
+    dep_paths = [
+        line.strip().split(" ", 1)[0]
+        for line in otool_deps.splitlines()[1:]
+        if line.strip()
+    ]
+    if "@rpath/libquantaegis_ffi.dylib" not in dep_paths:
+        raise RuntimeError(
+            f"Executable {exe_path} does not reference @rpath/libquantaegis_ffi.dylib: {dep_paths}"
+        )
+    non_relocatable = [
+        p for p in dep_paths if "libquantaegis_ffi" in p and p != "@rpath/libquantaegis_ffi.dylib"
+    ]
+    if non_relocatable:
+        raise RuntimeError(
+            f"Executable {exe_path} references non-relocatable dylib path(s): {non_relocatable}"
+        )
+
+    otool_load = subprocess.check_output(["otool", "-l", str(exe_path)], text=True)
+    rpaths: list[str] = []
+    lines = otool_load.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip() == "cmd LC_RPATH":
+            for sub in lines[idx + 1 : idx + 6]:
+                stripped = sub.strip()
+                if stripped.startswith("path "):
+                    rpaths.append(stripped.removeprefix("path ").split(" (offset ", 1)[0])
+                    break
+    if expected_rpath not in rpaths:
+        raise RuntimeError(
+            f"Executable {exe_path} missing expected LC_RPATH {expected_rpath!r}; found {rpaths}"
+        )
+
+
 def build_quickstart_binary(ffi_dir: Path, out_dir: Path) -> Path:
     """Compiles `c/quantaegis_quickstart.c` against `ffi_dir` and returns the binary path."""
     ffi_dir = ffi_dir.resolve()
@@ -134,4 +179,14 @@ def build_quickstart_binary(ffi_dir: Path, out_dir: Path) -> Path:
         str(exe_path),
     ]
     subprocess.run(cmd, cwd=out_dir, check=True)
+    if sys.platform == "darwin":
+        verify_macos_relocation(lib_dir / "libquantaegis_ffi.dylib", exe_path, rpath)
+    elif sys.platform.startswith("linux") and shutil.which("ldd"):
+        ldd_out = subprocess.check_output(["ldd", str(exe_path)], text=True)
+        expected_so = str((lib_dir / "libquantaegis_ffi.so").resolve())
+        resolved_lines = [line.strip() for line in ldd_out.splitlines() if "libquantaegis_ffi.so" in line]
+        if not resolved_lines or expected_so not in resolved_lines[0]:
+            raise RuntimeError(
+                f"Linux executable {exe_path} did not resolve packaged library {expected_so!r}: {resolved_lines}"
+            )
     return exe_path

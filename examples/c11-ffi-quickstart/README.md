@@ -86,6 +86,14 @@ The compiler, rpath, DLL, and MSVC stack flags match [`crates/quantaegis-ffi/REA
   ```
   *(When placing the binary directly inside `<FFI_DIR>`, use `-Wl,-rpath,@loader_path/lib`.)*
 
+  > [!IMPORTANT]
+  > **Published `v0.2.0` macOS archive note (`LC_ID_DYLIB`)**: The initially published `quantaegis-ffi-0.2.0-aarch64-apple-darwin.tar.gz` archive embedded a build-runner path in `libquantaegis_ffi.dylib`'s `LC_ID_DYLIB` (fixed on `main` for subsequent releases). Before compiling against that published `v0.2.0` macOS archive, make the dylib relocatable once:
+  > ```sh
+  > install_name_tool -id @rpath/libquantaegis_ffi.dylib "<FFI_DIR>/lib/libquantaegis_ffi.dylib"
+  > codesign --force --sign - "<FFI_DIR>/lib/libquantaegis_ffi.dylib"
+  > ```
+  > Prefer fixing `LC_ID_DYLIB` with `install_name_tool` over setting `DYLD_LIBRARY_PATH` (macOS SIP strips `DYLD_*` across protected executables and `DYLD_LIBRARY_PATH` affects all dynamically loaded libraries in the process).
+
 - **Windows (x64 Native Tools Command Prompt / MSVC)**:
   ```bat
   cl /nologo /std:c11 /utf-8 /W4 /WX /I"<FFI_DIR>\include" c\quantaegis_quickstart.c ^
@@ -96,18 +104,25 @@ The compiler, rpath, DLL, and MSVC stack flags match [`crates/quantaegis-ffi/REA
 ### 4. Run Both Flows Manually
 
 ```sh
-# Flow 1: Python signs a manifest for a payload file, C11 verifies all 5 stages
-printf 'release payload bytes\n' > payload.bin
+# Flow 1: Python signs a manifest for a payload file.
+# Keep the verifying key (`trust/pinned_pk.bin`) separate from the untrusted distribution bundle!
+mkdir -p trust bundle
+printf 'release payload bytes\n' > bundle/payload.bin
 .venv/bin/python python/release_signer.py sign-manifest \
-  --payload payload.bin --product quantaegis-agent --version 0.2.0 --out-dir out
+  --payload bundle/payload.bin --product quantaegis-agent --version 0.2.0 \
+  --out-dir bundle --pk-out trust/pinned_pk.bin
 
+# C11 verifies all 5 stages using the out-of-band pinned verifying key (`trust/pinned_pk.bin`):
 ./quantaegis_quickstart verify-manifest \
-  --pk out/pinned_pk.bin --manifest out/manifest.bin --sig out/manifest.sig \
-  --payload payload.bin --expected-product quantaegis-agent --expected-version 0.2.0
+  --pk trust/pinned_pk.bin --manifest bundle/manifest.bin --sig bundle/manifest.sig \
+  --payload bundle/payload.bin --expected-product quantaegis-agent --expected-version 0.2.0
 
 # Flow 2: Normal-mode X-Wing exchange (public ek and ct only)
 .venv/bin/python python/release_signer.py xwing-exchange --c-binary ./quantaegis_quickstart
 ```
+
+> [!IMPORTANT]
+> **Trust anchor boundary**: Never verify a manifest using a public key bundled inside the same untrusted download archive. In production, provision `pinned_pk.bin` out-of-band (baked into the verifier binary, firmware image, or OS trust store) and ship only `manifest.bin`, `manifest.sig`, and the payload in the distribution bundle.
 
 ### 5. Run the Full Automated Positive + Negative Test Suite
 
@@ -131,8 +146,9 @@ printf 'release payload bytes\n' > payload.bin
   - Check `quantaegis_abi_version() == QUANTAEGIS_ABI_VERSION` on startup and inspect every `quantaegis_status_t` return code before reading any output buffer.
   - Pass exact documented `QUANTAEGIS_*_LEN` lengths (`QUANTAEGIS_ERR_INVALID_LENGTH` otherwise), keep output buffers non-overlapping with inputs and other outputs (`QUANTAEGIS_ERR_BUFFER_OVERLAP`; SHA-3/SHAKE are the sole documented exception), pass `NULL` only where `quantaegis.h` explicitly allows `len == 0` (`msg`, `ctx`, `input`), and ensure no concurrent thread modifies inputs or accesses outputs during a call.
   - Wipe every caller-owned secret buffer (`dk`, `ss`, test harness intermediates) along a single `cleanup:` path via `quantaegis_zeroize`.
-- **X-Wing Implicit Rejection**: `quantaegis_xwing_decaps` returns `QUANTAEGIS_OK` even for tampered 1,120-byte ciphertexts, yielding an unpredictable mismatched shared secret. Never treat `QUANTAEGIS_OK` from decapsulation as authentication — derive symmetric keys with a KDF and verify an AEAD tag or MAC before trusting the peer.
-- **No Sender Authentication in KEM or `QAEN` Alone**: Neither raw `X-Wing` nor `QAEN` v1 envelopes authenticate the sender (anyone knowing the recipient's public key can encapsulate or seal). Add a digital signature (such as `MLDSA65-Ed25519-SHA512`) or an authenticated channel when sender authentication is required.
+- **X-Wing Implicit Rejection vs. Sender Authentication (two distinct properties)**:
+  - **Shared-secret consistency**: `quantaegis_xwing_decaps` returns `QUANTAEGIS_OK` even for tampered 1,120-byte ciphertexts, yielding an unpredictable mismatched shared secret. Never treat `QUANTAEGIS_OK` from decapsulation as key confirmation — derive symmetric keys with a KDF and verify an AEAD tag or MAC to confirm that both sides derived the same shared secret.
+  - **Sender / peer identity authentication**: Even when an AEAD tag verifies under the derived shared secret, that proves only key consistency with whoever encapsulated to `ek` — **not** who that sender is. Neither raw `X-Wing` nor `QAEN` v1 envelopes authenticate the sender (anyone knowing the recipient's public key can encapsulate or seal). Add a digital signature under a pre-trusted verifying key (such as `MLDSA65-Ed25519-SHA512`) or an authenticated transport channel when peer/sender authentication is required.
 - **`QAEN` v1 Scope**: The high-level `QAEN` v1 `Envelope` API lives in Rust (`quantaegis-sdk`), Python (`quantaegis`), and WebAssembly (`@quantaegis/wasm`) — it is **not** part of `quantaegis.h`. Use the C ABI for primitive KEM, signature, and SHA-3/SHAKE operations.
 - **Freshness & Anti-Rollback Protection**: Flow 1 verifies cryptographic authenticity, integrity, and expected `product`/`version` strings, but a valid signature over an older release remains valid forever. Preventing replay or downgrade attacks requires **trusted local state** (such as a securely persisted minimum allowed version or monotonic release counter).
 - **Python Immutable `bytes` Memory Hygiene**: The Rust native layer zeroizes its own copies of secret material, but Python `bytes` objects (`sk`, `ss`) are immutable and managed by the Python allocator, so neither QuantAegis nor application code can explicitly zeroize them. Keep secret lifetimes short in Python.

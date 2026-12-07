@@ -86,6 +86,17 @@ def package_ffi(output, work, target):
         shutil.copyfile(source / relative, package / relative)
     for library in FFI_LIBRARIES[target]:
         shutil.copyfile(build_dir / library, package / "lib" / library)
+    if target.endswith("-darwin"):
+        dylib = package / "lib" / "libquantaegis_ffi.dylib"
+        subprocess.run(
+            ["install_name_tool", "-id", "@rpath/libquantaegis_ffi.dylib", str(dylib)],
+            check=True,
+        )
+        subprocess.run(["codesign", "--force", "--sign", "-", str(dylib)], check=True)
+        otool_id = subprocess.check_output(["otool", "-D", str(dylib)], text=True)
+        id_lines = [line.strip() for line in otool_id.splitlines() if line.strip()]
+        if len(id_lines) < 2 or id_lines[-1] != "@rpath/libquantaegis_ffi.dylib":
+            raise ValueError(f"Expected relocatable LC_ID_DYLIB '@rpath/libquantaegis_ffi.dylib', got: {otool_id!r}")
     copy_notices(package)
 
     extracted = work / "extracted"
@@ -110,6 +121,14 @@ def package_ffi(output, work, target):
                    "examples/smoke.c", "-Llib", "-lquantaegis_ffi", f"-Wl,-rpath,{rpath}", "-o", "smoke"]
         executable = test_dir / "smoke"
     subprocess.run(command, cwd=test_dir, check=True)
+    if target.endswith("-darwin"):
+        otool_deps = subprocess.check_output(["otool", "-L", str(executable)], text=True)
+        dep_paths = [line.strip().split(" ", 1)[0] for line in otool_deps.splitlines()[1:] if line.strip()]
+        if "@rpath/libquantaegis_ffi.dylib" not in dep_paths:
+            raise ValueError(f"Packaged smoke binary did not link '@rpath/libquantaegis_ffi.dylib': {otool_deps!r}")
+        bad_refs = [p for p in dep_paths if "libquantaegis_ffi" in p and p != "@rpath/libquantaegis_ffi.dylib"]
+        if bad_refs:
+            raise ValueError(f"Packaged smoke binary references non-relocatable dylib path(s): {bad_refs}")
     run = subprocess.run([executable], cwd=test_dir, check=True, text=True, stdout=subprocess.PIPE)
     print(run.stdout, end="")
     if f"(version {version})" not in run.stdout:
