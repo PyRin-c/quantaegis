@@ -129,14 +129,14 @@ printf 'release payload bytes\n' > bundle/payload.bin
 `tests/test_quickstart.py` requires only Python's standard library (`unittest`) and `quantaegis`. It extracts the archive (or uses `--ffi-dir`), compiles `c/quantaegis_quickstart.c` with strict warnings-as-errors, and exercises every positive and stage-specific negative test case:
 
 ```sh
-# Directly against a downloaded .tar.gz / .zip archive
+# Directly against a relocatable .tar.gz / .zip archive (Linux, Windows, or macOS post-v0.2.0)
 .venv/bin/python tests/test_quickstart.py --archive /path/to/quantaegis-ffi-0.2.0-<target>.tar.gz
 
 # Or against an already-extracted archive directory
 .venv/bin/python tests/test_quickstart.py --ffi-dir /path/to/quantaegis-ffi-0.2.0-<target>
 ```
 
-*(On Windows, run from an x64 Native Tools Command Prompt or after running `vcvars64.bat` so `cl.exe` is on `PATH`, using `.venv\Scripts\python.exe`.)*
+*(For the initially published `v0.2.0` macOS arm64 archive, passing `--archive` directly re-extracts the unmodified dylib and is rejected by the relocation check; extract the archive first, run `install_name_tool -id @rpath/libquantaegis_ffi.dylib "<FFI_DIR>/lib/libquantaegis_ffi.dylib"` and `codesign --force --sign - "<FFI_DIR>/lib/libquantaegis_ffi.dylib"`, and then pass `--ffi-dir "<FFI_DIR>"`. On Windows, run from an x64 Native Tools Command Prompt or after running `vcvars64.bat` so `cl.exe` is on `PATH`, using `.venv\Scripts\python.exe`.)*
 
 ---
 

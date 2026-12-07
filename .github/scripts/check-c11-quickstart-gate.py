@@ -108,11 +108,12 @@ def evaluate_gate(
 
 def emit(should_run: bool, reason: str) -> None:
     val = "true" if should_run else "false"
-    print(f"c11_example_gate: run={val} ({reason})")
     output_path = os.environ.get("GITHUB_OUTPUT")
     if output_path:
         with open(output_path, "a", encoding="utf-8") as out:
             out.write(f"run={val}\n")
+    safe_reason = reason.encode("ascii", errors="backslashreplace").decode("ascii")
+    print(f"c11_example_gate: run={val} ({safe_reason})")
 
 
 def main() -> int:

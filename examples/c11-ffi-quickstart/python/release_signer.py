@@ -23,6 +23,7 @@ Memory-hygiene note:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 
@@ -42,6 +43,33 @@ def read_payload_bounded(payload_path: Path, max_bytes: int = PAYLOAD_MAX_BYTES)
     return data
 
 
+def _validate_no_path_collisions(
+    *,
+    payload_path: Path,
+    pk_path: Path,
+    manifest_path: Path,
+    sig_path: Path,
+) -> None:
+    """Rejects any alias/collision between input payload and all outputs before writing."""
+    labeled = (
+        ("payload", payload_path),
+        ("pk_out", pk_path),
+        ("manifest", manifest_path),
+        ("sig", sig_path),
+    )
+    seen: dict[str, tuple[str, Path]] = {}
+    for label, path in labeled:
+        resolved = path.resolve()
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            prev_label, prev_path = seen[key]
+            raise ValueError(
+                f"path collision between {prev_label} ({prev_path}) and {label} ({resolved}); "
+                "refusing to overwrite"
+            )
+        seen[key] = (label, resolved)
+
+
 def sign_manifest_files(
     *,
     payload_path: Path,
@@ -52,6 +80,16 @@ def sign_manifest_files(
     ctx: bytes = DEFAULT_MANIFEST_CTX,
 ) -> tuple[Path, Path, Path]:
     """Signs a canonical manifest for `payload_path` and writes pk, manifest, and sig."""
+    pk_path = pk_out if pk_out is not None else out_dir / "pinned_pk.bin"
+    manifest_path = out_dir / "manifest.bin"
+    sig_path = out_dir / "manifest.sig"
+    _validate_no_path_collisions(
+        payload_path=payload_path,
+        pk_path=pk_path,
+        manifest_path=manifest_path,
+        sig_path=sig_path,
+    )
+
     payload = read_payload_bounded(payload_path, PAYLOAD_MAX_BYTES)
 
     digest = sha3_256(payload)
@@ -64,10 +102,7 @@ def sign_manifest_files(
     del sk
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    pk_path = pk_out if pk_out is not None else out_dir / "pinned_pk.bin"
     pk_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_dir / "manifest.bin"
-    sig_path = out_dir / "manifest.sig"
 
     pk_path.write_bytes(pk)
     manifest_path.write_bytes(manifest)

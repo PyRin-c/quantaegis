@@ -258,6 +258,60 @@ class TestC11FfiQuickstart(unittest.TestCase):
                     out_dir=d / "out",
                 )
 
+    def test_flow1_python_producer_rejects_path_collisions_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "bundle"
+            out_dir.mkdir()
+            payload = root / "payload.bin"
+            original_bytes = b"do-not-overwrite-original-payload"
+            payload.write_bytes(original_bytes)
+
+            # 1. --pk-out aliases --payload via relative `..` traversal -> rejected, payload untouched
+            alias_payload = out_dir / ".." / "payload.bin"
+            with self.assertRaises(ValueError):
+                sign_manifest_files(
+                    payload_path=payload,
+                    product="quantaegis-agent",
+                    version="0.2.0",
+                    out_dir=out_dir,
+                    pk_out=alias_payload,
+                )
+            self.assertEqual(payload.read_bytes(), original_bytes)
+            self.assertFalse((out_dir / "manifest.bin").exists())
+            self.assertFalse((out_dir / "manifest.sig").exists())
+
+            # 2. --pk-out collides with manifest.sig or manifest.bin -> rejected, zero files written
+            for target_name in ("manifest.sig", "manifest.bin"):
+                with self.assertRaises(ValueError):
+                    sign_manifest_files(
+                        payload_path=payload,
+                        product="quantaegis-agent",
+                        version="0.2.0",
+                        out_dir=out_dir,
+                        pk_out=out_dir / target_name,
+                    )
+                self.assertFalse((out_dir / "manifest.bin").exists())
+                self.assertFalse((out_dir / "manifest.sig").exists())
+
+            # 3. --payload itself is out_dir/manifest.bin or out_dir/manifest.sig -> rejected, untouched
+            for target_name in ("manifest.bin", "manifest.sig"):
+                in_place_payload = out_dir / target_name
+                in_place_payload.write_bytes(original_bytes)
+                try:
+                    with self.assertRaises(ValueError):
+                        sign_manifest_files(
+                            payload_path=in_place_payload,
+                            product="quantaegis-agent",
+                            version="0.2.0",
+                            out_dir=out_dir,
+                            pk_out=root / "trust" / "pinned_pk.bin",
+                        )
+                    self.assertEqual(in_place_payload.read_bytes(), original_bytes)
+                    self.assertFalse((root / "trust" / "pinned_pk.bin").exists())
+                finally:
+                    in_place_payload.unlink()
+
     def test_flow1_negative_stage_by_stage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -692,6 +746,32 @@ class TestCiGateScript(unittest.TestCase):
                 cwd=repo,
             )
             self.assertTrue(should_run, msg=reason)
+
+            # Case 2b: Subprocess invocation under cp1252 stdout writes GITHUB_OUTPUT=run=true cleanly
+            gh_output = repo / "github_output.txt"
+            sub_env = {
+                **os.environ,
+                "PYTHONIOENCODING": "cp1252",
+                "EVENT_NAME": "pull_request",
+                "GITHUB_REF": "refs/pull/1/merge",
+                "FULL_NATIVE_KATS": "false",
+                "PR_BASE_SHA": base_non_ascii,
+                "GITHUB_OUTPUT": str(gh_output),
+            }
+            sub_res = subprocess.run(
+                [sys.executable, str(gate_path)],
+                cwd=repo,
+                env=sub_env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                sub_res.returncode,
+                0,
+                msg=f"gate failed under cp1252: stdout={sub_res.stdout!r}, stderr={sub_res.stderr!r}",
+            )
+            self.assertIn("run=true", gh_output.read_text(encoding="utf-8").splitlines())
+            self.assertIn(b"c11_example_gate: run=true", sub_res.stdout)
 
             # Case 3: Rename from watched directory to unwatched directory -> run=True (--no-renames)
             base_rename = git("rev-parse", "HEAD")

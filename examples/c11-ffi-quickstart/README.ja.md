@@ -129,14 +129,14 @@ printf 'release payload bytes\n' > bundle/payload.bin
 `tests/test_quickstart.py` は Python 標準ライブラリ（`unittest`）と `quantaegis` のみで動作します。実アーカイブを展開（または `--ffi-dir` を使用）し、警告をエラー扱いとして C11 バイナリをビルドしたうえで全正例・段階別負例テストを実行します。
 
 ```sh
-# ダウンロードした .tar.gz / .zip アーカイブを直接指定
+# 移設可能な .tar.gz / .zip アーカイブを直接指定（Linux・Windows・v0.2.0 以降の macOS）
 .venv/bin/python tests/test_quickstart.py --archive /path/to/quantaegis-ffi-0.2.0-<target>.tar.gz
 
 # 展開済みディレクトリを指定
 .venv/bin/python tests/test_quickstart.py --ffi-dir /path/to/quantaegis-ffi-0.2.0-<target>
 ```
 
-*（Windows では `cl.exe` が `PATH` にある x64 Native Tools Command Prompt または `vcvars64.bat` 適用後のシェルで `.venv\Scripts\python.exe` を使用してください。）*
+*（初期公開の `v0.2.0` macOS arm64 アーカイブに `--archive` を直接渡すと未修正の dylib が再展開されて移設検証で拒否されるため、アーカイブを展開 → `install_name_tool -id @rpath/libquantaegis_ffi.dylib "<FFI_DIR>/lib/libquantaegis_ffi.dylib"` → `codesign --force --sign - "<FFI_DIR>/lib/libquantaegis_ffi.dylib"` を実行したうえで `--ffi-dir "<FFI_DIR>"` を指定してください。Windows では `cl.exe` が `PATH` にある x64 Native Tools Command Prompt または `vcvars64.bat` 適用後のシェルで `.venv\Scripts\python.exe` を使用してください。）*
 
 ---
 
