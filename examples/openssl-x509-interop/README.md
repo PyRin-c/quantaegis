@@ -22,7 +22,7 @@ A minimal, Python-standard-library + `quantaegis` example showing how to bridge 
      - **Both the 32-byte seed and the exported PKCS#8 PEM are full private-key material.** Anyone holding either can re-derive the complete ML-DSA-65 signing key.
      - QuantAegis wipes native Rust secret buffers on exit, but Python `bytes` and `str` objects (`seed`, `sk`, `pkcs8_pem`) are immutable and managed by the Python allocator, so the library cannot zeroize them.
 2. **X.509 CA, CSR, leaf issuance & strict chain validation (OpenSSL 3.5+ default provider)**
-   - Calls OpenSSL exclusively via `subprocess.run([...], check=True)` with explicit argument lists (`shell=False`), a dedicated [`openssl.cnf`](openssl.cnf) activating only the `default` provider, and an owner-only temporary directory (`0700` on POSIX, private key files created with `0600` on POSIX).
+   - Calls OpenSSL exclusively via `subprocess.run([...], check=True)` with explicit argument lists (`shell=False`), a dedicated [`openssl.cnf`](openssl.cnf) activating only the `default` provider, and a restricted owner-only temporary directory (`0700` with `0600` private-key files on POSIX; on Windows, `private_workdir()` relies on CPython's CVE-2024-4030 owner-only ACL enforcement in `tempfile.TemporaryDirectory()` and explicitly rejects Windows CPython `< 3.10.15`, `3.11.0–3.11.9`, `3.12.0–3.12.3`, or non-CPython builds).
    - Issues a self-signed local CA certificate (`req -x509` with `basicConstraints = critical, CA:TRUE`, `keyUsage = critical, keyCertSign`, `subjectKeyIdentifier = hash`).
    - Generates a leaf PKCS#10 CSR and verifies its self-signature (`openssl req -provider default -in <leaf.csr.pem> -verify -noout`).
    - Signs the leaf certificate with the CA (`x509 -req -CA` with `basicConstraints = critical, CA:FALSE`, `keyUsage = critical, digitalSignature`, `authorityKeyIdentifier = keyid,issuer`, and `-copy_extensions none` so CSR-requested extensions are never copied).
@@ -38,7 +38,7 @@ A minimal, Python-standard-library + `quantaegis` example showing how to bridge 
 
 ### Prerequisites
 
-- **Python 3.10+**
+- **Python 3.10+** (on Windows, **CPython 3.10.15+, 3.11.10+, 3.12.4+, or 3.13+** is required and enforced at runtime so `tempfile.TemporaryDirectory()` creates owner-only ACLs before writing temporary PKCS#8 private-key files)
 - **OpenSSL 3.5 LTS or later** (both CLI and loaded `libcrypto` must be `>= 3.5`, e.g., Ubuntu 26.04 LTS system `/usr/bin/openssl`, Homebrew OpenSSL 3.5+, or OpenSSL-Win64 3.5+).
   - If your OpenSSL 3.5+ executable is not first on `PATH`, set `QUANTAEGIS_OPENSSL` to its full path.
 
@@ -84,8 +84,8 @@ QUANTAEGIS_OPENSSL=/usr/bin/openssl .venv/bin/python -m unittest discover -s exa
 2. **Negative test 1 — Tampered CSR signature**: Flips 1 bit inside the DER `BIT STRING` signature of a CSR while keeping ASN.1 structure valid (verified parseable by `openssl req -noout -subject`) and confirms `openssl req -verify -noout` rejects it.
 3. **Negative test 2 — Untrusted CA**: Issues a leaf certificate from a different local CA and confirms `openssl verify -provider default -no-CAfile -no-CApath -no-CAstore -trusted <trusted_ca.pem> -x509_strict` rejects it.
 4. **Negative test 3 — Application message, signature, and `ctx` tampering**: Confirms QuantAegis raises `VerificationError` on 1-bit message tampering, 1-bit signature tampering, empty `ctx = b""`, and mismatched `ctx`.
-5. **CSR extension non-copying**: Crafts a CSR requesting `CA:TRUE` / `keyCertSign` and confirms the issued leaf still receives `CA:FALSE` only (`-copy_extensions none`).
-6. **API & permission guards**: Confirms `MlDsa65.keygen()`'s expanded 4,032-byte `sk` is rejected by `ml_dsa_seed_to_pkcs8_pem()` with `InvalidKeyError`, checks CLI+library version parsing, and verifies `0700` / `0600` permissions on POSIX.
+5. **CSR extension non-copying**: Crafts a CSR requesting both conflicting (`CA:TRUE` / `keyCertSign`) and non-overlapping (`subjectAltName = DNS:rogue.example.invalid`, `extendedKeyUsage = serverAuth`) extensions, verifies the CSR actually contains them, confirms the issued leaf receives `CA:FALSE` only with none of those rogue extensions copied (`-copy_extensions none`), and verifies a `-copy_extensions copy` positive control does copy them.
+6. **API, platform & permission guards**: Confirms `MlDsa65.keygen()`'s expanded 4,032-byte `sk` is rejected by `ml_dsa_seed_to_pkcs8_pem()` with `InvalidKeyError`, verifies Windows CPython private-tempdir version boundaries (`3.10.15` / `3.11.10` / `3.12.4` / `3.13+`), checks CLI+library version parsing, and verifies `0700` / `0600` permissions on POSIX.
 
 ---
 

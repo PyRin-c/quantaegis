@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 from typing import Iterator
 
@@ -158,9 +159,61 @@ def ensure_supported_openssl(
     return version_line
 
 
+def is_windows_private_tempdir_supported(
+    version_info: tuple[int, int, int],
+    implementation_name: str = "cpython",
+) -> bool:
+    """Return True iff the Windows Python runtime enforces private ACLs in mkdtemp.
+
+    CPython added private owner-only DACLs for `tempfile.TemporaryDirectory()`
+    on Windows (CVE-2024-4030) in 3.10.15, 3.11.10, 3.12.4, and 3.13.0+.
+    """
+    if implementation_name != "cpython":
+        return False
+    if version_info < (3, 10, 15):
+        return False
+    if (3, 11, 0) <= version_info < (3, 11, 10):
+        return False
+    if (3, 12, 0) <= version_info < (3, 12, 4):
+        return False
+    return True
+
+
+def ensure_private_tempdir_supported(
+    *,
+    os_name: str | None = None,
+    version_info: tuple[int, int, int] | None = None,
+    implementation_name: str | None = None,
+) -> None:
+    """Reject Windows Python runtimes whose TemporaryDirectory lacks private ACLs."""
+    active_os = os.name if os_name is None else os_name
+    if active_os != "nt":
+        return
+    active_ver = (
+        (sys.version_info.major, sys.version_info.minor, sys.version_info.micro)
+        if version_info is None
+        else version_info
+    )
+    active_impl = (
+        sys.implementation.name if implementation_name is None else implementation_name
+    )
+    if not is_windows_private_tempdir_supported(active_ver, active_impl):
+        ver_str = ".".join(str(part) for part in active_ver)
+        raise RuntimeError(
+            "On Windows, this example requires CPython 3.10.15+, 3.11.10+, 3.12.4+, "
+            "or 3.13+ so tempfile.TemporaryDirectory() enforces private owner-only "
+            f"ACLs for temporary private-key files (CVE-2024-4030); found {active_impl} {ver_str}."
+        )
+
+
 @contextmanager
 def private_workdir(prefix: str = "quantaegis-x509-") -> Iterator[Path]:
-    """Create a temporary directory with restrictive owner-only permissions (0700 on POSIX)."""
+    """Create a temporary directory with restrictive owner-only permissions.
+
+    Enforces mode 0700 on POSIX and requires a Windows CPython release that
+    applies private owner-only ACLs in `tempfile.TemporaryDirectory()`.
+    """
+    ensure_private_tempdir_supported()
     with tempfile.TemporaryDirectory(prefix=prefix) as raw_dir:
         workdir = Path(raw_dir)
         if os.name == "posix":

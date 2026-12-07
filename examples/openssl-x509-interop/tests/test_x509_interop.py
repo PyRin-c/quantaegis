@@ -250,8 +250,65 @@ class TestOpenSslX509Interop(unittest.TestCase):
                 ctx=b"quantaegis-example-x509-app-v2",
             )
 
-    def test_csr_requested_ca_extension_is_not_copied_to_leaf(self) -> None:
-        """CA issuance must ignore CSR-requested extensions (`-copy_extensions none`)."""
+    def test_windows_private_tempdir_version_guard(self) -> None:
+        """Windows runtime must reject CPython versions without private mkdtemp ACLs."""
+        rejected_versions = [
+            (3, 9, 20),
+            (3, 10, 0),
+            (3, 10, 14),
+            (3, 11, 0),
+            (3, 11, 9),
+            (3, 12, 0),
+            (3, 12, 3),
+        ]
+        for ver in rejected_versions:
+            with self.subTest(rejected_windows_cpython=ver):
+                self.assertFalse(
+                    interop.is_windows_private_tempdir_supported(ver, "cpython")
+                )
+                with self.assertRaises(RuntimeError):
+                    interop.ensure_private_tempdir_supported(
+                        os_name="nt", version_info=ver, implementation_name="cpython"
+                    )
+
+        # Non-CPython implementations on Windows are rejected conservatively.
+        for ver in ((3, 11, 10), (3, 13, 0)):
+            with self.subTest(rejected_windows_pypy=ver):
+                self.assertFalse(
+                    interop.is_windows_private_tempdir_supported(ver, "pypy")
+                )
+                with self.assertRaises(RuntimeError):
+                    interop.ensure_private_tempdir_supported(
+                        os_name="nt", version_info=ver, implementation_name="pypy"
+                    )
+
+        accepted_versions = [
+            (3, 10, 15),
+            (3, 11, 10),
+            (3, 12, 4),
+            (3, 13, 0),
+            (3, 14, 0),
+            (3, 15, 2),
+        ]
+        for ver in accepted_versions:
+            with self.subTest(accepted_windows_cpython=ver):
+                self.assertTrue(
+                    interop.is_windows_private_tempdir_supported(ver, "cpython")
+                )
+                interop.ensure_private_tempdir_supported(
+                    os_name="nt", version_info=ver, implementation_name="cpython"
+                )
+
+        # POSIX enforces 0700/0600 explicitly regardless of Windows CVE-2024-4030 patch level.
+        interop.ensure_private_tempdir_supported(
+            os_name="posix", version_info=(3, 10, 0), implementation_name="cpython"
+        )
+        interop.ensure_private_tempdir_supported(
+            os_name="posix", version_info=(3, 11, 0), implementation_name="pypy"
+        )
+
+    def test_csr_requested_extensions_are_not_copied_to_leaf(self) -> None:
+        """CA issuance must ignore CSR extensions (`-copy_extensions none`), including SAN/EKU."""
         ca_keys = interop.generate_mldsa65_seed_keypair()
         leaf_keys = interop.generate_mldsa65_seed_keypair()
 
@@ -260,11 +317,26 @@ class TestOpenSslX509Interop(unittest.TestCase):
             ca_cert = workdir / "ca.crt.pem"
             ca_serial = workdir / "ca.srl"
             leaf_key = workdir / "leaf.key.pem"
+            malicious_cnf = workdir / "malicious_req.cnf"
             malicious_csr = workdir / "leaf.malicious.csr.pem"
             leaf_cert = workdir / "leaf.crt.pem"
+            control_cert = workdir / "leaf.control_copy.crt.pem"
 
             interop.write_private_text(ca_key, ca_keys.pkcs8_pem)
             interop.write_private_text(leaf_key, leaf_keys.pkcs8_pem)
+
+            # Append a rogue CSR extension section containing extensions absent
+            # from [leaf_ext] (SAN and EKU) in addition to CA:TRUE / keyCertSign.
+            base_cnf = interop.OPENSSL_CONF_PATH.read_text(encoding="utf-8")
+            malicious_cnf.write_text(
+                base_cnf
+                + "\n[malicious_req_ext]\n"
+                + "basicConstraints = critical, CA:TRUE\n"
+                + "keyUsage = critical, keyCertSign\n"
+                + "subjectAltName = DNS:rogue.example.invalid\n"
+                + "extendedKeyUsage = serverAuth\n",
+                encoding="utf-8",
+            )
 
             interop.create_ca_certificate(
                 self.openssl_exe,
@@ -273,7 +345,6 @@ class TestOpenSslX509Interop(unittest.TestCase):
                 cwd=workdir,
             )
 
-            # Craft a CSR that tries to request CA:TRUE / keyCertSign via -reqexts ca_ext.
             interop.run_openssl(
                 self.openssl_exe,
                 [
@@ -281,21 +352,32 @@ class TestOpenSslX509Interop(unittest.TestCase):
                     "-provider",
                     "default",
                     "-config",
-                    str(interop.OPENSSL_CONF_PATH),
+                    str(malicious_cnf),
                     "-new",
                     "-key",
                     str(leaf_key),
                     "-subj",
-                    "/CN=Malicious Leaf Requesting CA",
+                    "/CN=Malicious Leaf Requesting Rogue Extensions",
                     "-reqexts",
-                    "ca_ext",
+                    "malicious_req_ext",
                     "-out",
                     str(malicious_csr),
                 ],
+                config_path=malicious_cnf,
                 cwd=workdir,
             )
             interop.verify_csr(self.openssl_exe, csr_path=malicious_csr, cwd=workdir)
 
+            # Confirm the CSR actually carries the non-overlapping SAN and EKU extensions.
+            csr_text = interop.run_openssl(
+                self.openssl_exe,
+                ["req", "-provider", "default", "-in", str(malicious_csr), "-text", "-noout"],
+                cwd=workdir,
+            ).stdout
+            self.assertIn("DNS:rogue.example.invalid", csr_text)
+            self.assertIn("TLS Web Server Authentication", csr_text)
+
+            # Production issuance (`-copy_extensions none`) must drop ALL CSR extensions.
             interop.issue_leaf_certificate(
                 self.openssl_exe,
                 leaf_csr_path=malicious_csr,
@@ -312,8 +394,54 @@ class TestOpenSslX509Interop(unittest.TestCase):
                 cwd=workdir,
             ).stdout
             self.assertIn("CA:FALSE", leaf_text)
+            self.assertIn("Digital Signature", leaf_text)
             self.assertNotIn("CA:TRUE", leaf_text)
             self.assertNotIn("Certificate Sign", leaf_text)
+            self.assertNotIn("rogue.example.invalid", leaf_text)
+            self.assertNotIn("X509v3 Subject Alternative Name", leaf_text)
+            self.assertNotIn("TLS Web Server Authentication", leaf_text)
+            self.assertNotIn("X509v3 Extended Key Usage", leaf_text)
+
+            # Positive control: with `-copy_extensions copy`, those exact CSR extensions
+            # WOULD leak into the leaf certificate, proving this test catches regressions.
+            interop.run_openssl(
+                self.openssl_exe,
+                [
+                    "x509",
+                    "-provider",
+                    "default",
+                    "-req",
+                    "-in",
+                    str(malicious_csr),
+                    "-CA",
+                    str(ca_cert),
+                    "-CAkey",
+                    str(ca_key),
+                    "-CAcreateserial",
+                    "-CAserial",
+                    str(ca_serial),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    str(interop.OPENSSL_CONF_PATH),
+                    "-extensions",
+                    "leaf_ext",
+                    "-copy_extensions",
+                    "copy",
+                    "-out",
+                    str(control_cert),
+                ],
+                cwd=workdir,
+            )
+            control_text = interop.run_openssl(
+                self.openssl_exe,
+                ["x509", "-provider", "default", "-in", str(control_cert), "-text", "-noout"],
+                cwd=workdir,
+            ).stdout
+            self.assertIn("DNS:rogue.example.invalid", control_text)
+            self.assertIn("X509v3 Subject Alternative Name", control_text)
+            self.assertIn("TLS Web Server Authentication", control_text)
+            self.assertIn("X509v3 Extended Key Usage", control_text)
 
     @unittest.skipUnless(os.name == "posix", "POSIX file permissions apply on Unix only")
     def test_private_workdir_and_key_file_permissions_on_posix(self) -> None:

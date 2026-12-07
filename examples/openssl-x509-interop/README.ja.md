@@ -22,7 +22,7 @@ Python 標準ライブラリ＋`quantaegis` のみを使い、**既存 PKI / X.5
      - **32 バイトシードと PKCS#8 PEM のいずれも秘密鍵本体です。** どちらか一方を入手した第三者は完全な ML-DSA-65 署名鍵を復元できます。
      - QuantAegis は Rust 側の内部秘密バッファを終了時にゼロ化しますが、Python に返された `bytes` / `str`（`seed`・`sk`・`pkcs8_pem`）は不変オブジェクトで Python アロケータ管理下にあるため、ライブラリからはゼロ化できません。
 2. **X.509 ローカル CA・CSR・leaf 証明書発行と厳格なチェーン検証（OpenSSL 3.5+ default provider）**
-   - OpenSSL の呼び出しはすべて `subprocess.run([...], check=True)`（引数配列・`shell=False`）、`default` provider のみを有効化した専用 [`openssl.cnf`](openssl.cnf)、および権限制限付き一時ディレクトリ（POSIX ではディレクトリ `0700`・秘密鍵ファイル `0600`）で行います。
+   - OpenSSL の呼び出しはすべて `subprocess.run([...], check=True)`（引数配列・`shell=False`）、`default` provider のみを有効化した専用 [`openssl.cnf`](openssl.cnf)、および権限制限付き一時ディレクトリで行います（POSIX ではディレクトリ `0700`・秘密鍵ファイル `0600`。Windows では `tempfile.TemporaryDirectory()` の所有者限定 ACL 保護（CVE-2024-4030 修正）に依存するため、CPython `< 3.10.15`・`3.11.0–3.11.9`・`3.12.0–3.12.3` および非 CPython 実装を実行時に明示拒否します）。
    - ローカル CA の自己署名証明書を生成します（`req -x509`、`basicConstraints = critical, CA:TRUE`、`keyUsage = critical, keyCertSign`、`subjectKeyIdentifier = hash`）。
    - leaf 用の PKCS#10 CSR を生成し、`openssl req -provider default -in <leaf.csr.pem> -verify -noout` で自己署名を検証します。
    - CA が leaf 証明書を発行します（`x509 -req -CA`、`basicConstraints = critical, CA:FALSE`、`keyUsage = critical, digitalSignature`、`authorityKeyIdentifier = keyid,issuer`、さらに `-copy_extensions none` で CSR 任せの拡張コピーを禁止）。
@@ -38,7 +38,7 @@ Python 標準ライブラリ＋`quantaegis` のみを使い、**既存 PKI / X.5
 
 ### 前提環境
 
-- **Python 3.10 以降**
+- **Python 3.10 以降**（Windows では一時ディレクトリへ所有者限定 ACL を適用するため **CPython 3.10.15+ / 3.11.10+ / 3.12.4+ / 3.13+** が必須であり、未対応版は実行時に拒否されます）
 - **OpenSSL 3.5 LTS 以降**（CLI とリンクされた `libcrypto` の両方が `>= 3.5` であること。例: Ubuntu 26.04 LTS の `/usr/bin/openssl`、Homebrew OpenSSL 3.5+、OpenSSL-Win64 3.5+）
   - `PATH` 上の先頭に OpenSSL 3.5+ がない場合は、環境変数 `QUANTAEGIS_OPENSSL` に実行ファイルのフルパスを指定してください。
 
@@ -84,8 +84,8 @@ QUANTAEGIS_OPENSSL=/usr/bin/openssl .venv/bin/python -m unittest discover -s exa
 2. **負例 1 — 署名バイト改変 CSR の拒否**: ASN.1 構文を壊さずに CSR の `BIT STRING` 署名バイトだけ 1-bit 反転し（`openssl req -noout -subject` で構文妥当を確認済み）、`openssl req -verify -noout` が拒否することを確認します。
 3. **負例 2 — 別 CA 発行 leaf 証明書の拒否**: 信頼していない別 CA で署名した leaf 証明書が、`openssl verify -provider default -no-CAfile -no-CApath -no-CAstore -trusted <trusted_ca.pem> -x509_strict` で拒否されることを確認します。
 4. **負例 3 — アプリ本文・署名・`ctx` 改ざんの拒否**: アプリメッセージの 1-bit 改ざん、署名の 1-bit 改ざん、空 `ctx = b""`、誤 `ctx` のすべてで QuantAegis が `VerificationError` を送出することを確認します。
-5. **CSR 拡張コピー禁止の確認**: CSR に `CA:TRUE` / `keyCertSign` を要求しても、発行済み leaf 証明書には `CA:FALSE` のみが設定されること（`-copy_extensions none`）を確認します。
-6. **API / 権限ガード**: `MlDsa65.keygen()` の展開済み 4,032 B 秘密鍵を `ml_dsa_seed_to_pkcs8_pem()` へ渡すと `InvalidKeyError` になること、CLI＋ライブラリ版数判定、および POSIX での `0700` / `0600` 権限を確認します。
+5. **CSR 拡張コピー禁止の実効確認**: 競合する拡張（`CA:TRUE` / `keyCertSign`）に加えて、leaf プロファイルに含まれない拡張（`subjectAltName = DNS:rogue.example.invalid`、`extendedKeyUsage = serverAuth`）を要求する CSR を生成し、CSR 側にそれらが含まれること、`-copy_extensions none` による発行 leaf には一切コピーされないこと、および `-copy_extensions copy` の対照発行ではコピーされることを確認します。
+6. **API・プラットフォーム・権限ガード**: `MlDsa65.keygen()` の展開済み 4,032 B 秘密鍵を `ml_dsa_seed_to_pkcs8_pem()` へ渡すと `InvalidKeyError` になること、Windows CPython の一時ディレクトリ保護版数境界（`3.10.15` / `3.11.10` / `3.12.4` / `3.13+`）、CLI＋ライブラリ版数判定、および POSIX での `0700` / `0600` 権限を確認します。
 
 ---
 
