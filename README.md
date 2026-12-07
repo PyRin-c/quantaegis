@@ -30,7 +30,7 @@
 [User guide](https://pyrin-c.github.io/quantaegis/en/) · [日本語ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [API coverage by language](https://pyrin-c.github.io/quantaegis/en/api.html) · [Build the documentation site](docs/README.md)
 
 > [!NOTE]
-> **Pre-`1.0.0` (`0.1.1`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
+> **Pre-`1.0.0` (`0.2.0`) — External Audit Not Yet Completed.** An independent third-party cryptographic audit has not yet been completed; please keep this in mind when evaluating or using QuantAegis. The current maturity stage, and exactly which checks are enforced in CI versus run on a schedule/manually, are tracked in one place: [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status).
 
 ## Why QuantAegis
 
@@ -175,7 +175,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Secrets returned to Python (keys, seeds, shared secrets, decrypted plaintexts, PEM text) live in immutable `bytes` / `str` objects, which the library cannot zeroize. The native side wipes its own copies; keep the lifetime of Python-side secret objects short.
 
 ### WebAssembly (`crates/quantaegis-wasm` + `wasm/`)
-Builds a single self-contained `quantaegis_wasm.wasm` binary (~372 KiB / 381,144 B in `@quantaegis/wasm@0.1.1`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
+Builds a single self-contained `quantaegis_wasm.wasm` binary (~474 KiB / 484,897 B in `0.2.0`, including native `QAEN` v1 `Envelope` with `AES-256-GCM` & `ChaCha20-Poly1305`, `AgileKem`, and `SecurityPolicy`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release
@@ -183,14 +183,24 @@ node --test wasm/test/quantaegis.test.mjs
 ```
 ```js
 import { readFile } from "node:fs/promises";
-import { initQuantAegisWasm } from "./wasm/quantaegis.mjs";
+import { initQuantAegisWasm, SecurityPolicy } from "./wasm/quantaegis.mjs";
 
 const qa = await initQuantAegisWasm(
   await readFile("./target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm"),
 );
-const { ek, dk } = qa.XWing.keygen();
-const { ct, sharedSecret } = qa.XWing.encaps(ek);
-const recovered = qa.XWing.decaps(dk, ct);
+const { publicKey, secretKey } = qa.Envelope.generateKeypair({
+  algorithm: "x-wing",
+  policy: SecurityPolicy.HYBRID_REQUIRED,
+});
+const packet = qa.Envelope.seal(publicKey, "confidential payload", {
+  aad: "order=42",
+  aead: "aes-256-gcm",
+  policy: SecurityPolicy.HYBRID_REQUIRED,
+});
+const plaintext = qa.Envelope.open(secretKey, packet, {
+  aad: "order=42",
+  policy: SecurityPolicy.HYBRID_REQUIRED,
+});
 ```
 
 ### Runnable Full-Stack Demo (Browser Wasm <-> Python FastAPI)

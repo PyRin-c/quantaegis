@@ -21,12 +21,12 @@ std = [
 ]
 
 [dependencies]
-quantaegis-core = { version = "0.1.1", path = "../quantaegis-core", default-features = false }
-quantaegis-drbg = { version = "0.1.1", path = "../quantaegis-drbg", default-features = false }
-quantaegis-ml-dsa = { version = "0.1.1", path = "../quantaegis-ml-dsa", default-features = false }
-quantaegis-ml-kem = { version = "0.1.1", path = "../quantaegis-ml-kem", default-features = false }
-quantaegis-sha3 = { version = "0.1.1", path = "../quantaegis-sha3", default-features = false }
-quantaegis-slh-dsa = { version = "0.1.1", path = "../quantaegis-slh-dsa", default-features = false }
+quantaegis-core = { version = "0.2.0", path = "../quantaegis-core", default-features = false }
+quantaegis-drbg = { version = "0.2.0", path = "../quantaegis-drbg", default-features = false }
+quantaegis-ml-dsa = { version = "0.2.0", path = "../quantaegis-ml-dsa", default-features = false }
+quantaegis-ml-kem = { version = "0.2.0", path = "../quantaegis-ml-kem", default-features = false }
+quantaegis-sha3 = { version = "0.2.0", path = "../quantaegis-sha3", default-features = false }
+quantaegis-slh-dsa = { version = "0.2.0", path = "../quantaegis-slh-dsa", default-features = false }
 
 [lints]
 workspace = true

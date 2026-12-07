@@ -4,7 +4,7 @@
 
 JS バンドラ不要（Zero-Bundler）のブラウザ WebAssembly（`@quantaegis/wasm@0.1.1`、約 372 KiB / `381,144` バイト）⇔ Python FastAPI（`quantaegis==0.1.1`）ミニ構成デモです。以下をローカル 1 画面で体験・検証できます。
 
-- **ブラウザ内 `QAEN` v1 ハイブリッド暗号化**: ブラウザ Wasm で `X-Wing` / `ML-KEM-768` + WebCrypto `AES-256-GCM` エンベロープを生成し、Python バックエンドの `Envelope.open_with_keyring` で復号します。
+- **ブラウザ内 `QAEN` v1 ハイブリッド暗号化**: ブラウザ Wasm で `X-Wing` / `ML-KEM-768` + `AES-256-GCM` エンベロープを生成し、Python バックエンドの `Envelope.open_with_keyring` で復号します。`0.2.0` / `QUANTAEGIS_DEMO_LOCAL=1` ではネイティブ `@quantaegis/wasm`（`qa.Envelope` + `qa.AgileKem`）を優先使用し、公開済み `@quantaegis/wasm@0.1.1` での起動時のみ WebCrypto `AES-256-GCM` 互換ブリッジへフォールバックします。
 - **RFC 10073 `MLDSA65-Ed25519-SHA512` 署名**: Key Bundle・提出物・受領証の 3 種ペイロードを長さプレフィックス付きバイナリフレームで署名・検証します（PQ 側・Ed25519 側の各 1-bit 改ざん拒否実験を含む）。
 - **無停止 `SecurityPolicy` 切替（Cutover）**: 鍵リングを変更せず `CRYPTREC_CATEGORY3_PLUS` → `HYBRID_REQUIRED` へ切り替え、旧方式 `ML-KEM-768` の `422 PolicyViolationError` 拒否と `X-Wing` の継続受理を確認します。
 - **誠実な信頼モデルとメモリ衛生境界**: 成熟度と検証範囲は [`SECURITY.md`](../../SECURITY.md#maturity--production-readiness-status) に準拠します。

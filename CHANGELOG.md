@@ -11,13 +11,26 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] — 2026-12-07
+
 ### Added
 
+- **Native `@quantaegis/wasm` `QAEN` v1 `Envelope`, `AgileKem`, and `SecurityPolicy` (Wasm ABI v2)**: `crates/quantaegis-wasm`, `wasm/quantaegis.mjs`, and `wasm/quantaegis.d.ts` now expose synchronous native `Envelope` (`generateKeypair`, `seal`, `open`, `openWithKeyring`, `inspect` supporting both `AES-256-GCM` and `ChaCha20-Poly1305`), `AgileKem` (`QAPK`/`QASK` key generation, encapsulation, decapsulation, inspection, and raw conversion), `SecurityPolicy`, standalone KEM validation (`validateEk` on ML-KEM/X-Wing and `validateDk` on ML-KEM), and `Response` / `Promise<Response>` loading in `initQuantAegisWasm` with streaming instantiation and `arrayBuffer()` fallback. All secret-handling paths use `freeSecret` + 128 KiB shadow-stack scrubbing, verified by 0-byte linear-memory residue regression tests and archived `QAEN` v1 compatibility tests.
+- **Indexed, attempt-bounded keyrings (`KemKeyring`, `SignatureKeyring`)**: Added structured keyring types in Rust (`quantaegis-sdk`) and Python (`quantaegis`) partitioned by algorithm wire ID with configurable `max_attempts_per_algorithm` (default: 64), match metadata (`open_with_metadata` / `verify_with_metadata`), and diagnostic skipping of structurally valid unknown-algorithm wire frames (`add_wire_bytes_ignoring_unknown` / `ignore_unknown_algorithm=True`). `Envelope.open_with_keyring` and `AgileSignature.verify_with_keyring` also accept `ignore_unknown_algorithms=True` and enforce the default attempt cap.
+- `quantaegis-sdk` adds `os-rng` (enabled by default) and `*_with_rng` methods (`AgileKeyPair::generate_with_rng`, `AgilePublicKey::encaps_with_rng`, `Envelope::seal_with_rng`, `AgileSigningKeyPair::generate_with_rng`, `AgileSigningKey::sign_with_rng`) plus `KemAlgorithm` / `AeadAlgorithm` length accessors, enabling `wasm32-unknown-unknown` builds without `getrandom`.
 - Python raw import and export for Agile signature keys and signatures, raw KEM key export, and `MlDsa65Ed25519.SEED_LEN`. The Rust SDK adds `AgileSignature::from_raw` and `AgileSignature::wire_algorithm`.
-- Zero-bundler Browser WebAssembly (`@quantaegis/wasm`) <-> Python FastAPI (`quantaegis`) mini-app demo in `examples/web-wasm-fastapi/` demonstrating `QAEN` v1 hybrid encryption (`X-Wing` / `ML-KEM-768` + WebCrypto `AES-256-GCM`), u32-BE length-prefixed `MLDSA65-Ed25519-SHA512` signatures, live `SecurityPolicy` cutover (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`), strict CSP/Same-Origin/admin guards, isolated 32-byte WASM linear-memory pattern probing, automated Python + Node.js E2E CI smoke tests, and a dedicated `.github/ISSUE_TEMPLATE/demo_feedback.yml` issue template.
+- Zero-bundler Browser WebAssembly (`@quantaegis/wasm`) <-> Python FastAPI (`quantaegis`) mini-app demo in `examples/web-wasm-fastapi/` demonstrating `QAEN` v1 hybrid encryption (preferring native `qa.Envelope` + `qa.AgileKem` on `0.2.0` / `QUANTAEGIS_DEMO_LOCAL=1` with WebCrypto `AES-256-GCM` fallback for published `0.1.1`), u32-BE length-prefixed `MLDSA65-Ed25519-SHA512` signatures, live `SecurityPolicy` cutover (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`), strict CSP/Same-Origin/admin guards, isolated 32-byte WASM linear-memory pattern probing, automated Python + Node.js E2E CI smoke tests, and a dedicated `.github/ISSUE_TEMPLATE/demo_feedback.yml` issue template.
 
 ### Changed
 
+- **BREAKING (v0.2.0 API)**:
+  - **Extensible enums and `EnvelopeHeader` accessors (W01)**: Marked `KemAlgorithm`, `AeadAlgorithm`, `SignatureAlgorithm`, `SecurityPolicy`, and `quantaegis_ffi::PqcStatus` as `#[non_exhaustive]` (`quantaegis_core::Error` was already `#[non_exhaustive]`). Made `EnvelopeHeader` fields private and `#[non_exhaustive]`, exposing `version()`, `kem()`, `aead()`, and `kem_ct_len()` accessors. *Migration*: add wildcard arms (`_ => ...`) to external `match` expressions on these enums and replace `hdr.kem` / `hdr.aead` / `hdr.kem_ct_len` field access with method calls. (`AgileKeyPair` and `AgileSigningKeyPair` keep public fields.)
+  - **Separated error contracts across all four languages (E01)**: Added `Error::UnsupportedAlgorithm`, `Error::UnsupportedVersion`, `Error::AuthenticationFailed`, and `Error::EncryptionFailed` to `quantaegis-core`. Unknown wire IDs, unknown/unsupported RFC 9935/9881/9909 OIDs, and non-ML-DSA `from_seed` now return `UnsupportedAlgorithm` (`UnsupportedAlgorithmError` in Python, code `-12` in WASM); unsupported wire versions return `UnsupportedVersion` (`DecryptionError`/`InvalidKeyError`/`VerificationError` in Python, code `-13` in WASM); AEAD tag/AAD verification failures and keyring decryption exhaustion return `AuthenticationFailed` (`DecryptionError` in Python, code `-14` in WASM); and `Envelope::seal` encryption failures return `EncryptionFailed` (`QuantAegisError` in Python, code `-15` in WASM). *Migration*: update matches on `Error::InvalidCiphertext` for AEAD decryption failures to `Error::AuthenticationFailed`, and catch `UnsupportedAlgorithmError` for unknown OIDs or wire IDs in Python.
+  - **Unified policy validation order (FN-2 / FN-4)**: `AgileVerifyingKey::verify`, `AgileVerifyingKey::verify_with_keyring`, `Envelope::open`, and `Envelope::open_with_keyring` (across Rust, Python, and WASM) now validate the incoming signature/envelope algorithm against `policy` before checking the single key's policy and algorithm match.
+  - **Policy-linked defaults in Python (A02)**: `AgileSignature.generate_keypair`, `Envelope.generate_keypair`, and `AgileKem.generate_keypair` now default `algorithm=None` to `policy.default_signature()` / `policy.default_kem()` (so `AgileSignature.generate_keypair(policy=SecurityPolicy.HYBRID_REQUIRED)` generates `MLDSA65-Ed25519-SHA512` instead of failing on `"ml-dsa-65"`, while explicitly passing a forbidden algorithm still raises `PolicyViolationError`).
+  - **Wasm ABI v2**: Bumped `quantaegis_wasm_abi_version()` and `wasm/quantaegis.mjs` expected ABI version from `1` to `2` to cover native `Envelope`/`AgileKem`/`validateEk`/`validateDk` exports and extended status codes `-11..-15`.
 - SDK policies explicitly enumerate the algorithms they admit. Existing policy decisions, defaults and wire IDs are preserved.
 - Documented the compatibility rules for X-Wing draft-11 wire ID `0x0201` and the published C ABI.
 
@@ -98,6 +111,8 @@ as defined in [RELEASING.md](RELEASING.md).
   - Strict Go 1.27.4 stdlib interoperability checks (`xtask interop --strict`).
   - Zero ignored `RUSTSEC` advisories (`deny.toml`), verbatim `THIRD_PARTY_NOTICES.txt` (52 crates), and per-artifact CycloneDX 1.5 SBOM + `SHA256SUMS.txt` / `SHA3-256SUMS.txt` generation in `.github/workflows/release.yml`.
 
-[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0a0...v0.1.0
 [0.1.0a0]: https://github.com/PyRin-c/quantaegis/releases/tag/v0.1.0a0

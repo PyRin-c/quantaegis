@@ -43,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(pt) = Envelope::open(POLICY, key, data, v1::AAD) {
             // Anything `open` accepts must also have a well-formed header for that key.
             let header = header.as_ref().expect("open succeeded but inspect failed");
-            assert_eq!(header.kem, key.algorithm());
+            assert_eq!(header.kem(), key.algorithm());
             let mut tampered = data.to_vec();
             *tampered.last_mut().expect("authenticated tag") ^= 1;
             assert!(Envelope::open(POLICY, key, &tampered, v1::AAD).is_err());

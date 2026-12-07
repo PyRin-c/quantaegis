@@ -49,7 +49,7 @@ const fn oid_bytes_for(alg: SignatureAlgorithm) -> Result<&'static [u8]> {
         SignatureAlgorithm::MlDsa44 => Ok(OID_ML_DSA_44),
         SignatureAlgorithm::MlDsa65 => Ok(OID_ML_DSA_65),
         SignatureAlgorithm::MlDsa87 => Ok(OID_ML_DSA_87),
-        _ => Err(Error::InvalidVerifyingKey),
+        _ => Err(Error::UnsupportedAlgorithm),
     }
 }
 
@@ -61,7 +61,7 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<SignatureAlgorithm> {
     } else if oid == OID_ML_DSA_87 {
         Ok(SignatureAlgorithm::MlDsa87)
     } else {
-        Err(Error::InvalidVerifyingKey)
+        Err(Error::UnsupportedAlgorithm)
     }
 }
 
@@ -115,7 +115,7 @@ pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileVerify
 ///
 /// The seed is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_seed_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidSigningKey)?;
+    let oid = oid_bytes_for(alg)?;
     pkcs8::encode_v1(
         oid,
         der_tlv_len(seed.len())?,
@@ -132,7 +132,7 @@ pub fn encode_pkcs8_seed_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result
 ///
 /// The key is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_expanded_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(sk.algorithm()).map_err(|_| Error::InvalidSigningKey)?;
+    let oid = oid_bytes_for(sk.algorithm())?;
     let expanded = sk.expose_raw_bytes();
     pkcs8::encode_v1(
         oid,
@@ -151,7 +151,7 @@ pub fn encode_pkcs8_expanded_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
 /// The seed and the freshly expanded key (borrowed from the typed key, which is wiped on drop)
 /// are written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_both_der(alg: SignatureAlgorithm, seed: &[u8; 32]) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidSigningKey)?;
+    let oid = oid_bytes_for(alg)?;
     with_keypair_from_seed(alg, seed, |_, expanded| {
         let both_len = der_tlv_len(seed.len())? + der_tlv_len(expanded.len())?;
         pkcs8::encode_v1(
@@ -265,7 +265,7 @@ fn check_expanded_public_key(
 /// are accepted and ignored. See `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
     let key = pkcs8::parse(der, Error::InvalidSigningKey)?;
-    let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidSigningKey)?;
+    let alg = alg_from_oid_bytes(key.algorithm_oid)?;
     policy.validate_signature(alg)?;
 
     let (choice_tag, choice_val, choice_extra) =

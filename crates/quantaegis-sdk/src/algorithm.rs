@@ -5,6 +5,7 @@ use quantaegis_core::{Error, Result};
 /// Supported Key Encapsulation Mechanism (KEM) algorithms.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum KemAlgorithm {
     /// NIST FIPS 203 ML-KEM-512 (NIST Security Category 1).
     MlKem512 = 0x0101,
@@ -24,13 +25,56 @@ impl KemAlgorithm {
     }
 
     /// Parses a 16-bit wire identifier.
+    ///
+    /// Returns [`Error::UnsupportedAlgorithm`] for unknown wire IDs.
     pub const fn from_wire_id(id: u16) -> Result<Self> {
         match id {
             0x0101 => Ok(Self::MlKem512),
             0x0102 => Ok(Self::MlKem768),
             0x0103 => Ok(Self::MlKem1024),
             0x0201 => Ok(Self::XWing),
-            _ => Err(Error::InvalidCiphertext),
+            _ => Err(Error::UnsupportedAlgorithm),
+        }
+    }
+
+    /// Raw encapsulation (public) key length in bytes.
+    #[inline]
+    pub const fn encapsulation_key_len(self) -> usize {
+        match self {
+            Self::MlKem512 => quantaegis_ml_kem::ml_kem_512::EK_LEN,
+            Self::MlKem768 => quantaegis_ml_kem::ml_kem_768::EK_LEN,
+            Self::MlKem1024 => quantaegis_ml_kem::ml_kem_1024::EK_LEN,
+            Self::XWing => quantaegis_hybrid::xwing::EK_LEN,
+        }
+    }
+
+    /// Raw decapsulation (secret) key length in bytes.
+    #[inline]
+    pub const fn decapsulation_key_len(self) -> usize {
+        match self {
+            Self::MlKem512 => quantaegis_ml_kem::ml_kem_512::DK_LEN,
+            Self::MlKem768 => quantaegis_ml_kem::ml_kem_768::DK_LEN,
+            Self::MlKem1024 => quantaegis_ml_kem::ml_kem_1024::DK_LEN,
+            Self::XWing => quantaegis_hybrid::xwing::DK_LEN,
+        }
+    }
+
+    /// Raw KEM ciphertext length in bytes.
+    #[inline]
+    pub const fn ciphertext_len(self) -> usize {
+        match self {
+            Self::MlKem512 => quantaegis_ml_kem::ml_kem_512::CT_LEN,
+            Self::MlKem768 => quantaegis_ml_kem::ml_kem_768::CT_LEN,
+            Self::MlKem1024 => quantaegis_ml_kem::ml_kem_1024::CT_LEN,
+            Self::XWing => quantaegis_hybrid::xwing::CT_LEN,
+        }
+    }
+
+    /// Shared secret length in bytes (`32` for all currently supported KEMs).
+    #[inline]
+    pub const fn shared_secret_len(self) -> usize {
+        match self {
+            Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 | Self::XWing => 32,
         }
     }
 
@@ -76,6 +120,7 @@ impl KemAlgorithm {
 /// Supported 256-bit quantum-resistant Authenticated Encryption with Associated Data (AEAD) schemes.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
+#[non_exhaustive]
 pub enum AeadAlgorithm {
     /// AES-256-GCM (NIST SP 800-38D, 256-bit key, 96-bit nonce, 128-bit tag).
     #[default]
@@ -92,11 +137,21 @@ impl AeadAlgorithm {
     }
 
     /// Parses an 8-bit wire identifier.
+    ///
+    /// Returns [`Error::UnsupportedAlgorithm`] for unknown wire IDs.
     pub const fn from_wire_id(id: u8) -> Result<Self> {
         match id {
             0x01 => Ok(Self::Aes256Gcm),
             0x02 => Ok(Self::ChaCha20Poly1305),
-            _ => Err(Error::InvalidCiphertext),
+            _ => Err(Error::UnsupportedAlgorithm),
+        }
+    }
+
+    /// Authentication tag length in bytes (`16` for all currently supported AEADs).
+    #[inline]
+    pub const fn tag_len(self) -> usize {
+        match self {
+            Self::Aes256Gcm | Self::ChaCha20Poly1305 => 16,
         }
     }
 
@@ -113,6 +168,7 @@ impl AeadAlgorithm {
 /// Supported Post-Quantum & Hybrid Digital Signature algorithms.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum SignatureAlgorithm {
     /// NIST FIPS 204 ML-DSA-44 (NIST Security Category 2).
     MlDsa44 = 0x0301,
@@ -137,13 +193,15 @@ pub enum SignatureAlgorithm {
 }
 
 impl SignatureAlgorithm {
-    /// Stable 16-bit big-endian wire identifier used in agile signature keys and envelopes.
+    /// Stable 16-bit big-endian wire identifier used in agile signature keys and signatures.
     #[inline]
     pub const fn wire_id(self) -> u16 {
         self as u16
     }
 
     /// Parses a 16-bit wire identifier.
+    ///
+    /// Returns [`Error::UnsupportedAlgorithm`] for unknown wire IDs.
     pub const fn from_wire_id(id: u16) -> Result<Self> {
         match id {
             0x0301 => Ok(Self::MlDsa44),
@@ -156,7 +214,7 @@ impl SignatureAlgorithm {
             0x0405 => Ok(Self::SlhDsaShake256s),
             0x0406 => Ok(Self::SlhDsaShake256f),
             0x0501 => Ok(Self::MlDsa65Ed25519),
-            _ => Err(Error::InvalidSignature),
+            _ => Err(Error::UnsupportedAlgorithm),
         }
     }
 

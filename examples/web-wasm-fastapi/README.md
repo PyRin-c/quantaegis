@@ -4,7 +4,7 @@
 
 A minimal, **zero-bundler** browser WebAssembly (`@quantaegis/wasm@0.1.1`, ~372 KiB / `381,144` bytes) <-> Python FastAPI (`quantaegis==0.1.1`) demo showcasing:
 
-- **End-to-end `QAEN` v1 hybrid encryption** in the browser (`X-Wing` / `ML-KEM-768` + WebCrypto `AES-256-GCM`) decrypted on the backend via `Envelope.open_with_keyring`.
+- **End-to-end `QAEN` v1 hybrid encryption** in the browser (`X-Wing` / `ML-KEM-768` + `AES-256-GCM`) decrypted on the backend via `Envelope.open_with_keyring`. Uses native `@quantaegis/wasm` (`qa.Envelope` + `qa.AgileKem`) when running against `0.2.0` / `QUANTAEGIS_DEMO_LOCAL=1`, and falls back to the WebCrypto `AES-256-GCM` compatibility bridge when running against published `@quantaegis/wasm@0.1.1`.
 - **RFC 10073 `MLDSA65-Ed25519-SHA512`** binary-framed signatures for key bundle, submission, and server receipt (including 1-bit tamper checks on both the PQ half and Ed25519 half).
 - **Zero-downtime `SecurityPolicy` cutover** (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`) without replacing the keyring.
 - **Explicit, honest security & memory-hygiene boundaries** aligned with [`SECURITY.md`](../../SECURITY.md#maturity--production-readiness-status).

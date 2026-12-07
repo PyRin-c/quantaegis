@@ -20,6 +20,7 @@ __all__ = [
     "Envelope",
     "InvalidCiphertextError",
     "InvalidKeyError",
+    "KemKeyring",
     "MlDsa44",
     "MlDsa65",
     "MlDsa65Ed25519",
@@ -31,6 +32,7 @@ __all__ = [
     "PolicyViolationError",
     "QuantAegisError",
     "SerializationError",
+    "SignatureKeyring",
     "SlhDsaShake128f",
     "SlhDsaShake128s",
     "SlhDsaShake192f",
@@ -103,7 +105,7 @@ class SerializationError(QuantAegisError):
     """Raised when PEM, DER, SPKI, or PKCS#8 encoding/decoding fails."""
 
 class UnsupportedAlgorithmError(QuantAegisError):
-    """Raised when an unknown or unsupported algorithm or security policy name is requested."""
+    """Raised when an unknown or unsupported algorithm, OID, wire ID, or security policy name is encountered."""
 
 def sha3_256(data: bytes) -> bytes: ...
 def sha3_512(data: bytes) -> bytes: ...
@@ -547,7 +549,7 @@ class SlhDsaShake256f:
 class Envelope:
     @staticmethod
     def generate_keypair(
-        algorithm: str = "x-wing",
+        algorithm: str | None = None,
         policy: str = "cryptrec_category3_plus",
     ) -> tuple[bytes, bytes]: ...
     @staticmethod
@@ -574,6 +576,7 @@ class Envelope:
         *,
         aad: bytes | None = None,
         policy: str = "cryptrec_category3_plus",
+        ignore_unknown_algorithms: bool = False,
     ) -> bytes:
         """Decrypts ``envelope`` with the first matching key of a rotation keyring.
 
@@ -581,10 +584,10 @@ class Envelope:
         (``PolicyViolationError`` if forbidden). Only keys declaring that algorithm are parsed
         and tried, so legacy keys of other algorithms may remain in the ring during a migration.
 
-        Every key's 7-byte wire header must be readable (``InvalidKeyError`` otherwise); the rest
-        of a key of another algorithm is not examined. A key of the envelope's algorithm that
-        fails to parse raises ``InvalidKeyError`` even if another key in the ring would decrypt.
-        ``secret_keys`` must contain ``bytes`` objects.
+        Every key's 7-byte wire header must be readable (``InvalidKeyError`` otherwise); when
+        ``ignore_unknown_algorithms=True``, structurally valid ``QASK`` v1 frames carrying an
+        unknown algorithm wire ID and non-empty payload are skipped instead of raising
+        ``UnsupportedAlgorithmError``. ``secret_keys`` must contain ``bytes`` objects.
         """
     @staticmethod
     def inspect(envelope: bytes) -> tuple[str, str, int]: ...
@@ -593,7 +596,7 @@ class Envelope:
 class AgileKem:
     @staticmethod
     def generate_keypair(
-        algorithm: str = "x-wing",
+        algorithm: str | None = None,
         policy: str = "cryptrec_category3_plus",
     ) -> tuple[bytes, bytes]: ...
     @staticmethod
@@ -685,7 +688,7 @@ class AgileSignature:
     ) -> bytes: ...
     @staticmethod
     def generate_keypair(
-        algorithm: str = "ml-dsa-65",
+        algorithm: str | None = None,
         policy: str = "cryptrec_category3_plus",
     ) -> tuple[bytes, bytes]: ...
     @staticmethod
@@ -721,6 +724,7 @@ class AgileSignature:
         *,
         ctx: bytes | None = None,
         policy: str = "cryptrec_category3_plus",
+        ignore_unknown_algorithms: bool = False,
     ) -> str:
         """Verifies ``signature`` against a keyring and returns the matched algorithm name.
 
@@ -729,10 +733,10 @@ class AgileSignature:
         and tried, so legacy keys of other algorithms may remain in the ring during a migration.
 
         Every key's wire frame (11-byte header and declared length) must be well-formed
-        (``InvalidKeyError`` otherwise); the key material of a key of another algorithm is not
-        examined. A key of the signature's algorithm that fails to parse raises
-        ``InvalidKeyError`` even if another key in the ring would verify. A ``ctx`` longer than
-        255 bytes raises ``QuantAegisError``, as in ``verify``.
+        (``InvalidKeyError`` otherwise); when ``ignore_unknown_algorithms=True``, structurally
+        valid ``QAVK`` v1 frames carrying an unknown algorithm wire ID are skipped instead of
+        raising ``UnsupportedAlgorithmError``. A ``ctx`` longer than 255 bytes raises
+        ``QuantAegisError``, as in ``verify``.
         """
     @staticmethod
     def inspect_verifying_key(
@@ -742,3 +746,67 @@ class AgileSignature:
     ) -> str: ...
     @staticmethod
     def inspect_signature(signature: bytes) -> str: ...
+
+@final
+class KemKeyring:
+    """Indexed, attempt-bounded keyring of agile KEM secret keys (zeroized on drop)."""
+
+    def __new__(cls, *, max_attempts_per_algorithm: int = 64) -> KemKeyring: ...
+    @property
+    def max_attempts_per_algorithm(self) -> int: ...
+    def __len__(self) -> int: ...
+    def len_for(self, algorithm: str) -> int: ...
+    def add_wire_key(
+        self,
+        secret_key: bytes,
+        *,
+        policy: str = "permissive",
+        ignore_unknown_algorithm: bool = False,
+    ) -> str | None: ...
+    def open(
+        self,
+        envelope: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    def open_with_metadata(
+        self,
+        envelope: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> tuple[bytes, str, str, int, int]: ...
+
+@final
+class SignatureKeyring:
+    """Indexed, attempt-bounded keyring of agile signature verifying keys."""
+
+    def __new__(cls, *, max_attempts_per_algorithm: int = 64) -> SignatureKeyring: ...
+    @property
+    def max_attempts_per_algorithm(self) -> int: ...
+    def __len__(self) -> int: ...
+    def len_for(self, algorithm: str) -> int: ...
+    def add_wire_key(
+        self,
+        verifying_key: bytes,
+        *,
+        policy: str = "permissive",
+        ignore_unknown_algorithm: bool = False,
+    ) -> str | None: ...
+    def verify(
+        self,
+        msg: bytes,
+        signature: bytes,
+        *,
+        ctx: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> str: ...
+    def verify_with_metadata(
+        self,
+        msg: bytes,
+        signature: bytes,
+        *,
+        ctx: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> tuple[str, int, int]: ...

@@ -16,8 +16,22 @@ export class QuantAegisWasmError extends Error {
   }
 }
 
-const WASM_ABI_VERSION = 1;
+export const SecurityPolicy = Object.freeze({
+  PERMISSIVE: "permissive",
+  NIST_POST_2030: "nist_post_2030",
+  CRYPTREC_CATEGORY3_PLUS: "cryptrec_category3_plus",
+  HYBRID_REQUIRED: "hybrid_required",
+});
+
+const WASM_ABI_VERSION = 2;
 const MAX_SLICE_LEN = 0x7fffffff; // Rust isize::MAX on wasm32.
+const DEFAULT_MAX_KEYRING_ATTEMPTS = 64;
+const MAX_KEM_EK_LEN = 1568;
+const MAX_KEM_DK_LEN = 3168;
+const MAX_KEM_CT_LEN = 1568;
+const AGILE_KEM_HEADER_LEN = 7;
+const ENVELOPE_FIXED_HEADER_LEN = 10;
+const AEAD_TAG_LEN = 16;
 
 const STATUS_MESSAGES = new Map([
   [-1, "null pointer argument"],
@@ -29,7 +43,49 @@ const STATUS_MESSAGES = new Map([
   [-7, "invalid verifying key"],
   [-8, "invalid signing key"],
   [-9, "invalid signature"],
+  [-11, "algorithm violates active security policy"],
+  [-12, "unsupported algorithm"],
+  [-13, "unsupported format version"],
+  [-14, "authentication failed"],
+  [-15, "encryption failed"],
   [-99, "internal error"],
+]);
+
+const POLICY_TO_ID = new Map([
+  ["permissive", 0],
+  ["nist_post_2030", 1],
+  ["cryptrec_category3_plus", 2],
+  ["hybrid_required", 3],
+]);
+
+const KEM_SPECS_BY_ALIAS = new Map([
+  ["ml-kem-512", Object.freeze({ wireId: 0x0101, name: "ML-KEM-512", ekLen: 800, dkLen: 1632, ctLen: 768 })],
+  ["ml_kem_512", Object.freeze({ wireId: 0x0101, name: "ML-KEM-512", ekLen: 800, dkLen: 1632, ctLen: 768 })],
+  ["ml-kem-768", Object.freeze({ wireId: 0x0102, name: "ML-KEM-768", ekLen: 1184, dkLen: 2400, ctLen: 1088 })],
+  ["ml_kem_768", Object.freeze({ wireId: 0x0102, name: "ML-KEM-768", ekLen: 1184, dkLen: 2400, ctLen: 1088 })],
+  ["ml-kem-1024", Object.freeze({ wireId: 0x0103, name: "ML-KEM-1024", ekLen: 1568, dkLen: 3168, ctLen: 1568 })],
+  ["ml_kem_1024", Object.freeze({ wireId: 0x0103, name: "ML-KEM-1024", ekLen: 1568, dkLen: 3168, ctLen: 1568 })],
+  ["x-wing", Object.freeze({ wireId: 0x0201, name: "X-Wing", ekLen: 1216, dkLen: 32, ctLen: 1120 })],
+  ["xwing", Object.freeze({ wireId: 0x0201, name: "X-Wing", ekLen: 1216, dkLen: 32, ctLen: 1120 })],
+]);
+
+const KEM_NAME_BY_WIRE_ID = new Map([
+  [0x0101, "ML-KEM-512"],
+  [0x0102, "ML-KEM-768"],
+  [0x0103, "ML-KEM-1024"],
+  [0x0201, "X-Wing"],
+]);
+
+const AEAD_SPECS_BY_ALIAS = new Map([
+  ["aes-256-gcm", Object.freeze({ wireId: 0x01, name: "AES-256-GCM" })],
+  ["aes_256_gcm", Object.freeze({ wireId: 0x01, name: "AES-256-GCM" })],
+  ["chacha20-poly1305", Object.freeze({ wireId: 0x02, name: "ChaCha20-Poly1305" })],
+  ["chacha20_poly1305", Object.freeze({ wireId: 0x02, name: "ChaCha20-Poly1305" })],
+]);
+
+const AEAD_NAME_BY_WIRE_ID = new Map([
+  [0x01, "AES-256-GCM"],
+  [0x02, "ChaCha20-Poly1305"],
 ]);
 
 function checkStatus(rc, op) {
@@ -45,10 +101,52 @@ function asBytes(input, label) {
   throw new TypeError(`${label} must be a Uint8Array or UTF-8 string`);
 }
 
+function asOptions(options) {
+  if (options === undefined || options === null) return {};
+  if (typeof options !== "object") {
+    throw new TypeError("options must be an object");
+  }
+  return options;
+}
+
+function parsePolicyId(policy = SecurityPolicy.CRYPTREC_CATEGORY3_PLUS) {
+  if (typeof policy !== "string") {
+    throw new TypeError("policy must be a string");
+  }
+  const id = POLICY_TO_ID.get(policy.toLowerCase());
+  if (id === undefined) {
+    throw new QuantAegisWasmError(-12, `unknown security policy: ${policy}`);
+  }
+  return id;
+}
+
+function parseKemSpec(algorithm = "x-wing") {
+  if (typeof algorithm !== "string") {
+    throw new TypeError("algorithm must be a string");
+  }
+  const spec = KEM_SPECS_BY_ALIAS.get(algorithm.toLowerCase());
+  if (!spec) {
+    throw new QuantAegisWasmError(-12, `unknown KEM algorithm: ${algorithm}`);
+  }
+  return spec;
+}
+
+function parseAeadSpec(aead = "aes-256-gcm") {
+  if (typeof aead !== "string") {
+    throw new TypeError("aead must be a string");
+  }
+  const spec = AEAD_SPECS_BY_ALIAS.get(aead.toLowerCase());
+  if (!spec) {
+    throw new QuantAegisWasmError(-12, `unknown AEAD algorithm: ${aead}`);
+  }
+  return spec;
+}
+
 /**
- * Instantiates the compiled `quantaegis_wasm.wasm` binary (BufferSource or WebAssembly.Module).
+ * Instantiates the compiled `quantaegis_wasm.wasm` binary from a `BufferSource`,
+ * `WebAssembly.Module`, `Response`, or `Promise<Response>`.
  *
- * @param {BufferSource | WebAssembly.Module} wasmSource
+ * @param {BufferSource | WebAssembly.Module | Response | PromiseLike<Response>} wasmSource
  */
 export async function initQuantAegisWasm(wasmSource) {
   /** @type {WebAssembly.Memory | null} */
@@ -75,10 +173,31 @@ export async function initQuantAegisWasm(wasmSource) {
     },
   };
 
-  const result =
-    wasmSource instanceof WebAssembly.Module
-      ? { instance: await WebAssembly.instantiate(wasmSource, imports) }
-      : await WebAssembly.instantiate(wasmSource, imports);
+  const resolvedSource = await wasmSource;
+  let result;
+  if (typeof Response === "function" && resolvedSource instanceof Response) {
+    if (!resolvedSource.ok) {
+      throw new Error(
+        `Failed to fetch Wasm binary (${resolvedSource.status} ${resolvedSource.statusText})`,
+      );
+    }
+    const fallbackClone = resolvedSource.clone();
+    if (typeof WebAssembly.instantiateStreaming === "function") {
+      try {
+        result = await WebAssembly.instantiateStreaming(resolvedSource, imports);
+      } catch {
+        const bytes = await fallbackClone.arrayBuffer();
+        result = await WebAssembly.instantiate(bytes, imports);
+      }
+    } else {
+      const bytes = await fallbackClone.arrayBuffer();
+      result = await WebAssembly.instantiate(bytes, imports);
+    }
+  } else if (resolvedSource instanceof WebAssembly.Module) {
+    result = { instance: await WebAssembly.instantiate(resolvedSource, imports) };
+  } else {
+    result = await WebAssembly.instantiate(resolvedSource, imports);
+  }
 
   const exp = /** @type {any} */ (result.instance.exports);
   if (typeof exp.quantaegis_wasm_abi_version !== "function") {
@@ -122,7 +241,12 @@ export async function initQuantAegisWasm(wasmSource) {
   }
 
   function readCopy(ptr, len) {
+    if (len === 0) return new Uint8Array(0);
     return new Uint8Array(memory.buffer, ptr, len).slice();
+  }
+
+  function readU32(ptr) {
+    return new DataView(memory.buffer, ptr, 4).getUint32(0, true);
   }
 
   function freePublic(ptr, len) {
@@ -139,8 +263,8 @@ export async function initQuantAegisWasm(wasmSource) {
     }
   }
 
-  function makeMlKem(prefix, ekLen, dkLen, ctLen) {
-    return Object.freeze({
+  function makeMlKem(prefix, ekLen, dkLen, ctLen, hasValidateDk = true) {
+    const api = {
       EK_LEN: ekLen,
       DK_LEN: dkLen,
       CT_LEN: ctLen,
@@ -202,7 +326,31 @@ export async function initQuantAegisWasm(wasmSource) {
           scrubStack();
         }
       },
-    });
+      validateEk(ek) {
+        const ekBytes = asBytes(ek, "ek");
+        let ekPtr = 0;
+        try {
+          ekPtr = writeBytes(ekBytes, freePublic);
+          checkStatus(exp[`${prefix}_validate_ek`](ekPtr, ekBytes.length), `${prefix}.validateEk`);
+        } finally {
+          freePublic(ekPtr, ekBytes.length);
+        }
+      },
+    };
+    if (hasValidateDk) {
+      api.validateDk = function validateDk(dk) {
+        const dkBytes = asBytes(dk, "dk");
+        let dkPtr = 0;
+        try {
+          dkPtr = writeBytes(dkBytes, freeSecret);
+          checkStatus(exp[`${prefix}_validate_dk`](dkPtr, dkBytes.length), `${prefix}.validateDk`);
+        } finally {
+          freeSecret(dkPtr, dkBytes.length);
+          scrubStack();
+        }
+      };
+    }
+    return Object.freeze(api);
   }
 
   function makeSig(prefix, pkLen, skLen, sigLen, seedLen) {
@@ -338,7 +486,491 @@ export async function initQuantAegisWasm(wasmSource) {
     return Object.freeze(api);
   }
 
-  const XWing = makeMlKem("quantaegis_wasm_xwing", 1216, 32, 1120);
+  function readWireAlgorithm(skBytes) {
+    let skPtr = 0;
+    let idPtr = 0;
+    try {
+      skPtr = writeBytes(skBytes, freeSecret);
+      idPtr = allocBytes(4);
+      checkStatus(
+        exp.quantaegis_wasm_agile_kem_wire_algorithm(skPtr, skBytes.length, idPtr),
+        "AgileKem.wireAlgorithm",
+      );
+      return readU32(idPtr);
+    } finally {
+      freeSecret(skPtr, skBytes.length);
+      freePublic(idPtr, 4);
+      scrubStack();
+    }
+  }
+
+  function generateAgileKemKeypair(options) {
+    const opts = asOptions(options);
+    const policyId = parsePolicyId(opts.policy);
+    const kemSpec = parseKemSpec(opts.algorithm);
+    const pkCap = AGILE_KEM_HEADER_LEN + kemSpec.ekLen;
+    const skCap = AGILE_KEM_HEADER_LEN + kemSpec.dkLen;
+    let pkPtr = 0;
+    let pkLenPtr = 0;
+    let skPtr = 0;
+    let skLenPtr = 0;
+    try {
+      pkPtr = allocBytes(pkCap);
+      pkLenPtr = allocBytes(4);
+      skPtr = allocBytes(skCap);
+      skLenPtr = allocBytes(4);
+      checkStatus(
+        exp.quantaegis_wasm_agile_kem_keygen(
+          policyId,
+          kemSpec.wireId,
+          pkPtr,
+          pkCap,
+          pkLenPtr,
+          skPtr,
+          skCap,
+          skLenPtr,
+        ),
+        "AgileKem.generateKeypair",
+      );
+      return {
+        publicKey: readCopy(pkPtr, readU32(pkLenPtr)),
+        secretKey: readCopy(skPtr, readU32(skLenPtr)),
+      };
+    } finally {
+      freePublic(pkPtr, pkCap);
+      freePublic(pkLenPtr, 4);
+      freeSecret(skPtr, skCap);
+      freePublic(skLenPtr, 4);
+      scrubStack();
+    }
+  }
+
+  const AgileKem = Object.freeze({
+    generateKeypair(options) {
+      return generateAgileKemKeypair(options);
+    },
+    encaps(publicKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      let pkPtr = 0;
+      let ctPtr = 0;
+      let ctLenPtr = 0;
+      let ssPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        ctPtr = allocBytes(MAX_KEM_CT_LEN);
+        ctLenPtr = allocBytes(4);
+        ssPtr = allocBytes(32);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_encaps(
+            policyId,
+            pkPtr,
+            pkBytes.length,
+            ctPtr,
+            MAX_KEM_CT_LEN,
+            ctLenPtr,
+            ssPtr,
+            32,
+          ),
+          "AgileKem.encaps",
+        );
+        return {
+          ct: readCopy(ctPtr, readU32(ctLenPtr)),
+          sharedSecret: readCopy(ssPtr, 32),
+        };
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(ctPtr, MAX_KEM_CT_LEN);
+        freePublic(ctLenPtr, 4);
+        freeSecret(ssPtr, 32);
+        scrubStack();
+      }
+    },
+    decaps(secretKey, ct, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const skBytes = asBytes(secretKey, "secretKey");
+      const ctBytes = asBytes(ct, "ct");
+      let skPtr = 0;
+      let ctPtr = 0;
+      let ssPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        ctPtr = writeBytes(ctBytes, freePublic);
+        ssPtr = allocBytes(32);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_decaps(
+            policyId,
+            skPtr,
+            skBytes.length,
+            ctPtr,
+            ctBytes.length,
+            ssPtr,
+            32,
+          ),
+          "AgileKem.decaps",
+        );
+        return readCopy(ssPtr, 32);
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freePublic(ctPtr, ctBytes.length);
+        freeSecret(ssPtr, 32);
+        scrubStack();
+      }
+    },
+    inspectPublicKey(publicKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy ?? SecurityPolicy.PERMISSIVE);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      let pkPtr = 0;
+      let idPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        idPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_inspect_public_key(policyId, pkPtr, pkBytes.length, idPtr),
+          "AgileKem.inspectPublicKey",
+        );
+        const wireId = readU32(idPtr);
+        const name = KEM_NAME_BY_WIRE_ID.get(wireId);
+        if (!name) throw new QuantAegisWasmError(-12, `unknown KEM wire ID: ${wireId}`);
+        return name;
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(idPtr, 4);
+      }
+    },
+    publicFromRaw(algorithm, rawEk, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const kemSpec = parseKemSpec(algorithm);
+      const rawBytes = asBytes(rawEk, "rawEk");
+      const outCap = AGILE_KEM_HEADER_LEN + kemSpec.ekLen;
+      let rawPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        rawPtr = writeBytes(rawBytes, freePublic);
+        outPtr = allocBytes(outCap);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_public_from_raw(
+            policyId,
+            kemSpec.wireId,
+            rawPtr,
+            rawBytes.length,
+            outPtr,
+            outCap,
+            outLenPtr,
+          ),
+          "AgileKem.publicFromRaw",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freePublic(rawPtr, rawBytes.length);
+        freePublic(outPtr, outCap);
+        freePublic(outLenPtr, 4);
+      }
+    },
+    secretFromRaw(algorithm, rawDk, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const kemSpec = parseKemSpec(algorithm);
+      const rawBytes = asBytes(rawDk, "rawDk");
+      const outCap = AGILE_KEM_HEADER_LEN + kemSpec.dkLen;
+      let rawPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        rawPtr = writeBytes(rawBytes, freeSecret);
+        outPtr = allocBytes(outCap);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_secret_from_raw(
+            policyId,
+            kemSpec.wireId,
+            rawPtr,
+            rawBytes.length,
+            outPtr,
+            outCap,
+            outLenPtr,
+          ),
+          "AgileKem.secretFromRaw",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freeSecret(rawPtr, rawBytes.length);
+        freeSecret(outPtr, outCap);
+        freePublic(outLenPtr, 4);
+        scrubStack();
+      }
+    },
+    publicToRaw(publicKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      let pkPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        outPtr = allocBytes(MAX_KEM_EK_LEN);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_public_to_raw(
+            policyId,
+            pkPtr,
+            pkBytes.length,
+            outPtr,
+            MAX_KEM_EK_LEN,
+            outLenPtr,
+          ),
+          "AgileKem.publicToRaw",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(outPtr, MAX_KEM_EK_LEN);
+        freePublic(outLenPtr, 4);
+      }
+    },
+    secretToRaw(secretKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const skBytes = asBytes(secretKey, "secretKey");
+      let skPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        outPtr = allocBytes(MAX_KEM_DK_LEN);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_agile_kem_secret_to_raw(
+            policyId,
+            skPtr,
+            skBytes.length,
+            outPtr,
+            MAX_KEM_DK_LEN,
+            outLenPtr,
+          ),
+          "AgileKem.secretToRaw",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freeSecret(outPtr, MAX_KEM_DK_LEN);
+        freePublic(outLenPtr, 4);
+        scrubStack();
+      }
+    },
+  });
+
+  const Envelope = Object.freeze({
+    generateKeypair(options) {
+      return generateAgileKemKeypair(options);
+    },
+    inspect(envelope) {
+      const envBytes = asBytes(envelope, "envelope");
+      let envPtr = 0;
+      let verPtr = 0;
+      let kemPtr = 0;
+      let aeadPtr = 0;
+      let ctLenPtr = 0;
+      try {
+        envPtr = writeBytes(envBytes, freePublic);
+        verPtr = allocBytes(4);
+        kemPtr = allocBytes(4);
+        aeadPtr = allocBytes(4);
+        ctLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_inspect(
+            envPtr,
+            envBytes.length,
+            verPtr,
+            kemPtr,
+            aeadPtr,
+            ctLenPtr,
+          ),
+          "Envelope.inspect",
+        );
+        const version = readU32(verPtr);
+        const kemWireId = readU32(kemPtr);
+        const aeadWireId = readU32(aeadPtr);
+        const kemCtLen = readU32(ctLenPtr);
+        const kem = KEM_NAME_BY_WIRE_ID.get(kemWireId);
+        const aead = AEAD_NAME_BY_WIRE_ID.get(aeadWireId);
+        if (!kem || !aead) {
+          throw new QuantAegisWasmError(-12, "Envelope.inspect failed: unsupported algorithm");
+        }
+        return Object.freeze({ version, kem, aead, kemCtLen });
+      } finally {
+        freePublic(envPtr, envBytes.length);
+        freePublic(verPtr, 4);
+        freePublic(kemPtr, 4);
+        freePublic(aeadPtr, 4);
+        freePublic(ctLenPtr, 4);
+      }
+    },
+    seal(publicKey, plaintext, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const aeadSpec = parseAeadSpec(opts.aead);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      const ptBytes = asBytes(plaintext, "plaintext");
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : new Uint8Array(0);
+      const outCap = ENVELOPE_FIXED_HEADER_LEN + MAX_KEM_CT_LEN + ptBytes.length + AEAD_TAG_LEN;
+      if (outCap > MAX_SLICE_LEN) {
+        throw new RangeError(`plaintext length exceeds maximum WASM envelope capacity`);
+      }
+      let pkPtr = 0;
+      let ptPtr = 0;
+      let aadPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        ptPtr = writeBytes(ptBytes, freeSecret);
+        aadPtr = writeBytes(aadBytes, freePublic);
+        outPtr = allocBytes(outCap);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_seal(
+            policyId,
+            pkPtr,
+            pkBytes.length,
+            aeadSpec.wireId,
+            ptPtr,
+            ptBytes.length,
+            aadPtr,
+            aadBytes.length,
+            outPtr,
+            outCap,
+            outLenPtr,
+          ),
+          "Envelope.seal",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freeSecret(ptPtr, ptBytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freePublic(outPtr, outCap);
+        freePublic(outLenPtr, 4);
+        scrubStack();
+      }
+    },
+    open(secretKey, envelope, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const skBytes = asBytes(secretKey, "secretKey");
+      const envBytes = asBytes(envelope, "envelope");
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : new Uint8Array(0);
+      const ptCap = envBytes.length;
+      if (ptCap > MAX_SLICE_LEN) {
+        throw new RangeError(`envelope length exceeds maximum WASM slice capacity`);
+      }
+      let skPtr = 0;
+      let envPtr = 0;
+      let aadPtr = 0;
+      let ptPtr = 0;
+      let ptLenPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        envPtr = writeBytes(envBytes, freePublic);
+        aadPtr = writeBytes(aadBytes, freePublic);
+        ptPtr = allocBytes(ptCap);
+        ptLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_open(
+            policyId,
+            skPtr,
+            skBytes.length,
+            envPtr,
+            envBytes.length,
+            aadPtr,
+            aadBytes.length,
+            ptPtr,
+            ptCap,
+            ptLenPtr,
+          ),
+          "Envelope.open",
+        );
+        return readCopy(ptPtr, readU32(ptLenPtr));
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freePublic(envPtr, envBytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freeSecret(ptPtr, ptCap);
+        freePublic(ptLenPtr, 4);
+        scrubStack();
+      }
+    },
+    openWithKeyring(secretKeys, envelope, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const ignoreUnknown = Boolean(opts.ignoreUnknownAlgorithms);
+      const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_KEYRING_ATTEMPTS;
+      if (!Number.isInteger(maxAttempts) || maxAttempts < 0) {
+        throw new RangeError("maxAttempts must be a non-negative integer");
+      }
+      if (!secretKeys || typeof secretKeys[Symbol.iterator] !== "function") {
+        throw new TypeError("secretKeys must be an iterable of Uint8Array");
+      }
+      const envBytes = asBytes(envelope, "envelope");
+      const hdr = Envelope.inspect(envBytes);
+      const kemSpec = parseKemSpec(hdr.kem);
+      checkStatus(
+        exp.quantaegis_wasm_policy_validate_kem(policyId, kemSpec.wireId),
+        "Envelope.openWithKeyring",
+      );
+      if (hdr.kemCtLen !== kemSpec.ctLen) {
+        throw new QuantAegisWasmError(-2, "Envelope.openWithKeyring failed: invalid buffer length");
+      }
+
+      const candidates = [];
+      for (const raw of secretKeys) {
+        if (!(raw instanceof Uint8Array)) {
+          throw new TypeError("each key in secretKeys must be a Uint8Array");
+        }
+        try {
+          const wireId = readWireAlgorithm(raw);
+          if (wireId === kemSpec.wireId) {
+            candidates.push(raw);
+          }
+        } catch (err) {
+          if (
+            ignoreUnknown &&
+            err instanceof QuantAegisWasmError &&
+            err.code === -12 &&
+            raw.length > AGILE_KEM_HEADER_LEN
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const limit = Math.min(maxAttempts, candidates.length);
+      for (let i = 0; i < limit; i += 1) {
+        try {
+          return Envelope.open(candidates[i], envBytes, {
+            aad: opts.aad,
+            policy: opts.policy,
+          });
+        } catch (err) {
+          if (err instanceof QuantAegisWasmError && err.code === -14) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw new QuantAegisWasmError(-14, "Envelope.openWithKeyring failed: authentication failed");
+    },
+  });
+
+  const XWing = makeMlKem("quantaegis_wasm_xwing", 1216, 32, 1120, false);
 
   const hazmat = Object.freeze({
     XWing: Object.freeze({
@@ -396,6 +1028,7 @@ export async function initQuantAegisWasm(wasmSource) {
 
   return Object.freeze({
     abiVersion,
+    SecurityPolicy,
     sha3_256(data) {
       const inp = asBytes(data, "data");
       let inPtr = 0;
@@ -429,10 +1062,12 @@ export async function initQuantAegisWasm(wasmSource) {
         scrubStack();
       }
     },
-    MlKem512: makeMlKem("quantaegis_wasm_ml_kem_512", 800, 1632, 768),
-    MlKem768: makeMlKem("quantaegis_wasm_ml_kem_768", 1184, 2400, 1088),
-    MlKem1024: makeMlKem("quantaegis_wasm_ml_kem_1024", 1568, 3168, 1568),
+    MlKem512: makeMlKem("quantaegis_wasm_ml_kem_512", 800, 1632, 768, true),
+    MlKem768: makeMlKem("quantaegis_wasm_ml_kem_768", 1184, 2400, 1088, true),
+    MlKem1024: makeMlKem("quantaegis_wasm_ml_kem_1024", 1568, 3168, 1568, true),
     XWing,
+    AgileKem,
+    Envelope,
     MlDsa44: makeSig("quantaegis_wasm_ml_dsa_44", 1312, 2560, 2420, 32),
     MlDsa65: makeSig("quantaegis_wasm_ml_dsa_65", 1952, 4032, 3309, 32),
     MlDsa87: makeSig("quantaegis_wasm_ml_dsa_87", 2592, 4896, 4627, 32),

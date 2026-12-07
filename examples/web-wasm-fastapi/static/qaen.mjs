@@ -1,5 +1,10 @@
 /**
- * QAEN v1 compatibility bridge for `@quantaegis/wasm@0.1.1` + WebCrypto AES-256-GCM.
+ * QAEN v1 envelope helper for the Web/Wasm <-> FastAPI demo.
+ *
+ * Uses native `@quantaegis/wasm` (`qa.Envelope` + `qa.AgileKem`, ABI v2 / v0.2.0+) whenever
+ * available — executing KEM, SHAKE256 KDF, AEAD, and linear-memory zeroization entirely inside
+ * WASM without WebCrypto — and falls back to the `@quantaegis/wasm@0.1.1` + WebCrypto AES-256-GCM
+ * bridge when running against published `0.1.1` npm artifacts.
  *
  * Wire format (`crates/quantaegis-sdk/src/envelope.rs`):
  *   magic("QAEN", 4B) || version(0x01, 1B) || kem_wire_id(u16 BE)
@@ -13,17 +18,15 @@
  * Bound AAD:
  *   header || u64_be(caller_aad.length) || caller_aad
  *
- * Memory hygiene note (published `@quantaegis/wasm@0.1.1` vs current `main` checkout):
- *   - KEM encapsulation/decapsulation zeroizes secret WASM heap allocations and scrubs
- *     the 128 KiB WASM shadow stack.
- *   - Published npm `@quantaegis/wasm@0.1.1` releases `qa.shake256()` / `qa.sha3_256()`
- *     WASM buffers via `freePublic` without calling `scrubStack()` (a short-lived
- *     Instance also does not provide deterministic explicit zeroization). In the current
- *     `main` checkout (`QUANTAEGIS_DEMO_LOCAL=1`), `wasm/quantaegis.mjs` wipes SHA-3 and
- *     SHAKE WASM input/output buffers via `freeSecret` and calls `scrubStack()`.
- *   - All JS-owned secret Uint8Array buffers (`sharedSecret`, `kdfInput`, `derived`, `key`,
- *     `nonce`) are overwritten with `.fill(0)` in `finally` blocks. WebCrypto internal
- *     `CryptoKey` backing storage and JS/DOM strings are outside JS zeroization scope.
+ * Memory hygiene note:
+ *   - Native `@quantaegis/wasm` (`qa.Envelope` / `qa.AgileKem`, `QUANTAEGIS_DEMO_LOCAL=1` / 0.2.0+):
+ *     plaintext, secret keys, shared secrets, derived AEAD keys/nonces, and the 128 KiB shadow
+ *     stack are zeroized inside WASM on every exit path.
+ *   - Fallback (`@quantaegis/wasm@0.1.1` + WebCrypto): KEM encapsulation/decapsulation wipes its
+ *     secret WASM heap buffers and shadow stack, while published `0.1.1` releases `qa.shake256()`
+ *     buffers via `freePublic` without `scrubStack()`. JS-owned secret `Uint8Array` buffers are
+ *     wiped with `.fill(0)` in `finally` blocks. WebCrypto internal `CryptoKey` storage and JS/DOM
+ *     strings are outside JS zeroization scope.
  */
 
 const textEncoder = new TextEncoder();
@@ -175,6 +178,7 @@ export async function sealQaenV1WithKemOutput(
       aeadCtLen: aeadCt.length,
       kemName,
       aeadName: "AES-256-GCM",
+      backend: "webcrypto-bridge",
     };
   } finally {
     if (key) key.fill(0);
@@ -183,7 +187,8 @@ export async function sealQaenV1WithKemOutput(
 }
 
 /**
- * Encapsulate with `@quantaegis/wasm` and seal a QAEN v1 envelope using AES-256-GCM.
+ * Seal a QAEN v1 envelope using native `@quantaegis/wasm` (`qa.Envelope` + `qa.AgileKem`) when
+ * available, falling back to `@quantaegis/wasm@0.1.1` + WebCrypto AES-256-GCM otherwise.
  *
  * @param {any} qa
  * @param {"X-Wing" | "ML-KEM-768"} kemName
@@ -198,6 +203,26 @@ export async function sealQaenV1(qa, kemName, recipientEk, plaintextBytes, calle
   }
   if (!(recipientEk instanceof Uint8Array) || recipientEk.length !== spec.ekLen) {
     throw new Error(`Invalid ${kemName} encapsulation key length: expected ${spec.ekLen}`);
+  }
+
+  if (qa?.Envelope && qa?.AgileKem) {
+    const publicKey = qa.AgileKem.publicFromRaw(kemName, recipientEk, { policy: "permissive" });
+    const envelope = qa.Envelope.seal(publicKey, plaintextBytes, {
+      aad: callerAadBytes,
+      aead: "aes-256-gcm",
+      policy: "permissive",
+    });
+    const hdr = qa.Envelope.inspect(envelope);
+    const headerLen = FIXED_HEADER_LEN + hdr.kemCtLen;
+    return {
+      envelope,
+      headerLen,
+      kemCtLen: hdr.kemCtLen,
+      aeadCtLen: envelope.length - headerLen,
+      kemName: hdr.kem,
+      aeadName: hdr.aead,
+      backend: "native-wasm",
+    };
   }
 
   const kemApi = kemName === "X-Wing" ? qa.XWing : qa.MlKem768;
@@ -261,8 +286,8 @@ export function inspectQaenV1(envelope) {
 }
 
 /**
- * Open a QAEN v1 envelope with `@quantaegis/wasm` + WebCrypto AES-256-GCM.
- * Used by automated interop tests to verify compatibility with archived Rust SDK fixtures.
+ * Open a QAEN v1 envelope using native `@quantaegis/wasm` (`qa.Envelope` + `qa.AgileKem`) when
+ * available, falling back to `@quantaegis/wasm@0.1.1` + WebCrypto AES-256-GCM otherwise.
  *
  * @param {any} qa
  * @param {"X-Wing" | "ML-KEM-768"} kemName
@@ -276,6 +301,19 @@ export async function openQaenV1(qa, kemName, recipientDk, envelope, callerAadBy
   if (info.kemName !== kemName) {
     throw new Error(`KEM mismatch: envelope uses ${info.kemName}, expected ${kemName}`);
   }
+
+  if (qa?.Envelope && qa?.AgileKem) {
+    const secretKey = qa.AgileKem.secretFromRaw(kemName, recipientDk, { policy: "permissive" });
+    try {
+      return qa.Envelope.open(secretKey, envelope, {
+        aad: callerAadBytes,
+        policy: "permissive",
+      });
+    } finally {
+      secretKey.fill(0);
+    }
+  }
+
   const headerBytes = envelope.subarray(0, info.headerLen);
   const kemCt = envelope.subarray(FIXED_HEADER_LEN, info.headerLen);
   const aeadCt = envelope.subarray(info.headerLen);

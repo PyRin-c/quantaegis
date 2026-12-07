@@ -117,4 +117,4 @@ def test_rfc9935_spki_and_pkcs8_pem_roundtrip() -> None:
     ek_from_seed, _ = hazmat.MlKem768.keygen_derand(seed[:32], seed[32:])
     ct, ss_enc = MlKem768.encaps(ek_from_seed)
     assert MlKem768.decaps(expanded_dk, ct) == ss_enc
-    assert quantaegis.__version__.startswith("0.1.1")
+    assert quantaegis.__version__.startswith("0.2.0")

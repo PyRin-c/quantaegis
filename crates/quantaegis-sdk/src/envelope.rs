@@ -18,11 +18,14 @@
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
-use quantaegis_core::{Error, Result, SecretBytes};
+use quantaegis_core::{CryptoRng, Error, Result, SecretBytes};
 use quantaegis_sha3::Shake256;
 
+#[cfg(feature = "os-rng")]
+use crate::OsRng;
 use crate::agility::{AgilePublicKey, AgileSecretKey};
 use crate::algorithm::{AeadAlgorithm, KemAlgorithm};
+use crate::keyring::DEFAULT_MAX_KEYRING_ATTEMPTS;
 use crate::policy::SecurityPolicy;
 
 const ENVELOPE_MAGIC: &[u8; 4] = b"QAEN";
@@ -31,14 +34,41 @@ const KDF_DOMAIN: &[u8] = b"quantaegis-sdk-envelope-v1";
 const FIXED_HEADER_LEN: usize = 10; // 4 (magic) + 1 (ver) + 2 (kem) + 1 (aead) + 2 (ct_len)
 
 /// Parsed envelope header metadata (inspectable before decryption for routing / CBOM telemetry).
+///
+/// The fields are unauthenticated until [`Envelope::open`] (or a keyring open) succeeds.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct EnvelopeHeader {
+    version: u8,
+    kem: KemAlgorithm,
+    aead: AeadAlgorithm,
+    kem_ct_len: usize,
+}
+
+impl EnvelopeHeader {
+    /// Envelope wire format version (currently `1`).
+    #[inline]
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
     /// KEM algorithm used to encapsulate the envelope key.
-    pub kem: KemAlgorithm,
+    #[inline]
+    pub const fn kem(&self) -> KemAlgorithm {
+        self.kem
+    }
+
     /// 256-bit AEAD algorithm used to encrypt the payload.
-    pub aead: AeadAlgorithm,
-    /// KEM ciphertext byte length.
-    pub kem_ct_len: usize,
+    #[inline]
+    pub const fn aead(&self) -> AeadAlgorithm {
+        self.aead
+    }
+
+    /// Declared KEM ciphertext byte length.
+    #[inline]
+    pub const fn kem_ct_len(&self) -> usize {
+        self.kem_ct_len
+    }
 }
 
 /// Derives `(aead_key[32], nonce[12])` bound to the full envelope header and KEM shared secret.
@@ -78,16 +108,18 @@ impl Envelope {
         Ok(hdr)
     }
 
-    /// Encrypts `plaintext` for `recipient` under `policy`, binding optional `associated_data`.
-    pub fn seal(
+    /// Encrypts `plaintext` for `recipient` under `policy` using caller-supplied `rng`,
+    /// binding optional `associated_data`.
+    pub fn seal_with_rng<R: CryptoRng>(
         policy: SecurityPolicy,
         recipient: &AgilePublicKey,
         aead: AeadAlgorithm,
         plaintext: &[u8],
         associated_data: &[u8],
+        rng: &mut R,
     ) -> Result<Vec<u8>> {
-        let (kem_ct, ss) = recipient.encaps(policy)?;
-        let ct_len_u16 = u16::try_from(kem_ct.len()).map_err(|_| Error::InvalidCiphertext)?;
+        let (kem_ct, ss) = recipient.encaps_with_rng(policy, rng)?;
+        let ct_len_u16 = u16::try_from(kem_ct.len()).map_err(|_| Error::EncryptionFailed)?;
 
         let mut header = Vec::with_capacity(FIXED_HEADER_LEN + kem_ct.len());
         header.extend_from_slice(ENVELOPE_MAGIC);
@@ -110,13 +142,13 @@ impl Envelope {
                 let cipher = Aes256Gcm::new(key.expose_secret().into());
                 cipher
                     .encrypt(nonce.expose_secret().into(), payload)
-                    .map_err(|_| Error::InvalidCiphertext)?
+                    .map_err(|_| Error::EncryptionFailed)?
             }
             AeadAlgorithm::ChaCha20Poly1305 => {
                 let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
                 cipher
                     .encrypt(nonce.expose_secret().into(), payload)
-                    .map_err(|_| Error::InvalidCiphertext)?
+                    .map_err(|_| Error::EncryptionFailed)?
             }
         };
 
@@ -127,7 +159,36 @@ impl Envelope {
         Ok(out)
     }
 
+    /// Encrypts `plaintext` for `recipient` under `policy`, binding optional `associated_data`.
+    #[cfg(feature = "os-rng")]
+    pub fn seal(
+        policy: SecurityPolicy,
+        recipient: &AgilePublicKey,
+        aead: AeadAlgorithm,
+        plaintext: &[u8],
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut rng = OsRng;
+        Self::seal_with_rng(
+            policy,
+            recipient,
+            aead,
+            plaintext,
+            associated_data,
+            &mut rng,
+        )
+    }
+
     /// Decrypts an `envelope` with `recipient_secret`, enforcing `policy` and verifying `aad`.
+    ///
+    /// Validation order:
+    /// 1. Parse the envelope header (`InvalidCiphertext`, `UnsupportedVersion`, or
+    ///    `UnsupportedAlgorithm`).
+    /// 2. Validate the envelope KEM algorithm against `policy` (`PolicyViolation`).
+    /// 3. Validate `recipient_secret`'s algorithm against `policy` (`PolicyViolation`).
+    /// 4. Check algorithm match (`InvalidDecapsulationKey`).
+    /// 5. Validate KEM ciphertext length (`InvalidLength`) and perform KEM decapsulation + AEAD
+    ///    authentication (`AuthenticationFailed`).
     pub fn open(
         policy: SecurityPolicy,
         recipient_secret: &AgileSecretKey,
@@ -136,6 +197,7 @@ impl Envelope {
     ) -> Result<Vec<u8>> {
         let (hdr, header_end) = parse_header(envelope)?;
         policy.validate_kem(hdr.kem)?;
+        policy.validate_kem(recipient_secret.algorithm())?;
         if recipient_secret.algorithm() != hdr.kem {
             return Err(Error::InvalidDecapsulationKey);
         }
@@ -143,57 +205,112 @@ impl Envelope {
         let header_bytes = &envelope[..header_end];
         let kem_ct = &envelope[FIXED_HEADER_LEN..header_end];
         let aead_ct = &envelope[header_end..];
-
-        let ss = recipient_secret.decaps(policy, kem_ct)?;
         let bound_aad = build_bound_aad(header_bytes, aad);
-        let (key, nonce) = derive_aead_key_and_nonce(header_bytes, ss.expose_secret());
-        drop(ss);
-        let payload = Payload {
-            msg: aead_ct,
-            aad: &bound_aad,
-        };
 
-        match hdr.aead {
-            AeadAlgorithm::Aes256Gcm => {
-                let cipher = Aes256Gcm::new(key.expose_secret().into());
-                cipher.decrypt(nonce.expose_secret().into(), payload)
-            }
-            AeadAlgorithm::ChaCha20Poly1305 => {
-                let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
-                cipher.decrypt(nonce.expose_secret().into(), payload)
-            }
-        }
-        .map_err(|_| Error::InvalidCiphertext)
+        decrypt_with_key(
+            policy,
+            recipient_secret,
+            hdr.aead,
+            header_bytes,
+            kem_ct,
+            aead_ct,
+            &bound_aad,
+        )
     }
 
     /// Attempts decryption across a keyring of active/previous keys for zero-downtime key rotation
     /// and algorithm migration (e.g., transitioning from `ML-KEM-768` to `X-Wing` or `ML-KEM-1024`).
+    ///
+    /// Parses the envelope header and builds the bound AAD once, filters to keys matching the
+    /// envelope's KEM algorithm, and tries at most [`DEFAULT_MAX_KEYRING_ATTEMPTS`] matching keys.
+    /// For indexed multi-algorithm storage, unknown-frame tolerance, and configurable attempt
+    /// budgets, use [`crate::KemKeyring`].
     pub fn open_with_keyring(
         policy: SecurityPolicy,
         keyring: &[&AgileSecretKey],
         envelope: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        let (hdr, _header_end) = parse_header(envelope)?;
+        let (hdr, header_end) = parse_header(envelope)?;
         policy.validate_kem(hdr.kem)?;
 
+        let expected_ct_len = hdr.kem.ciphertext_len();
+        if hdr.kem_ct_len != expected_ct_len {
+            return Err(Error::InvalidLength {
+                expected: expected_ct_len,
+                actual: hdr.kem_ct_len,
+            });
+        }
+
+        let header_bytes = &envelope[..header_end];
+        let kem_ct = &envelope[FIXED_HEADER_LEN..header_end];
+        let aead_ct = &envelope[header_end..];
+        let bound_aad = build_bound_aad(header_bytes, aad);
+
+        let mut attempts = 0usize;
         for key in keyring {
-            if key.algorithm() == hdr.kem
-                && let Ok(pt) = Self::open(policy, key, envelope, aad)
-            {
+            if key.algorithm() != hdr.kem {
+                continue;
+            }
+            if attempts >= DEFAULT_MAX_KEYRING_ATTEMPTS {
+                break;
+            }
+            attempts += 1;
+            if let Ok(pt) = decrypt_with_key(
+                policy,
+                key,
+                hdr.aead,
+                header_bytes,
+                kem_ct,
+                aead_ct,
+                &bound_aad,
+            ) {
                 return Ok(pt);
             }
         }
-        Err(Error::InvalidCiphertext)
+        Err(Error::AuthenticationFailed)
     }
 }
 
-fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
+pub(crate) fn decrypt_with_key(
+    policy: SecurityPolicy,
+    recipient_secret: &AgileSecretKey,
+    aead: AeadAlgorithm,
+    header_bytes: &[u8],
+    kem_ct: &[u8],
+    aead_ct: &[u8],
+    bound_aad: &[u8],
+) -> Result<Vec<u8>> {
+    let ss = recipient_secret.decaps(policy, kem_ct)?;
+    let (key, nonce) = derive_aead_key_and_nonce(header_bytes, ss.expose_secret());
+    drop(ss);
+    let payload = Payload {
+        msg: aead_ct,
+        aad: bound_aad,
+    };
+
+    match aead {
+        AeadAlgorithm::Aes256Gcm => {
+            let cipher = Aes256Gcm::new(key.expose_secret().into());
+            cipher.decrypt(nonce.expose_secret().into(), payload)
+        }
+        AeadAlgorithm::ChaCha20Poly1305 => {
+            let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
+            cipher.decrypt(nonce.expose_secret().into(), payload)
+        }
+    }
+    .map_err(|_| Error::AuthenticationFailed)
+}
+
+pub(crate) fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
     if envelope.len() < FIXED_HEADER_LEN + 16 {
         return Err(Error::InvalidCiphertext);
     }
-    if &envelope[0..4] != ENVELOPE_MAGIC || envelope[4] != ENVELOPE_VERSION {
+    if &envelope[0..4] != ENVELOPE_MAGIC {
         return Err(Error::InvalidCiphertext);
+    }
+    if envelope[4] != ENVELOPE_VERSION {
+        return Err(Error::UnsupportedVersion);
     }
     let kem = KemAlgorithm::from_wire_id(u16::from_be_bytes([envelope[5], envelope[6]]))?;
     let aead = AeadAlgorithm::from_wire_id(envelope[7])?;
@@ -201,11 +318,15 @@ fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
     let header_end = FIXED_HEADER_LEN
         .checked_add(kem_ct_len)
         .ok_or(Error::InvalidCiphertext)?;
-    if envelope.len() < header_end + 16 {
+    let min_len = header_end
+        .checked_add(aead.tag_len())
+        .ok_or(Error::InvalidCiphertext)?;
+    if envelope.len() < min_len {
         return Err(Error::InvalidCiphertext);
     }
     Ok((
         EnvelopeHeader {
+            version: ENVELOPE_VERSION,
             kem,
             aead,
             kem_ct_len,
@@ -214,7 +335,15 @@ fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
     ))
 }
 
-#[cfg(test)]
+pub(crate) fn build_bound_aad_pub(header_bytes: &[u8], caller_aad: &[u8]) -> Vec<u8> {
+    build_bound_aad(header_bytes, caller_aad)
+}
+
+pub(crate) const fn fixed_header_len() -> usize {
+    FIXED_HEADER_LEN
+}
+
+#[cfg(all(test, feature = "os-rng"))]
 mod tests {
     use super::*;
     use crate::agility::AgileKeyPair;
@@ -242,8 +371,10 @@ mod tests {
                 let hdr = Envelope::inspect(&ct)
                     .ok()
                     .unwrap_or_else(|| unreachable!());
-                assert_eq!(hdr.kem, kem);
-                assert_eq!(hdr.aead, aead);
+                assert_eq!(hdr.version(), 1);
+                assert_eq!(hdr.kem(), kem);
+                assert_eq!(hdr.aead(), aead);
+                assert_eq!(hdr.kem_ct_len(), kem.ciphertext_len());
 
                 let pt = Envelope::open(policy, &kp.secret, &ct, aad)
                     .ok()
@@ -253,23 +384,40 @@ mod tests {
                 // Wrong AAD must fail authentication
                 assert_eq!(
                     Envelope::open(policy, &kp.secret, &ct, b"wrong-aad"),
-                    Err(Error::InvalidCiphertext)
+                    Err(Error::AuthenticationFailed)
                 );
 
-                // Tampering with ciphertext body or KEM ciphertext must fail
+                // Tampering with ciphertext body or KEM ciphertext must fail authentication
                 let mut tampered = ct.clone();
                 let last = tampered.len() - 1;
                 tampered[last] ^= 0x01;
                 assert_eq!(
                     Envelope::open(policy, &kp.secret, &tampered, aad),
-                    Err(Error::InvalidCiphertext)
+                    Err(Error::AuthenticationFailed)
                 );
 
-                let mut tampered_kem = ct;
+                let mut tampered_kem = ct.clone();
                 tampered_kem[FIXED_HEADER_LEN] ^= 0x01;
                 assert_eq!(
                     Envelope::open(policy, &kp.secret, &tampered_kem, aad),
-                    Err(Error::InvalidCiphertext)
+                    Err(Error::AuthenticationFailed)
+                );
+
+                // Unsupported version and unknown algorithm IDs are separated from auth errors
+                let mut bad_ver = ct.clone();
+                bad_ver[4] = 0x02;
+                assert_eq!(Envelope::inspect(&bad_ver), Err(Error::UnsupportedVersion));
+                let mut bad_kem = ct.clone();
+                bad_kem[5] = 0xFF;
+                assert_eq!(
+                    Envelope::inspect(&bad_kem),
+                    Err(Error::UnsupportedAlgorithm)
+                );
+                let mut bad_aead = ct;
+                bad_aead[7] = 0xFF;
+                assert_eq!(
+                    Envelope::inspect(&bad_aead),
+                    Err(Error::UnsupportedAlgorithm)
                 );
             }
         }
@@ -333,6 +481,36 @@ mod tests {
         assert_eq!(
             Envelope::open_with_keyring(SecurityPolicy::HybridRequired, &ring, &env_old, b"ctx"),
             Err(Error::PolicyViolation)
+        );
+
+        // Policy validation order in single-key `open` matches `open_with_keyring`:
+        // forbidden envelope or forbidden key -> PolicyViolation; both allowed but mismatched -> InvalidDecapsulationKey.
+        assert_eq!(
+            Envelope::open(
+                SecurityPolicy::HybridRequired,
+                &new_kp.secret,
+                &env_old,
+                b"ctx"
+            ),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            Envelope::open(
+                SecurityPolicy::HybridRequired,
+                &old_kp.secret,
+                &env_new,
+                b"ctx"
+            ),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            Envelope::open(
+                SecurityPolicy::CryptrecCategory3Plus,
+                &old_kp.secret,
+                &env_new,
+                b"ctx"
+            ),
+            Err(Error::InvalidDecapsulationKey)
         );
     }
 }

@@ -20,6 +20,7 @@ pub mod agility;
 pub mod algorithm;
 mod codec;
 pub mod envelope;
+pub mod keyring;
 pub mod policy;
 pub mod rfc9881;
 pub mod rfc9909;
@@ -28,17 +29,24 @@ pub mod signature_agility;
 
 pub use agility::{AgileKeyPair, AgilePublicKey, AgileSecretKey};
 pub use algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
-pub use envelope::Envelope;
+pub use envelope::{Envelope, EnvelopeHeader};
+pub use keyring::{
+    DEFAULT_MAX_KEYRING_ATTEMPTS, KemKeyring, KeyringInsertOutcome, OpenOutcome, SignatureKeyring,
+    VerifyOutcome,
+};
 pub use policy::SecurityPolicy;
 pub use signature_agility::{
     AgileSignature, AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey,
 };
 
+#[cfg(feature = "os-rng")]
 use quantaegis_core::{CryptoRng, Error, Result};
 
 /// Operating system CSPRNG adapter implementing [`quantaegis_core::CryptoRng`].
+#[cfg(feature = "os-rng")]
 pub(crate) struct OsRng;
 
+#[cfg(feature = "os-rng")]
 impl CryptoRng for OsRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
         getrandom::fill(dest).map_err(|_| Error::RngFailure)

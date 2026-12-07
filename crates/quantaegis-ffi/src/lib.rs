@@ -62,6 +62,7 @@ const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 /// Status code returned by all fallible `quantaegis_*` C ABI functions.
 #[repr(i32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PqcStatus {
     /// Operation completed successfully.
     Ok = 0,

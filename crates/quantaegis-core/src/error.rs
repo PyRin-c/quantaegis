@@ -32,6 +32,14 @@ pub enum Error {
     RngFailure,
     /// Requested algorithm or parameter set violates the active security policy.
     PolicyViolation,
+    /// Requested, declared, or encoded algorithm (or wire ID / OID) is not supported.
+    UnsupportedAlgorithm,
+    /// Wire format, envelope, or key container version is not supported.
+    UnsupportedVersion,
+    /// Authenticated decryption failed (invalid tag, wrong key, or tampered ciphertext/AAD).
+    AuthenticationFailed,
+    /// Authenticated encryption failed while sealing an envelope.
+    EncryptionFailed,
     /// Domain-separation context string exceeded the maximum permitted length
     /// (255 bytes for ML-DSA, SLH-DSA and the composite signature schemes).
     ContextTooLong {
@@ -70,6 +78,10 @@ impl fmt::Display for Error {
             Self::InvalidSignature => write!(f, "invalid signature"),
             Self::RngFailure => write!(f, "cryptographic RNG failure"),
             Self::PolicyViolation => write!(f, "algorithm violates active security policy"),
+            Self::UnsupportedAlgorithm => write!(f, "unsupported algorithm"),
+            Self::UnsupportedVersion => write!(f, "unsupported format version"),
+            Self::AuthenticationFailed => write!(f, "authentication failed"),
+            Self::EncryptionFailed => write!(f, "encryption failed"),
             Self::ContextTooLong { max, actual } => {
                 write!(
                     f,

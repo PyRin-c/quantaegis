@@ -1,5 +1,42 @@
 export type BytesLike = Uint8Array | string;
 
+export type SecurityPolicyName =
+  | "permissive"
+  | "nist_post_2030"
+  | "cryptrec_category3_plus"
+  | "hybrid_required";
+
+export type KemAlgorithmName = "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" | "X-Wing";
+
+export type KemAlgorithmInput =
+  | KemAlgorithmName
+  | "ml-kem-512"
+  | "ml_kem_512"
+  | "ml-kem-768"
+  | "ml_kem_768"
+  | "ml-kem-1024"
+  | "ml_kem_1024"
+  | "x-wing"
+  | "xwing";
+
+export type AeadAlgorithmName = "AES-256-GCM" | "ChaCha20-Poly1305";
+
+export type AeadAlgorithmInput =
+  | AeadAlgorithmName
+  | "aes-256-gcm"
+  | "aes_256_gcm"
+  | "chacha20-poly1305"
+  | "chacha20_poly1305";
+
+export interface SecurityPolicyEnum {
+  readonly PERMISSIVE: "permissive";
+  readonly NIST_POST_2030: "nist_post_2030";
+  readonly CRYPTREC_CATEGORY3_PLUS: "cryptrec_category3_plus";
+  readonly HYBRID_REQUIRED: "hybrid_required";
+}
+
+export const SecurityPolicy: SecurityPolicyEnum;
+
 export class QuantAegisWasmError extends Error {
   readonly code: number;
   constructor(code: number, message: string);
@@ -24,6 +61,79 @@ export interface KemApi {
   encaps(ek: Uint8Array): KemEncapsResult;
   /** An invalid capsule of the correct length also produces a secret. Authenticate the payload separately. */
   decaps(dk: Uint8Array, ct: Uint8Array): Uint8Array;
+  /** Validates an encapsulation (public) key per FIPS 203 Section 7.2 / X-Wing draft-11. */
+  validateEk(ek: Uint8Array): void;
+}
+
+export interface MlKemApi extends KemApi {
+  /** Validates a decapsulation (secret) key per FIPS 203 Section 7.3. */
+  validateDk(dk: Uint8Array): void;
+}
+
+export interface AgileKemKeyPair {
+  readonly publicKey: Uint8Array;
+  readonly secretKey: Uint8Array;
+}
+
+export interface AgileKemKeygenOptions {
+  readonly algorithm?: KemAlgorithmInput;
+  readonly policy?: SecurityPolicyName;
+}
+
+export interface PolicyOptions {
+  readonly policy?: SecurityPolicyName;
+}
+
+export interface AgileKemApi {
+  /** Generates a self-describing `(publicKey, secretKey)` (`QAPK`/`QASK`) pair. Defaults to `X-Wing` under `cryptrec_category3_plus`. */
+  generateKeypair(options?: AgileKemKeygenOptions): AgileKemKeyPair;
+  encaps(publicKey: Uint8Array, options?: PolicyOptions): KemEncapsResult;
+  decaps(secretKey: Uint8Array, ct: Uint8Array, options?: PolicyOptions): Uint8Array;
+  /** Validates a `QAPK` wire key and returns its canonical algorithm name. Defaults to `permissive`. */
+  inspectPublicKey(publicKey: Uint8Array, options?: PolicyOptions): KemAlgorithmName;
+  publicFromRaw(algorithm: KemAlgorithmInput, rawEk: Uint8Array, options?: PolicyOptions): Uint8Array;
+  secretFromRaw(algorithm: KemAlgorithmInput, rawDk: Uint8Array, options?: PolicyOptions): Uint8Array;
+  publicToRaw(publicKey: Uint8Array, options?: PolicyOptions): Uint8Array;
+  secretToRaw(secretKey: Uint8Array, options?: PolicyOptions): Uint8Array;
+}
+
+export interface EnvelopeHeader {
+  readonly version: number;
+  readonly kem: KemAlgorithmName;
+  readonly aead: AeadAlgorithmName;
+  readonly kemCtLen: number;
+}
+
+export interface EnvelopeSealOptions {
+  readonly aad?: BytesLike;
+  readonly aead?: AeadAlgorithmInput;
+  readonly policy?: SecurityPolicyName;
+}
+
+export interface EnvelopeOpenOptions {
+  readonly aad?: BytesLike;
+  readonly policy?: SecurityPolicyName;
+}
+
+export interface EnvelopeKeyringOpenOptions extends EnvelopeOpenOptions {
+  readonly ignoreUnknownAlgorithms?: boolean;
+  readonly maxAttempts?: number;
+}
+
+export interface EnvelopeApi {
+  generateKeypair(options?: AgileKemKeygenOptions): AgileKemKeyPair;
+  /** Inspects a `QAEN` v1 header without decrypting. Values are unauthenticated until `open` succeeds. */
+  inspect(envelope: Uint8Array): EnvelopeHeader;
+  /** Seals `plaintext` into a `QAEN` v1 envelope (`AES-256-GCM` or `ChaCha20-Poly1305`) synchronously inside WASM. */
+  seal(publicKey: Uint8Array, plaintext: BytesLike, options?: EnvelopeSealOptions): Uint8Array;
+  /** Opens a `QAEN` v1 envelope synchronously inside WASM. */
+  open(secretKey: Uint8Array, envelope: Uint8Array, options?: EnvelopeOpenOptions): Uint8Array;
+  /** Attempts decryption across a rotation keyring of `QASK` wire keys (attempt-bounded, optional unknown-algorithm skip). */
+  openWithKeyring(
+    secretKeys: Iterable<Uint8Array>,
+    envelope: Uint8Array,
+    options?: EnvelopeKeyringOpenOptions,
+  ): Uint8Array;
 }
 
 export interface XWingHazmatApi {
@@ -95,13 +205,16 @@ export interface SeededSignatureApi extends SignatureApi {
 
 export interface QuantAegisWasmInstance {
   readonly abiVersion: number;
+  readonly SecurityPolicy: SecurityPolicyEnum;
   sha3_256(data: BytesLike): Uint8Array;
   /** Takes an integer outLen from 0 to 2,147,483,647. Other lengths throw RangeError. */
   shake256(data: BytesLike, outLen: number): Uint8Array;
-  readonly MlKem512: KemApi;
-  readonly MlKem768: KemApi;
-  readonly MlKem1024: KemApi;
+  readonly MlKem512: MlKemApi;
+  readonly MlKem768: MlKemApi;
+  readonly MlKem1024: MlKemApi;
   readonly XWing: KemApi;
+  readonly AgileKem: AgileKemApi;
+  readonly Envelope: EnvelopeApi;
   readonly MlDsa44: SeededSignatureApi;
   readonly MlDsa65: SeededSignatureApi;
   readonly MlDsa87: SeededSignatureApi;
@@ -114,5 +227,5 @@ export interface QuantAegisWasmInstance {
 
 /** Rejects with WebAssembly.LinkError if the module's ABI version is missing or incompatible. */
 export function initQuantAegisWasm(
-  wasmSource: BufferSource | WebAssembly.Module,
+  wasmSource: BufferSource | WebAssembly.Module | Response | PromiseLike<Response>,
 ): Promise<QuantAegisWasmInstance>;
