@@ -154,7 +154,7 @@ Layer 1 の署名処理はすべてスタック上で動作します（`#![no_st
 ```bash
 cargo build -p quantaegis-ffi --release
 ```
-全アルゴリズム（SHA3-256・ML-KEM-768・X-Wing・ML-DSA-65・複合 `MLDSA65-Ed25519-SHA512`・SLH-DSA-SHAKE-128f）の C11 利用例は [`crates/quantaegis-ffi/examples/smoke.c`](crates/quantaegis-ffi/examples/smoke.c) を参照してください。
+全アルゴリズム（SHA3-256・ML-KEM-768・X-Wing・ML-DSA-65・複合 `MLDSA65-Ed25519-SHA512`・SLH-DSA-SHAKE-128f）の単体 C11 スモークテストは [`crates/quantaegis-ffi/examples/smoke.c`](crates/quantaegis-ffi/examples/smoke.c) を、配布済み `quantaegis-ffi` アーカイブを使った Python ⇔ C11 クロス言語テンプレート（オフライン `MLDSA65-Ed25519-SHA512` manifest＋`SHA3-256` 実ファイル検証、および `X-Wing` ハイブリッド鍵交換）は [`examples/c11-ffi-quickstart/`](examples/c11-ffi-quickstart/README.ja.md) を参照してください。
 
 ### Python ライブラリ（`quantaegis` / `PyO3` + `maturin`）
 ```bash

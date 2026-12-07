@@ -11,6 +11,14 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Cross-language C11 <-> Python quickstart in `examples/c11-ffi-quickstart/` built against the packaged `quantaegis-ffi` release archive (`quantaegis.h` + shared library + Windows import library) with zero external C dependencies: Flow 1 demonstrates Python `MlDsa65Ed25519` canonical binary manifest (`QAMG` v1) signing and strict 5-stage C11 verification (pre-verification manifest/payload read caps, pinned-key composite verification, bounded canonical parsing with trailing-byte rejection, exact `product`/`version` matching, and one-shot `quantaegis_sha3_256` payload verification); Flow 2 demonstrates C11 `X-Wing` keygen -> Python `XWing.encaps` -> C11 `decaps` with `quantaegis_zeroize` cleanup, implicit-rejection testing, and invalid-length checks. Verified across Linux, macOS, and Windows in CI's `c-abi-archives` job against the real packaged C ABI archives and freshly built checkout Python wheel, with bilingual guides and a hash-locked `requirements.txt` (`quantaegis==0.2.0`).
+
+### Changed
+
+- Separated the PyPI `sdist` `examples/` exclusion check in `.github/workflows/ci.yml` (`python-ubuntu`) into an independent always-running step.
+
 ---
 
 ## [0.2.0] — 2026-12-07

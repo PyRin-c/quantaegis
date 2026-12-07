@@ -69,6 +69,7 @@ updates:
       - "/.github/requirements"
       - "/docs"
       - "/docs/examples"
+      - "/examples/c11-ffi-quickstart"
     schedule:
       interval: "weekly"
       day: "monday"

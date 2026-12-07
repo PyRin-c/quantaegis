@@ -25,3 +25,12 @@ cc -std=c11 -I crates/quantaegis-ffi/include crates/quantaegis-ffi/examples/smok
   -L target/release -lquantaegis_ffi -Wl,-rpath,target/release -o target/quantaegis-smoke
 ./target/quantaegis-smoke
 ```
+
+## クロス言語クイックスタート（C11 ⇔ Python）
+
+配布済みの `quantaegis-ffi` リリースアーカイブを使った実用テンプレートは GitHub の [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart)（[日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md)）にあります。C11 側の外部依存ゼロで次の 2 つのフローを実演します。
+
+1. **オフライン配布 manifest ＋実ファイル検証**: Python 側で正準バイナリ manifest を組み `MlDsa65Ed25519`（`ctx = b"quantaegis-example-manifest-v1"`）で署名し、C11 側で読込上限の事前強制・事前固定公開鍵での署名検証・末尾余剰バイト拒否付き厳格パース・`product`/`version` 完全一致・`quantaegis_sha3_256` 再計算照合を順に実行します。
+2. **ハイブリッド鍵交換（`X-Wing`）**: C11 側で鍵対を生成して公開 `ek` のみを Python（`XWing.encaps`）へ渡し、返却された公開 `ct` を C11 側で `decaps` した後に `quantaegis_zeroize` で秘密バッファを消去します。
+
+高レベルな `QAEN` v1 エンベロープは Rust SDK・Python・WebAssembly 側の API であり、`quantaegis.h` には含まれません。また、配布 `quantaegis-ffi` アーカイブは Rust `std` と OS CSPRNG を用いる汎用構成であり、bare-metal `no_std` や CMVP 認証済みの FIPS 140-3 モジュールではありません。

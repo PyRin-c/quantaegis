@@ -151,7 +151,7 @@ Builds `quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib`
 ```bash
 cargo build -p quantaegis-ffi --release
 ```
-See [`crates/quantaegis-ffi/examples/smoke.c`](crates/quantaegis-ffi/examples/smoke.c) for a full C11 smoke test covering SHA3-256, ML-KEM-768, X-Wing, ML-DSA-65, Composite `MLDSA65-Ed25519-SHA512`, and SLH-DSA-SHAKE-128f.
+See [`crates/quantaegis-ffi/examples/smoke.c`](crates/quantaegis-ffi/examples/smoke.c) for a single-language C11 smoke test covering SHA3-256, ML-KEM-768, X-Wing, ML-DSA-65, Composite `MLDSA65-Ed25519-SHA512`, and SLH-DSA-SHAKE-128f, and [`examples/c11-ffi-quickstart/`](examples/c11-ffi-quickstart/README.md) for a cross-language C11 <-> Python template built against the packaged `quantaegis-ffi` release archive (offline `MLDSA65-Ed25519-SHA512` manifest + `SHA3-256` payload verification and `X-Wing` hybrid key exchange).
 
 ### Python Package (`quantaegis` via `PyO3` + `maturin`)
 ```bash
