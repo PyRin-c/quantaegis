@@ -30,9 +30,11 @@
 
 ## 受信時のエラーと鍵のローテーション
 
-`open` は認証タグを検証する前に、ヘッダが指定する KEM とポリシー・受信鍵を照合します。禁止された方式なら `PolicyViolationError`、許可された方式でも受信鍵の方式と異なれば `InvalidKeyError` になります。AAD の不一致やタグ検証失敗は `DecryptionError` です。`inspect` も解釈できないヘッダには `DecryptionError` を返します。外部から受け取ったパケットを拒否する処理では、アプリ側の鍵・引数を確認した上で基底例外 `QuantAegisError` を扱えます。
+`Envelope.open` は認証タグを検証する前に、エンベロープヘッダの解析と宣言 KEM のポリシー検証を先に行い、続いて受信鍵のポリシー検証と方式一致確認を行います（`AgileSignature.verify` も同様に署名の方式ポリシー検証を先に行います）。未知のアルゴリズム wire ID や未知・非対応 OID には `UnsupportedAlgorithmError`、禁止された方式には `PolicyViolationError`、許可方式どうしの不一致には `InvalidKeyError`（署名では `VerificationError`）が発生します。AAD の不一致・タグ検証失敗・不正ヘッダ・未対応バージョンは `DecryptionError` です。`inspect` でも不正ヘッダ・未対応バージョンには `DecryptionError`、未知 KEM/AEAD wire ID には `UnsupportedAlgorithmError` が発生します。
 
-`open_with_keyring` には新旧の方式が混在する `bytes` の鍵を渡せます。各鍵のヘッダを読み、パケットと方式が一致する鍵をすべて解析してから復号を試します。読めない鍵ヘッダや、同方式で壊れた鍵があれば `InvalidKeyError` になります。旧方式を禁止する前に保存済みデータを移行してください。署名の鍵更新には `AgileSignature.verify_with_keyring` を使えます。
+`Envelope.open_with_keyring` と `AgileSignature.verify_with_keyring` には新旧の方式が混在する `bytes` の鍵列を渡せます。各鍵のヘッダを検査し、方式一致鍵のみを既定上限（方式あたり最大 64 本）まで試行します。`ignore_unknown_algorithms=True` を指定すると、構造上妥当な未知アルゴリズムの鍵フレームをスキップしつつ、破損・切り詰めフレームは引き続き `InvalidKeyError` で拒否します。方式別索引・`max_attempts_per_algorithm` の設定・一致メタデータ（`open_with_metadata` / `verify_with_metadata`）が必要な場合は構造化鍵リング `KemKeyring` / `SignatureKeyring` を利用してください。旧方式を禁止する前に保存済みデータを移行してください。
+
+`Envelope.generate_keypair`・`AgileKem.generate_keypair`・`AgileSignature.generate_keypair` は `algorithm=None`（省略時）に指定ポリシーの既定方式を選びます（KEM は `X-Wing`、署名は `hybrid_required` で `MLDSA65-Ed25519-SHA512`、それ以外で `ML-DSA-65`）。禁止方式を明示指定した場合は従来どおり `PolicyViolationError` になります。
 
 `Envelope.seal`、`Envelope.open`、`Envelope.open_with_keyring` の戻り値の `bytes` を Python が確保できない場合は `MemoryError` が発生します。Python の SHAKE 出力は 1 回あたり最大 16 MiB です。バインディングは Python 側へ結果をコピーした後、一時出力を消去します。
 

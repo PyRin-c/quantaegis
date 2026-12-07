@@ -349,6 +349,7 @@ test("Full E2E: Wasm <-> FastAPI (both KEMs, wrong AAD, cutover with fresh chall
       let sealed;
       try {
         sealed = await sealQaenV1(qa, kemName, ek, ptBytes, aad);
+        assert.equal(sealed.backend, LOCAL_MODE ? "native-wasm" : "webcrypto-bridge");
       } finally {
         ptBytes.fill(0);
       }

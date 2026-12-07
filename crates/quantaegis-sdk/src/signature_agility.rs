@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use quantaegis_core::{Error, Result, Signature as SignatureTrait, Zeroize};
+use quantaegis_core::{CryptoRng, Error, Result, Signature as SignatureTrait, Zeroize};
 use quantaegis_hybrid::{MlDsa65Ed25519, mldsa65_ed25519};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 use quantaegis_slh_dsa::{
@@ -13,8 +13,10 @@ use quantaegis_slh_dsa::{
     slh_dsa_shake_192s, slh_dsa_shake_256f, slh_dsa_shake_256s,
 };
 
+#[cfg(feature = "os-rng")]
 use crate::OsRng;
 use crate::algorithm::SignatureAlgorithm;
+use crate::keyring::DEFAULT_MAX_KEYRING_ATTEMPTS;
 use crate::policy::SecurityPolicy;
 
 /// Maximum context length shared by every supported signature scheme (FIPS 204, FIPS 205 and the
@@ -155,6 +157,12 @@ impl AgileVerifyingKey {
     }
 
     /// Verifies an agile signature `sig` over `msg` and context `ctx` while enforcing `policy`.
+    ///
+    /// Validation order (unified with [`Self::verify_with_keyring`] and [`crate::Envelope::open`]):
+    /// 1. Validate `sig.algorithm()` against `policy` (`PolicyViolation`).
+    /// 2. Validate `self.algorithm()` against `policy` (`PolicyViolation`).
+    /// 3. Check algorithm match (`InvalidSignature`).
+    /// 4. Verify signature cryptographically (`ContextTooLong` or `InvalidSignature`).
     pub fn verify(
         &self,
         policy: SecurityPolicy,
@@ -162,9 +170,11 @@ impl AgileVerifyingKey {
         ctx: &[u8],
         sig: &AgileSignature,
     ) -> Result<()> {
+        let sig_alg = sig.algorithm();
+        policy.validate_signature(sig_alg)?;
         let alg = self.algorithm();
         policy.validate_signature(alg)?;
-        if sig.algorithm() != alg {
+        if sig_alg != alg {
             return Err(Error::InvalidSignature);
         }
         let raw = sig.raw_bytes();
@@ -197,6 +207,10 @@ impl AgileVerifyingKey {
     /// Verifies `sig` against a keyring of trusted verifying keys for zero-downtime migration
     /// across signature algorithms (e.g., `ML-DSA-65`, `MLDSA65-Ed25519-SHA512`, `SLH-DSA-SHAKE-192f`).
     ///
+    /// Tries at most [`DEFAULT_MAX_KEYRING_ATTEMPTS`] keys matching `sig.algorithm()`. For indexed
+    /// multi-algorithm storage, unknown-frame tolerance, and configurable attempt budgets, use
+    /// [`crate::SignatureKeyring`].
+    ///
     /// Returns [`Error::PolicyViolation`] if the signature's algorithm is not allowed,
     /// [`Error::ContextTooLong`] if `ctx` exceeds 255 bytes, and [`Error::InvalidSignature`] if
     /// no key of the signature's algorithm verifies it.
@@ -217,8 +231,16 @@ impl AgileVerifyingKey {
                 actual: ctx.len(),
             });
         }
+        let mut attempts = 0usize;
         for vk in keyring {
-            if vk.algorithm() == sig_alg && vk.verify(policy, msg, ctx, sig).is_ok() {
+            if vk.algorithm() != sig_alg {
+                continue;
+            }
+            if attempts >= DEFAULT_MAX_KEYRING_ATTEMPTS {
+                break;
+            }
+            attempts += 1;
+            if vk.verify(policy, msg, ctx, sig).is_ok() {
                 return Ok(sig_alg);
             }
         }
@@ -362,50 +384,62 @@ impl AgileSigningKey {
         Self::from_raw(policy, alg, raw)
     }
 
-    /// Signs `msg` with context `ctx` using fresh OS CSPRNG randomness (hedged mode).
-    pub fn sign(&self, policy: SecurityPolicy, msg: &[u8], ctx: &[u8]) -> Result<AgileSignature> {
+    /// Signs `msg` with context `ctx` using caller-supplied `rng` (hedged mode).
+    pub fn sign_with_rng<R: CryptoRng>(
+        &self,
+        policy: SecurityPolicy,
+        msg: &[u8],
+        ctx: &[u8],
+        rng: &mut R,
+    ) -> Result<AgileSignature> {
         let alg = self.algorithm();
         policy.validate_signature(alg)?;
-        let mut rng = OsRng;
         let raw = match &self.inner {
-            SigningInner::MlDsa44(sk) => MlDsa44::sign(sk, msg, ctx, &mut rng)?.as_bytes().to_vec(),
-            SigningInner::MlDsa65(sk) => MlDsa65::sign(sk, msg, ctx, &mut rng)?.as_bytes().to_vec(),
-            SigningInner::MlDsa87(sk) => MlDsa87::sign(sk, msg, ctx, &mut rng)?.as_bytes().to_vec(),
+            SigningInner::MlDsa44(sk) => MlDsa44::sign(sk, msg, ctx, rng)?.as_bytes().to_vec(),
+            SigningInner::MlDsa65(sk) => MlDsa65::sign(sk, msg, ctx, rng)?.as_bytes().to_vec(),
+            SigningInner::MlDsa87(sk) => MlDsa87::sign(sk, msg, ctx, rng)?.as_bytes().to_vec(),
             SigningInner::SlhDsaShake128s(sk) => {
                 alloc_slh_sig_buf::<{ slh_dsa_shake_128s::SIG_LEN }, _>(|out| {
-                    sk.sign_into(msg, ctx, &mut rng, out)
+                    sk.sign_into(msg, ctx, rng, out)
                 })?
             }
             SigningInner::SlhDsaShake128f(sk) => {
                 alloc_slh_sig_buf::<{ slh_dsa_shake_128f::SIG_LEN }, _>(|out| {
-                    sk.sign_into(msg, ctx, &mut rng, out)
+                    sk.sign_into(msg, ctx, rng, out)
                 })?
             }
             SigningInner::SlhDsaShake192s(sk) => {
                 alloc_slh_sig_buf::<{ slh_dsa_shake_192s::SIG_LEN }, _>(|out| {
-                    sk.sign_into(msg, ctx, &mut rng, out)
+                    sk.sign_into(msg, ctx, rng, out)
                 })?
             }
             SigningInner::SlhDsaShake192f(sk) => {
                 alloc_slh_sig_buf::<{ slh_dsa_shake_192f::SIG_LEN }, _>(|out| {
-                    sk.sign_into(msg, ctx, &mut rng, out)
+                    sk.sign_into(msg, ctx, rng, out)
                 })?
             }
             SigningInner::SlhDsaShake256s(sk) => {
                 alloc_slh_sig_buf::<{ slh_dsa_shake_256s::SIG_LEN }, _>(|out| {
-                    sk.sign_into(msg, ctx, &mut rng, out)
+                    sk.sign_into(msg, ctx, rng, out)
                 })?
             }
             SigningInner::SlhDsaShake256f(sk) => {
                 alloc_slh_sig_buf::<{ slh_dsa_shake_256f::SIG_LEN }, _>(|out| {
-                    sk.sign_into(msg, ctx, &mut rng, out)
+                    sk.sign_into(msg, ctx, rng, out)
                 })?
             }
-            SigningInner::MlDsa65Ed25519(sk) => MlDsa65Ed25519::sign(sk, msg, ctx, &mut rng)?
-                .as_bytes()
-                .to_vec(),
+            SigningInner::MlDsa65Ed25519(sk) => {
+                MlDsa65Ed25519::sign(sk, msg, ctx, rng)?.as_bytes().to_vec()
+            }
         };
         Ok(AgileSignature { alg, raw })
+    }
+
+    /// Signs `msg` with context `ctx` using fresh OS CSPRNG randomness (hedged mode).
+    #[cfg(feature = "os-rng")]
+    pub fn sign(&self, policy: SecurityPolicy, msg: &[u8], ctx: &[u8]) -> Result<AgileSignature> {
+        let mut rng = OsRng;
+        self.sign_with_rng(policy, msg, ctx, &mut rng)
     }
 
     /// Signs `msg` with context `ctx` in deterministic mode.
@@ -603,76 +637,79 @@ pub struct AgileSigningKeyPair {
 }
 
 impl AgileSigningKeyPair {
-    /// Generates a fresh signing keypair using OS CSPRNG, enforcing `policy`.
-    pub fn generate(policy: SecurityPolicy, alg: SignatureAlgorithm) -> Result<Self> {
+    /// Generates a fresh signing keypair using caller-supplied `rng`, enforcing `policy`.
+    pub fn generate_with_rng<R: CryptoRng>(
+        policy: SecurityPolicy,
+        alg: SignatureAlgorithm,
+        rng: &mut R,
+    ) -> Result<Self> {
         policy.validate_signature(alg)?;
-        let mut rng = OsRng;
         let (verifying, signing) = match alg {
             SignatureAlgorithm::MlDsa44 => {
-                let (vk, sk) = MlDsa44::keygen(&mut rng)?;
+                let (vk, sk) = MlDsa44::keygen(rng)?;
                 (
                     VerifyingInner::MlDsa44(Box::new(vk)),
                     SigningInner::MlDsa44(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::MlDsa65 => {
-                let (vk, sk) = MlDsa65::keygen(&mut rng)?;
+                let (vk, sk) = MlDsa65::keygen(rng)?;
                 (
                     VerifyingInner::MlDsa65(Box::new(vk)),
                     SigningInner::MlDsa65(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::MlDsa87 => {
-                let (vk, sk) = MlDsa87::keygen(&mut rng)?;
+                let (vk, sk) = MlDsa87::keygen(rng)?;
                 (
                     VerifyingInner::MlDsa87(Box::new(vk)),
                     SigningInner::MlDsa87(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::SlhDsaShake128s => {
-                let (vk, sk) = SlhDsaShake128s::keygen(&mut rng)?;
+                let (vk, sk) = SlhDsaShake128s::keygen(rng)?;
                 (
                     VerifyingInner::SlhDsaShake128s(Box::new(vk)),
                     SigningInner::SlhDsaShake128s(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::SlhDsaShake128f => {
-                let (vk, sk) = SlhDsaShake128f::keygen(&mut rng)?;
+                let (vk, sk) = SlhDsaShake128f::keygen(rng)?;
                 (
                     VerifyingInner::SlhDsaShake128f(Box::new(vk)),
                     SigningInner::SlhDsaShake128f(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::SlhDsaShake192s => {
-                let (vk, sk) = SlhDsaShake192s::keygen(&mut rng)?;
+                let (vk, sk) = SlhDsaShake192s::keygen(rng)?;
                 (
                     VerifyingInner::SlhDsaShake192s(Box::new(vk)),
                     SigningInner::SlhDsaShake192s(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::SlhDsaShake192f => {
-                let (vk, sk) = SlhDsaShake192f::keygen(&mut rng)?;
+                let (vk, sk) = SlhDsaShake192f::keygen(rng)?;
                 (
                     VerifyingInner::SlhDsaShake192f(Box::new(vk)),
                     SigningInner::SlhDsaShake192f(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::SlhDsaShake256s => {
-                let (vk, sk) = SlhDsaShake256s::keygen(&mut rng)?;
+                let (vk, sk) = SlhDsaShake256s::keygen(rng)?;
                 (
                     VerifyingInner::SlhDsaShake256s(Box::new(vk)),
                     SigningInner::SlhDsaShake256s(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::SlhDsaShake256f => {
-                let (vk, sk) = SlhDsaShake256f::keygen(&mut rng)?;
+                let (vk, sk) = SlhDsaShake256f::keygen(rng)?;
                 (
                     VerifyingInner::SlhDsaShake256f(Box::new(vk)),
                     SigningInner::SlhDsaShake256f(Box::new(sk)),
                 )
             }
             SignatureAlgorithm::MlDsa65Ed25519 => {
-                let (vk, sk) = MlDsa65Ed25519::keygen(&mut rng)?;
+                let (vk, sk) = MlDsa65Ed25519::keygen(rng)?;
                 (
                     VerifyingInner::MlDsa65Ed25519(Box::new(vk)),
                     SigningInner::MlDsa65Ed25519(Box::new(sk)),
@@ -685,7 +722,17 @@ impl AgileSigningKeyPair {
         })
     }
 
+    /// Generates a fresh signing keypair using OS CSPRNG, enforcing `policy`.
+    #[cfg(feature = "os-rng")]
+    pub fn generate(policy: SecurityPolicy, alg: SignatureAlgorithm) -> Result<Self> {
+        let mut rng = OsRng;
+        Self::generate_with_rng(policy, alg, &mut rng)
+    }
+
     /// Derives an ML-DSA signing keypair deterministically from a 32-byte FIPS 204 seed `xi`.
+    ///
+    /// Returns [`Error::UnsupportedAlgorithm`] for signature schemes that do not accept a 32-byte
+    /// FIPS 204 seed.
     pub fn from_seed(
         policy: SecurityPolicy,
         alg: SignatureAlgorithm,
@@ -714,7 +761,7 @@ impl AgileSigningKeyPair {
                     SigningInner::MlDsa87(Box::new(sk)),
                 )
             }
-            _ => return Err(Error::InvalidSigningKey),
+            _ => return Err(Error::UnsupportedAlgorithm),
         };
         Ok(Self {
             verifying: AgileVerifyingKey { inner: verifying },
@@ -723,19 +770,30 @@ impl AgileSigningKeyPair {
     }
 }
 
-fn parse_wire_frame(
-    expected_magic: [u8; 4],
+pub(crate) fn inspect_verifying_wire_frame(
     bytes: &[u8],
-    err: Error,
-) -> Result<(SignatureAlgorithm, &[u8])> {
-    if bytes.len() < WIRE_HEADER_LEN {
+) -> Result<core::result::Result<(SignatureAlgorithm, &[u8]), u16>> {
+    let (alg_id, payload) =
+        parse_wire_frame_raw(VERIFYING_KEY_MAGIC, bytes, Error::InvalidVerifyingKey)?;
+    match SignatureAlgorithm::from_wire_id(alg_id) {
+        Ok(alg) => Ok(Ok((alg, payload))),
+        Err(Error::UnsupportedAlgorithm) => Ok(Err(alg_id)),
+        Err(other) => Err(other),
+    }
+}
+
+pub(crate) const fn max_ctx_len() -> usize {
+    MAX_CTX_LEN
+}
+
+fn parse_wire_frame_raw(expected_magic: [u8; 4], bytes: &[u8], err: Error) -> Result<(u16, &[u8])> {
+    if bytes.len() < WIRE_HEADER_LEN || bytes[0..4] != expected_magic {
         return Err(err);
     }
-    if bytes[0..4] != expected_magic || bytes[4] != WIRE_VERSION {
-        return Err(err);
+    if bytes[4] != WIRE_VERSION {
+        return Err(Error::UnsupportedVersion);
     }
-    let alg = SignatureAlgorithm::from_wire_id(u16::from_be_bytes([bytes[5], bytes[6]]))
-        .map_err(|_| err)?;
+    let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
     let declared_len = usize::try_from(u32::from_be_bytes([
         bytes[7], bytes[8], bytes[9], bytes[10],
     ]))
@@ -747,10 +805,20 @@ fn parse_wire_frame(
             actual: payload.len(),
         });
     }
+    Ok((alg_id, payload))
+}
+
+fn parse_wire_frame(
+    expected_magic: [u8; 4],
+    bytes: &[u8],
+    err: Error,
+) -> Result<(SignatureAlgorithm, &[u8])> {
+    let (alg_id, payload) = parse_wire_frame_raw(expected_magic, bytes, err)?;
+    let alg = SignatureAlgorithm::from_wire_id(alg_id)?;
     Ok((alg, payload))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "os-rng"))]
 mod tests {
     use super::*;
 
@@ -921,11 +989,90 @@ mod tests {
             AgileVerifyingKey::wire_algorithm(&wire[..wire.len() - 1]),
             Err(Error::InvalidLength { .. })
         ));
+        let mut bad_ver = wire.clone();
+        bad_ver[4] = 0x02;
+        assert_eq!(
+            AgileVerifyingKey::wire_algorithm(&bad_ver),
+            Err(Error::UnsupportedVersion)
+        );
         let mut bad_alg = wire.clone();
         bad_alg[5] = 0xFF;
         assert_eq!(
             AgileVerifyingKey::wire_algorithm(&bad_alg),
-            Err(Error::InvalidVerifyingKey)
+            Err(Error::UnsupportedAlgorithm)
+        );
+    }
+
+    #[test]
+    fn verify_and_keyring_share_policy_validation_order_and_from_seed_reports_unsupported() {
+        let kp_mldsa = AgileSigningKeyPair::generate(
+            SecurityPolicy::CryptrecCategory3Plus,
+            SignatureAlgorithm::MlDsa65,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let kp_hyb = AgileSigningKeyPair::generate(
+            SecurityPolicy::HybridRequired,
+            SignatureAlgorithm::MlDsa65Ed25519,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        let sig_mldsa = kp_mldsa
+            .signing
+            .sign(SecurityPolicy::CryptrecCategory3Plus, b"doc", b"ctx")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig_hyb = kp_hyb
+            .signing
+            .sign(SecurityPolicy::HybridRequired, b"doc", b"ctx")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        // Allowed key + forbidden signature -> PolicyViolation (matches verify_with_keyring)
+        assert_eq!(
+            kp_hyb
+                .verifying
+                .verify(SecurityPolicy::HybridRequired, b"doc", b"ctx", &sig_mldsa),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            AgileVerifyingKey::verify_with_keyring(
+                SecurityPolicy::HybridRequired,
+                &[&kp_hyb.verifying],
+                b"doc",
+                b"ctx",
+                &sig_mldsa,
+            ),
+            Err(Error::PolicyViolation)
+        );
+        // Forbidden key + allowed signature -> PolicyViolation in single-key verify
+        assert_eq!(
+            kp_mldsa
+                .verifying
+                .verify(SecurityPolicy::HybridRequired, b"doc", b"ctx", &sig_hyb),
+            Err(Error::PolicyViolation)
+        );
+        // Both allowed but mismatched algorithms -> InvalidSignature
+        assert_eq!(
+            kp_mldsa.verifying.verify(
+                SecurityPolicy::CryptrecCategory3Plus,
+                b"doc",
+                b"ctx",
+                &sig_hyb
+            ),
+            Err(Error::InvalidSignature)
+        );
+
+        // Non-ML-DSA algorithms return UnsupportedAlgorithm for 32-byte FIPS 204 seed derivation
+        assert_eq!(
+            AgileSigningKeyPair::from_seed(
+                SecurityPolicy::HybridRequired,
+                SignatureAlgorithm::MlDsa65Ed25519,
+                &[0x11; 32]
+            )
+            .err(),
+            Some(Error::UnsupportedAlgorithm)
         );
     }
 }

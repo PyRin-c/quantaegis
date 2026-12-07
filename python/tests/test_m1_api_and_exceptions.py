@@ -14,6 +14,7 @@ from quantaegis import (
     Envelope,
     InvalidCiphertextError,
     InvalidKeyError,
+    KemKeyring,
     MlDsa44,
     MlDsa65,
     MlDsa65Ed25519,
@@ -25,6 +26,7 @@ from quantaegis import (
     QuantAegisError,
     SecurityPolicy,
     SerializationError,
+    SignatureKeyring,
     SlhDsaShake128f,
     UnsupportedAlgorithmError,
     VerificationError,
@@ -391,3 +393,148 @@ def test_rfc9935_rfc9881_rfc9909_der_codecs() -> None:
     # Verify __all__ exports match module attributes cleanly
     for symbol in quantaegis.__all__:
         assert hasattr(quantaegis, symbol)
+
+
+def test_v020_policy_linked_defaults_and_error_separation() -> None:
+    # A02: omitting algorithm follows policy.default_signature() / default_kem()
+    vk_hyb, sk_hyb = AgileSignature.generate_keypair(policy=SecurityPolicy.HYBRID_REQUIRED)
+    assert AgileSignature.inspect_verifying_key(vk_hyb) == "MLDSA65-Ed25519-SHA512"
+    vk_def, sk_def = AgileSignature.generate_keypair()
+    assert AgileSignature.inspect_verifying_key(vk_def) == "ML-DSA-65"
+    with pytest.raises(PolicyViolationError):
+        AgileSignature.generate_keypair("ml-dsa-65", policy=SecurityPolicy.HYBRID_REQUIRED)
+
+    pk_env, sk_env = Envelope.generate_keypair(policy=SecurityPolicy.HYBRID_REQUIRED)
+    assert AgileKem.inspect_public_key(pk_env) == "X-Wing"
+
+    # E01: unknown wire IDs and unknown/unsupported OIDs raise UnsupportedAlgorithmError
+    env = Envelope.seal(pk_env, b"hello", policy=SecurityPolicy.HYBRID_REQUIRED)
+    bad_kem_env = bytearray(env)
+    bad_kem_env[5] = 0xFF
+    with pytest.raises(UnsupportedAlgorithmError):
+        Envelope.inspect(bytes(bad_kem_env))
+    with pytest.raises(UnsupportedAlgorithmError):
+        Envelope.open(sk_env, bytes(bad_kem_env), policy=SecurityPolicy.HYBRID_REQUIRED)
+
+    bad_ver_env = bytearray(env)
+    bad_ver_env[4] = 0x02
+    with pytest.raises(DecryptionError):
+        Envelope.inspect(bytes(bad_ver_env))
+
+    raw_xwing_ek, _ = XWing.keygen()
+    with pytest.raises(UnsupportedAlgorithmError):
+        ml_kem_public_to_spki_der("x-wing", raw_xwing_ek)
+
+    # Unknown OID in SPKI DER raises UnsupportedAlgorithmError (not SerializationError)
+    dsa_pk, _ = MlDsa65.keygen()
+    dsa_spki = ml_dsa_public_to_spki_der("ml-dsa-65", dsa_pk)
+    with pytest.raises(UnsupportedAlgorithmError):
+        ml_kem_public_from_spki_der(dsa_spki)
+    with pytest.raises(UnsupportedAlgorithmError):
+        slh_dsa_public_from_spki_der(dsa_spki)
+
+    # FN-2 / FN-4: unified policy validation order across single-key and keyring APIs
+    sig_mldsa = AgileSignature.sign(sk_def, b"doc", policy=SecurityPolicy.CRYPTREC_CATEGORY3_PLUS)
+    with pytest.raises(PolicyViolationError):
+        AgileSignature.verify(vk_hyb, b"doc", sig_mldsa, policy=SecurityPolicy.HYBRID_REQUIRED)
+    with pytest.raises(PolicyViolationError):
+        AgileSignature.verify_with_keyring(
+            [vk_hyb], b"doc", sig_mldsa, policy=SecurityPolicy.HYBRID_REQUIRED
+        )
+
+    pk_mlkem, sk_mlkem = Envelope.generate_keypair("ml-kem-768", SecurityPolicy.CRYPTREC_CATEGORY3_PLUS)
+    env_mlkem = Envelope.seal(pk_mlkem, b"legacy", policy=SecurityPolicy.CRYPTREC_CATEGORY3_PLUS)
+    with pytest.raises(PolicyViolationError):
+        Envelope.open(sk_env, env_mlkem, policy=SecurityPolicy.HYBRID_REQUIRED)
+    with pytest.raises(PolicyViolationError):
+        Envelope.open(sk_mlkem, env, policy=SecurityPolicy.HYBRID_REQUIRED)
+
+
+def test_v020_structured_keyrings_and_unknown_frame_tolerance() -> None:
+    pk1, sk1 = Envelope.generate_keypair("x-wing", SecurityPolicy.HYBRID_REQUIRED)
+    pk2, sk2 = Envelope.generate_keypair("x-wing", SecurityPolicy.HYBRID_REQUIRED)
+    env2 = Envelope.seal(pk2, b"rotated-secret", aad=b"aad", policy=SecurityPolicy.HYBRID_REQUIRED)
+
+    unknown_kem_key = b"QASK\x01\x09\x01" + b"\x42" * 40
+    # Legacy list API rejects unknown algorithm by default, skips with ignore_unknown_algorithms=True
+    with pytest.raises(UnsupportedAlgorithmError):
+        Envelope.open_with_keyring(
+            [unknown_kem_key, sk2], env2, aad=b"aad", policy=SecurityPolicy.HYBRID_REQUIRED
+        )
+    assert (
+        Envelope.open_with_keyring(
+            [unknown_kem_key, sk2],
+            env2,
+            aad=b"aad",
+            policy=SecurityPolicy.HYBRID_REQUIRED,
+            ignore_unknown_algorithms=True,
+        )
+        == b"rotated-secret"
+    )
+
+    ring = KemKeyring(max_attempts_per_algorithm=2)
+    assert ring.max_attempts_per_algorithm == 2
+    with pytest.raises(UnsupportedAlgorithmError):
+        ring.add_wire_key(unknown_kem_key)
+    assert ring.add_wire_key(unknown_kem_key, ignore_unknown_algorithm=True) is None
+    with pytest.raises(InvalidKeyError):
+        ring.add_wire_key(b"QASK\x01\x09\x01", ignore_unknown_algorithm=True)
+    assert ring.add_wire_key(sk1) == "X-Wing"
+    assert ring.add_wire_key(sk2) == "X-Wing"
+    assert len(ring) == 2
+    assert ring.len_for("x-wing") == 2
+    pt, kem_name, aead_name, key_idx, attempts = ring.open_with_metadata(
+        env2, aad=b"aad", policy=SecurityPolicy.HYBRID_REQUIRED
+    )
+    assert (pt, kem_name, aead_name, key_idx, attempts) == (
+        b"rotated-secret",
+        "X-Wing",
+        "AES-256-GCM",
+        1,
+        2,
+    )
+    assert ring.open(env2, aad=b"aad", policy=SecurityPolicy.HYBRID_REQUIRED) == b"rotated-secret"
+
+    tight_ring = KemKeyring(max_attempts_per_algorithm=1)
+    tight_ring.add_wire_key(sk1)
+    tight_ring.add_wire_key(sk2)
+    with pytest.raises(DecryptionError):
+        tight_ring.open(env2, aad=b"aad", policy=SecurityPolicy.HYBRID_REQUIRED)
+
+    # SignatureKeyring + unknown QAVK frame tolerance
+    vk1, _ = AgileSignature.generate_keypair(policy=SecurityPolicy.HYBRID_REQUIRED)
+    vk2, ssk2 = AgileSignature.generate_keypair(policy=SecurityPolicy.HYBRID_REQUIRED)
+    sig2 = AgileSignature.sign(ssk2, b"release", ctx=b"v2", policy=SecurityPolicy.HYBRID_REQUIRED)
+
+    unknown_vk = b"QAVK\x01\x06\x01" + (16).to_bytes(4, "big") + b"\xaa" * 16
+    with pytest.raises(UnsupportedAlgorithmError):
+        AgileSignature.verify_with_keyring(
+            [unknown_vk, vk2], b"release", sig2, ctx=b"v2", policy=SecurityPolicy.HYBRID_REQUIRED
+        )
+    assert (
+        AgileSignature.verify_with_keyring(
+            [unknown_vk, vk2],
+            b"release",
+            sig2,
+            ctx=b"v2",
+            policy=SecurityPolicy.HYBRID_REQUIRED,
+            ignore_unknown_algorithms=True,
+        )
+        == "MLDSA65-Ed25519-SHA512"
+    )
+
+    sring = SignatureKeyring(max_attempts_per_algorithm=2)
+    assert sring.add_wire_key(unknown_vk, ignore_unknown_algorithm=True) is None
+    with pytest.raises(InvalidKeyError):
+        sring.add_wire_key(unknown_vk[:-1], ignore_unknown_algorithm=True)
+    assert sring.add_wire_key(vk1) == "MLDSA65-Ed25519-SHA512"
+    assert sring.add_wire_key(vk2) == "MLDSA65-Ed25519-SHA512"
+    assert len(sring) == 2
+    assert sring.len_for("mldsa65-ed25519-sha512") == 2
+    assert sring.verify_with_metadata(
+        b"release", sig2, ctx=b"v2", policy=SecurityPolicy.HYBRID_REQUIRED
+    ) == ("MLDSA65-Ed25519-SHA512", 1, 2)
+    assert (
+        sring.verify(b"release", sig2, ctx=b"v2", policy=SecurityPolicy.HYBRID_REQUIRED)
+        == "MLDSA65-Ed25519-SHA512"
+    )

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const installed = process.env.QUANTAEGIS_TEST_NPM === "1";
-const { QuantAegisWasmError, initQuantAegisWasm } = installed
+const { QuantAegisWasmError, SecurityPolicy, initQuantAegisWasm } = installed
   ? await import("@quantaegis/wasm")
   : await import("../quantaegis.mjs");
 const wasmUrl = installed
@@ -16,7 +16,8 @@ const wasmBytes = await readFile(wasmUrl);
 const qa = await initQuantAegisWasm(wasmBytes);
 
 test("WASM ABI metadata and FIPS 202 SHA3-256 / SHAKE256", () => {
-  assert.equal(qa.abiVersion, 1);
+  assert.equal(qa.abiVersion, 2);
+  assert.equal(qa.SecurityPolicy.HYBRID_REQUIRED, SecurityPolicy.HYBRID_REQUIRED);
   assert.equal(
     toHex(qa.sha3_256("abc")),
     "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
@@ -190,15 +191,43 @@ test("WASM loader rejects missing and incompatible ABI versions", async () => {
     { name: "LinkError", message: /Missing QuantAegis Wasm ABI version export/ },
   );
   await assert.rejects(
-    initWithExports(() => ({ quantaegis_wasm_abi_version: () => 2 })),
-    { name: "LinkError", message: /ABI version 2.*expected version 1/ },
+    initWithExports(() => ({ quantaegis_wasm_abi_version: () => 1 })),
+    { name: "LinkError", message: /ABI version 1.*expected version 2/ },
+  );
+});
+
+test("WASM loader supports Response and Promise<Response> with fallback", async () => {
+  const okResp = new Response(wasmBytes, {
+    status: 200,
+    headers: { "content-type": "application/octet-stream" },
+  });
+  const fromResp = await initQuantAegisWasm(okResp);
+  assert.equal(fromResp.abiVersion, 2);
+  assert.equal(
+    toHex(fromResp.sha3_256("abc")),
+    "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+  );
+
+  const fromPromise = await initQuantAegisWasm(
+    Promise.resolve(
+      new Response(wasmBytes, {
+        status: 200,
+        headers: { "content-type": "application/wasm" },
+      }),
+    ),
+  );
+  assert.equal(fromPromise.abiVersion, 2);
+
+  await assert.rejects(
+    initQuantAegisWasm(new Response("not found", { status: 404, statusText: "Not Found" })),
+    /Failed to fetch Wasm binary \(404 Not Found\)/,
   );
 });
 
 test("SHAKE256 validates the wasm32 slice limit before allocation or narrowing", async () => {
   const allocs = [];
   const { glue } = await initWithExports(() => ({
-    quantaegis_wasm_abi_version: () => 1,
+    quantaegis_wasm_abi_version: () => 2,
     quantaegis_wasm_alloc(len) {
       allocs.push(len);
       return 0;
@@ -316,8 +345,91 @@ test("WASM glue releases every region exactly once when an allocation fails", as
       [`${name}.keygen`, (q) => q[name].keygen(), [P, S]],
       [`${name}.encaps`, (q) => q[name].encaps(ek), [P, P, S]],
       [`${name}.decaps`, (q) => q[name].decaps(dk, ct), [S, P, S]],
+      [`${name}.validateEk`, (q) => q[name].validateEk(ek), [P]],
     );
+    if (name !== "XWing") {
+      scenarios.push([`${name}.validateDk`, (q) => q[name].validateDk(dk), [S]]);
+    }
   }
+  const agileKp = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const agileEnc = qa.AgileKem.encaps(agileKp.publicKey, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const agileEnv = qa.Envelope.seal(agileKp.publicKey, "alloc-failure-envelope", {
+    aad: "aad",
+    aead: "chacha20-poly1305",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const rawXw = qa.XWing.keygen();
+  scenarios.push(
+    [
+      "AgileKem.generateKeypair",
+      (q) => q.AgileKem.generateKeypair({ algorithm: "x-wing", policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [P, P, S, P],
+    ],
+    [
+      "AgileKem.encaps",
+      (q) => q.AgileKem.encaps(agileKp.publicKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [P, P, P, S],
+    ],
+    [
+      "AgileKem.decaps",
+      (q) => q.AgileKem.decaps(agileKp.secretKey, agileEnc.ct, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [S, P, S],
+    ],
+    [
+      "AgileKem.inspectPublicKey",
+      (q) => q.AgileKem.inspectPublicKey(agileKp.publicKey),
+      [P, P],
+    ],
+    [
+      "AgileKem.publicFromRaw",
+      (q) => q.AgileKem.publicFromRaw("x-wing", rawXw.ek, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [P, P, P],
+    ],
+    [
+      "AgileKem.secretFromRaw",
+      (q) => q.AgileKem.secretFromRaw("x-wing", rawXw.dk, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [S, S, P],
+    ],
+    [
+      "AgileKem.publicToRaw",
+      (q) => q.AgileKem.publicToRaw(agileKp.publicKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [P, P, P],
+    ],
+    [
+      "AgileKem.secretToRaw",
+      (q) => q.AgileKem.secretToRaw(agileKp.secretKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      [S, S, P],
+    ],
+    [
+      "Envelope.inspect",
+      (q) => q.Envelope.inspect(agileEnv),
+      [P, P, P, P, P],
+    ],
+    [
+      "Envelope.seal",
+      (q) =>
+        q.Envelope.seal(agileKp.publicKey, "alloc-failure-envelope", {
+          aad: "aad",
+          aead: "aes-256-gcm",
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+        }),
+      [P, S, P, P, P],
+    ],
+    [
+      "Envelope.open",
+      (q) =>
+        q.Envelope.open(agileKp.secretKey, agileEnv, {
+          aad: "aad",
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+        }),
+      [S, P, P, S, P],
+    ],
+  );
   const skSeed = new Uint8Array(32).fill(0x7f);
   const eseed = new Uint8Array(64).fill(0x3e);
   const xwingEk = qa.hazmat.XWing.keygenDerand(skSeed).ek;
@@ -373,7 +485,7 @@ test("WASM glue releases a region whose copy-in fails via the matching free path
   const frees = [];
   const { glue } = await initWithExports(() => ({
     memory: { buffer: new ArrayBuffer(64 * 1024) },
-    quantaegis_wasm_abi_version: () => 1,
+    quantaegis_wasm_abi_version: () => 2,
     quantaegis_wasm_alloc: () => OUT_OF_BOUNDS | 0, // how a wasm i32 result reaches JS
     quantaegis_wasm_free: (ptr, len) => void frees.push({ ptr, len, zeroized: false }),
     quantaegis_wasm_zeroize_free: (ptr, len) => void frees.push({ ptr, len, zeroized: true }),
@@ -404,7 +516,7 @@ test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", as
   let next = HIGH + 16;
   const { glue, imports } = await initWithExports(() => ({
     memory: { buffer },
-    quantaegis_wasm_abi_version: () => 1,
+    quantaegis_wasm_abi_version: () => 2,
     // Bump allocator above 2 GiB; `| 0` reproduces the negative i32 that JS receives from wasm.
     quantaegis_wasm_alloc(len) {
       const ptr = next;
@@ -508,4 +620,219 @@ test("WASM glue leaves zero secret-key residue anywhere in linear memory (heap +
   capturedGlue.MlDsa65Ed25519.sign(comp.sk, "zero-residue-composite", "ctx");
   assert.equal(count(comp.sk.subarray(0, 32)), 0, "Composite ML-DSA seed leaked in WASM linear memory");
   assert.equal(count(comp.sk.subarray(32, 64)), 0, "Composite Ed25519 seed leaked in WASM linear memory");
+
+  // Native Envelope (AES-256-GCM & ChaCha20-Poly1305) + AgileKem + validateDk zero-residue
+  for (const [algorithm, policy] of [
+    ["x-wing", SecurityPolicy.HYBRID_REQUIRED],
+    ["ml-kem-768", SecurityPolicy.CRYPTREC_CATEGORY3_PLUS],
+  ]) {
+    const kp = capturedGlue.Envelope.generateKeypair({ algorithm, policy });
+    const rawDk = capturedGlue.AgileKem.secretToRaw(kp.secretKey, { policy });
+    const wrappedSk = capturedGlue.AgileKem.secretFromRaw(algorithm, rawDk, { policy });
+    assert.deepEqual(wrappedSk, kp.secretKey);
+    if (algorithm === "ml-kem-768") {
+      capturedGlue.MlKem768.validateDk(rawDk);
+    }
+    const enc = capturedGlue.AgileKem.encaps(kp.publicKey, { policy });
+    const ss = capturedGlue.AgileKem.decaps(kp.secretKey, enc.ct, { policy });
+    assert.deepEqual(ss, enc.sharedSecret);
+
+    for (const aead of ["aes-256-gcm", "chacha20-poly1305"]) {
+      const pt = Uint8Array.from({ length: 64 }, (_, i) => ((i * 7 + (aead === "aes-256-gcm" ? 0x31 : 0x67)) & 0xff));
+      const env = capturedGlue.Envelope.seal(kp.publicKey, pt, { aad: "zero-residue-aad", aead, policy });
+      const opened = capturedGlue.Envelope.open(kp.secretKey, env, { aad: "zero-residue-aad", policy });
+      assert.deepEqual(opened, pt);
+
+      assert.equal(count(pt.subarray(0, 32)), 0, `${algorithm}/${aead} plaintext block 0 leaked in WASM linear memory`);
+      assert.equal(count(pt.subarray(32, 64)), 0, `${algorithm}/${aead} plaintext block 1 leaked in WASM linear memory`);
+    }
+    assert.equal(count(rawDk.subarray(0, 32)), 0, `${algorithm} raw dk leaked in WASM linear memory`);
+    assert.equal(count(ss), 0, `${algorithm} agile shared secret leaked in WASM linear memory`);
+  }
+});
+
+test("WASM KEM validateEk and validateDk accept valid keys and reject malformed keys", () => {
+  for (const kem of [qa.MlKem512, qa.MlKem768, qa.MlKem1024]) {
+    const { ek, dk } = kem.keygen();
+    kem.validateEk(ek);
+    kem.validateDk(dk);
+    const badEk = ek.slice();
+    badEk[0] = 0xff;
+    badEk[1] = 0x0f;
+    assert.throws(() => kem.validateEk(badEk), (e) => e instanceof QuantAegisWasmError && e.code === -3);
+    const badDk = dk.slice();
+    badDk[badDk.length - 40] ^= 0xff;
+    assert.throws(() => kem.validateDk(badDk), (e) => e instanceof QuantAegisWasmError && e.code === -4);
+    assert.throws(() => kem.validateEk(ek.subarray(0, 10)), (e) => e instanceof QuantAegisWasmError && e.code === -2);
+  }
+  const xw = qa.XWing.keygen();
+  qa.XWing.validateEk(xw.ek);
+  assert.equal("validateDk" in qa.XWing, false);
+  const badXwEk = xw.ek.slice();
+  badXwEk[0] = 0xff;
+  badXwEk[1] = 0x0f;
+  assert.throws(() => qa.XWing.validateEk(badXwEk), (e) => e instanceof QuantAegisWasmError && e.code === -3);
+});
+
+test("WASM native Envelope (QAEN v1), AgileKem, SecurityPolicy, and archived v1 compatibility", () => {
+  // Archived QAEN v1 vectors (identical to crates/quantaegis-sdk/tests/fixtures/envelope_v1/)
+  const v1RecipientRaw = Uint8Array.from(
+    Buffer.from("f5wrpOiPgn1hYEVQdgWFPtc7gJP277yI6xpurPpm7yY=", "base64"),
+  );
+  const v1Aes = Uint8Array.from(
+    Buffer.from(
+      "UUFFTgECAQEEYLg6qCjU1iuag87/4dPTux7zEmRkPAcMV5iSfkH7B5FKJz+PlueCbNU3Wig9faiFMExd4FFqDwZUJD3FuX+L/rgx9oJRIZqr3XI7xlEgQay674r0QmVSSUK5AuaP/SMiHNpwsbVdd2qS0RQ+o6DEdfY+5okBV8cRba4/Yr9y9grNK7jMMc4roN42T1K47TjHnXGXFZY6XdOELY6LQ6twTkdZtTJ78CfGPI+oV8SQjVqKe4isfyvjlNk8Nwbd1OaYzGzjcBAfTQITJUI4tKLoghtuQUoc8g9sEkS2mQRvWgHKoKGlVRYwC0DSBIx3zHOvunmv7qnSwBGL3yrbiHDcMoxVFsxFsaIFgUEDniyQoRCp4WsxjftTvUmhJta3PyFXh1F7iRfMAcq9EH0GhZhU7otPmGHCJtN2TIczmrFsNmfS9JOE5VRW3UBBS3Cmr4QVhfTJDGhyXVdwTujufObi+b5YLb7pheA4/8NG6/tOIhWLbIQ3Spq0pE4fkd5arFGX+JvF5UQvUfmlk3sQK6O+rr9uHFg4Ckpf7c5KTlAm+I9Sj1n/0ttBdSs6PZDvq+RjiZt9QIcMUwyIQehxK3M2aO0DOtv6+y1J03pE1AZOWGPrCvCgjUezzIiDc7wF96M7hBvCWHxX62lVToo3Z7dQaRe2twSYcn8W6sGjbsjYz691FUnyJ32yd+ilWppRBrI6Aga0ch+pswSFUsW9W1lNbiR/OMGMWRrqf1YknHLOexF6/MOoYhWC+c9xeH4YPe4JNnl26YQJrZIXpJffiIBCOE13B6a3j19/uECeO1NRdTc0Ybd2AC15nLrWKGC+cFc+y+E7JG4Np+k6UhaOD7apdWuJXvfwFHoNyBv6ZEsIipIoFgwPms8TeaKUHNKMBuvIDkTheqL4F3AQr9eKl84IaNFinrspTFFRgSxYPa64hoUiD02pEYES4HBB/MJNVWSpn9veKIaf4HIjh9eppNFuHMhVWRfgmUSqXrqq7Cz2JpOvrUKj9Rj85n0nPMbJ+1Rys4DoVz7H3gajui/V+THXJbSTAmywrL0/5i0A5MeQ2WXXoDo8C0IiuowqmhbirGWPVyrg50bq/E/roCNXbwiUInigQfuCpwpZXVusvyl84gKYmKceXDsNHGIotIWxreUJs1+8p+ypeyEy58trxGU3UUa33OrJaTCKwMKsieeGPriUMBWyQxTK+5x8DoX+VD1WZYwhNjJZnvq/wexJ3YyIVHuyzEDJ04y9MJm0VHhAVgUx0BiM0enCOg6+4KA9VXfWax0ry0uq8hzH/vHgOAbKlimd8N+8VuGytD5Pwgw3+DTEr2ISfn2uhsPCWi9pasi1id7HHVlb++lLXtS8B9gAszB5b9qJ7bd74ClBNhOTVOuM03WRV4+cYA3Zvo7GIZ/dUHrfM5ftTWhwe40TskzkzY+yKFG/6dYyQH8x7W98sWAN5W8XV2dAzioy/FFFAwFFz7l+Y+DkHTVCdKB50+b7LhVM+siGkMuwe/a92/1gvd5B3VbYrQUjqq4Bip/8R20QlTNzkS4=",
+      "base64",
+    ),
+  );
+  const v1Chacha = Uint8Array.from(
+    Buffer.from(
+      "UUFFTgECAQIEYLg6qCjU1iuag87/4dPTux7zEmRkPAcMV5iSfkH7B5FKJz+PlueCbNU3Wig9faiFMExd4FFqDwZUJD3FuX+L/rgx9oJRIZqr3XI7xlEgQay674r0QmVSSUK5AuaP/SMiHNpwsbVdd2qS0RQ+o6DEdfY+5okBV8cRba4/Yr9y9grNK7jMMc4roN42T1K47TjHnXGXFZY6XdOELY6LQ6twTkdZtTJ78CfGPI+oV8SQjVqKe4isfyvjlNk8Nwbd1OaYzGzjcBAfTQITJUI4tKLoghtuQUoc8g9sEkS2mQRvWgHKoKGlVRYwC0DSBIx3zHOvunmv7qnSwBGL3yrbiHDcMoxVFsxFsaIFgUEDniyQoRCp4WsxjftTvUmhJta3PyFXh1F7iRfMAcq9EH0GhZhU7otPmGHCJtN2TIczmrFsNmfS9JOE5VRW3UBBS3Cmr4QVhfTJDGhyXVdwTujufObi+b5YLb7pheA4/8NG6/tOIhWLbIQ3Spq0pE4fkd5arFGX+JvF5UQvUfmlk3sQK6O+rr9uHFg4Ckpf7c5KTlAm+I9Sj1n/0ttBdSs6PZDvq+RjiZt9QIcMUwyIQehxK3M2aO0DOtv6+y1J03pE1AZOWGPrCvCgjUezzIiDc7wF96M7hBvCWHxX62lVToo3Z7dQaRe2twSYcn8W6sGjbsjYz691FUnyJ32yd+ilWppRBrI6Aga0ch+pswSFUsW9W1lNbiR/OMGMWRrqf1YknHLOexF6/MOoYhWC+c9xeH4YPe4JNnl26YQJrZIXpJffiIBCOE13B6a3j19/uECeO1NRdTc0Ybd2AC15nLrWKGC+cFc+y+E7JG4Np+k6UhaOD7apdWuJXvfwFHoNyBv6ZEsIipIoFgwPms8TeaKUHNKMBuvIDkTheqL4F3AQr9eKl84IaNFinrspTFFRgSxYPa64hoUiD02pEYES4HBB/MJNVWSpn9veKIaf4HIjh9eppNFuHMhVWRfgmUSqXrqq7Cz2JpOvrUKj9Rj85n0nPMbJ+1Rys4DoVz7H3gajui/V+THXJbSTAmywrL0/5i0A5MeQ2WXXoDo8C0IiuowqmhbirGWPVyrg50bq/E/roCNXbwiUInigQfuCpwpZXVusvyl84gKYmKceXDsNHGIotIWxreUJs1+8p+ypeyEy58trxGU3UUa33OrJaTCKwMKsieeGPriUMBWyQxTK+5x8DoX+VD1WZYwhNjJZnvq/wexJ3YyIVHuyzEDJ04y9MJm0VHhAVgUx0BiM0enCOg6+4KA9VXfWax0ry0uq8hzH/vHgOAbKlimd8N+8VuGytD5Pwgw3+DTEr2ISfn2uhsPCWi9pasi1id7HHVlb++lLXtS8B9gAszB5b9qJ7bd74ClBNhOTVOuM03WRV4+cYA3Zvo7GIZ/dUHrfM5ftTWhwe40TskzkzY+yKFG/6dYyQH8x7W98sWAN5W8XV2dAzioy/FFFAwFFz7l+Y+DkHTVCdKB50+b7LhXu1EmTwDL54Vv15Npd0A8Ey2xR98WA5mHOQRJ1dVxEL2jtHq4=",
+      "base64",
+    ),
+  );
+  const v1Sk = qa.AgileKem.secretFromRaw("x-wing", v1RecipientRaw, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  for (const [blob, aeadName] of [
+    [v1Aes, "AES-256-GCM"],
+    [v1Chacha, "ChaCha20-Poly1305"],
+  ]) {
+    assert.deepEqual(qa.Envelope.inspect(blob), {
+      version: 1,
+      kem: "X-Wing",
+      aead: aeadName,
+      kemCtLen: 1120,
+    });
+    const opened = qa.Envelope.open(v1Sk, blob, {
+      aad: "quantaegis-fuzz-aad",
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+    });
+    assert.equal(new TextDecoder().decode(opened), "archived envelope v1");
+  }
+
+  // Roundtrip all KEMs x AEADs + empty plaintext
+  for (const [alg, canonical] of [
+    ["ml-kem-512", "ML-KEM-512"],
+    ["ml-kem-768", "ML-KEM-768"],
+    ["ml-kem-1024", "ML-KEM-1024"],
+    ["x-wing", "X-Wing"],
+  ]) {
+    const { publicKey, secretKey } = qa.Envelope.generateKeypair({
+      algorithm: alg,
+      policy: SecurityPolicy.PERMISSIVE,
+    });
+    assert.equal(qa.AgileKem.inspectPublicKey(publicKey), canonical);
+    assert.deepEqual(
+      qa.AgileKem.publicFromRaw(
+        alg,
+        qa.AgileKem.publicToRaw(publicKey, { policy: SecurityPolicy.PERMISSIVE }),
+        { policy: SecurityPolicy.PERMISSIVE },
+      ),
+      publicKey,
+    );
+    for (const [aead, aeadCanonical] of [
+      ["aes-256-gcm", "AES-256-GCM"],
+      ["chacha20-poly1305", "ChaCha20-Poly1305"],
+    ]) {
+      for (const msg of ["", "QuantAegis native WASM QAEN v1"]) {
+        const env = qa.Envelope.seal(publicKey, msg, {
+          aad: "tenant=acme",
+          aead,
+          policy: SecurityPolicy.PERMISSIVE,
+        });
+        const hdr = qa.Envelope.inspect(env);
+        assert.equal(hdr.version, 1);
+        assert.equal(hdr.kem, canonical);
+        assert.equal(hdr.aead, aeadCanonical);
+        const pt = qa.Envelope.open(secretKey, env, {
+          aad: "tenant=acme",
+          policy: SecurityPolicy.PERMISSIVE,
+        });
+        assert.equal(new TextDecoder().decode(pt), msg);
+      }
+    }
+  }
+
+  // Policy enforcement, error separation, and keyring rotation with unknown-frame tolerance
+  const legacy = qa.Envelope.generateKeypair({
+    algorithm: "ml-kem-768",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const hybrid1 = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const hybrid2 = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const envLegacy = qa.Envelope.seal(legacy.publicKey, "legacy-data", {
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const envHybrid = qa.Envelope.seal(hybrid2.publicKey, "hybrid-data", {
+    aad: "k=v",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+
+  // Policy violation (-11) in unified order
+  assert.throws(
+    () => qa.Envelope.open(hybrid2.secretKey, envLegacy, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    (e) => e instanceof QuantAegisWasmError && e.code === -11,
+  );
+  assert.throws(
+    () => qa.Envelope.open(legacy.secretKey, envHybrid, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    (e) => e instanceof QuantAegisWasmError && e.code === -11,
+  );
+
+  // Authentication failure (-14), unsupported version (-13), unsupported algorithm (-12)
+  assert.throws(
+    () => qa.Envelope.open(hybrid2.secretKey, envHybrid, { aad: "wrong", policy: SecurityPolicy.HYBRID_REQUIRED }),
+    (e) => e instanceof QuantAegisWasmError && e.code === -14,
+  );
+  const badVer = envHybrid.slice();
+  badVer[4] = 2;
+  assert.throws(() => qa.Envelope.inspect(badVer), (e) => e instanceof QuantAegisWasmError && e.code === -13);
+  const badKem = envHybrid.slice();
+  badKem[5] = 0xff;
+  assert.throws(() => qa.Envelope.inspect(badKem), (e) => e instanceof QuantAegisWasmError && e.code === -12);
+
+  // Keyring with unknown future algorithm frame + attempt limit
+  const unknownSk = new Uint8Array(7 + 40);
+  unknownSk.set(new TextEncoder().encode("QASK"), 0);
+  unknownSk[4] = 1;
+  unknownSk[5] = 0x09;
+  unknownSk[6] = 0x01;
+  unknownSk.fill(0x42, 7);
+
+  assert.throws(
+    () =>
+      qa.Envelope.openWithKeyring([unknownSk, hybrid2.secretKey], envHybrid, {
+        aad: "k=v",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    (e) => e instanceof QuantAegisWasmError && e.code === -12,
+  );
+  const openedRing = qa.Envelope.openWithKeyring(
+    [legacy.secretKey, unknownSk, hybrid1.secretKey, hybrid2.secretKey],
+    envHybrid,
+    {
+      aad: "k=v",
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      ignoreUnknownAlgorithms: true,
+      maxAttempts: 2,
+    },
+  );
+  assert.equal(new TextDecoder().decode(openedRing), "hybrid-data");
+
+  // maxAttempts: 1 stops before hybrid2
+  assert.throws(
+    () =>
+      qa.Envelope.openWithKeyring([hybrid1.secretKey, hybrid2.secretKey], envHybrid, {
+        aad: "k=v",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        maxAttempts: 1,
+      }),
+    (e) => e instanceof QuantAegisWasmError && e.code === -14,
+  );
 });

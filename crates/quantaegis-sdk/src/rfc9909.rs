@@ -49,7 +49,7 @@ const fn oid_bytes_for(alg: SignatureAlgorithm) -> Result<&'static [u8]> {
         SignatureAlgorithm::SlhDsaShake192f => Ok(OID_SLH_SHAKE_192F),
         SignatureAlgorithm::SlhDsaShake256s => Ok(OID_SLH_SHAKE_256S),
         SignatureAlgorithm::SlhDsaShake256f => Ok(OID_SLH_SHAKE_256F),
-        _ => Err(Error::InvalidVerifyingKey),
+        _ => Err(Error::UnsupportedAlgorithm),
     }
 }
 
@@ -67,7 +67,7 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<SignatureAlgorithm> {
     } else if oid == OID_SLH_SHAKE_256F {
         Ok(SignatureAlgorithm::SlhDsaShake256f)
     } else {
-        Err(Error::InvalidVerifyingKey)
+        Err(Error::UnsupportedAlgorithm)
     }
 }
 
@@ -119,7 +119,7 @@ pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileVerify
 ///
 /// The key is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(sk.algorithm()).map_err(|_| Error::InvalidSigningKey)?;
+    let oid = oid_bytes_for(sk.algorithm())?;
     let raw = sk.expose_raw_bytes();
     pkcs8::encode_v1(oid, raw.len(), Error::InvalidSigningKey, |out| {
         out.extend_from_slice(raw);
@@ -140,7 +140,7 @@ pub fn encode_pkcs8_der(sk: &AgileSigningKey) -> Result<Vec<u8>> {
 /// `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigningKey> {
     let key = pkcs8::parse(der, Error::InvalidSigningKey)?;
-    let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidSigningKey)?;
+    let alg = alg_from_oid_bytes(key.algorithm_oid)?;
     policy.validate_signature(alg)?;
 
     // Try raw RFC 9909 layout first; fallback to double-wrapped OCTET STRING if exact length matches.

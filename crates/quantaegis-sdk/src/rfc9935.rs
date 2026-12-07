@@ -50,7 +50,7 @@ fn oid_bytes_for(alg: KemAlgorithm) -> Result<&'static [u8]> {
         KemAlgorithm::MlKem512 => Ok(OID_ML_KEM_512),
         KemAlgorithm::MlKem768 => Ok(OID_ML_KEM_768),
         KemAlgorithm::MlKem1024 => Ok(OID_ML_KEM_1024),
-        KemAlgorithm::XWing => Err(Error::InvalidEncapsulationKey),
+        KemAlgorithm::XWing => Err(Error::UnsupportedAlgorithm),
     }
 }
 
@@ -62,7 +62,7 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<KemAlgorithm> {
     } else if oid == OID_ML_KEM_1024 {
         Ok(KemAlgorithm::MlKem1024)
     } else {
-        Err(Error::InvalidEncapsulationKey)
+        Err(Error::UnsupportedAlgorithm)
     }
 }
 
@@ -157,7 +157,7 @@ pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgilePublic
 ///
 /// The seed is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_seed_der(alg: KemAlgorithm, seed: &[u8; 64]) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(alg).map_err(|_| Error::InvalidDecapsulationKey)?;
+    let oid = oid_bytes_for(alg)?;
     pkcs8::encode_v1(
         oid,
         der_tlv_len(seed.len())?,
@@ -174,7 +174,7 @@ pub fn encode_pkcs8_seed_der(alg: KemAlgorithm, seed: &[u8; 64]) -> Result<Vec<u
 ///
 /// The key is written directly into the returned buffer (no intermediate copies).
 pub fn encode_pkcs8_expanded_der(sk: &AgileSecretKey) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(sk.algorithm()).map_err(|_| Error::InvalidDecapsulationKey)?;
+    let oid = oid_bytes_for(sk.algorithm())?;
     let dk = sk.expose_raw_bytes();
     pkcs8::encode_v1(
         oid,
@@ -254,7 +254,7 @@ fn embedded_encapsulation_key(sk: &AgileSecretKey) -> Result<&[u8]> {
 /// accepted and ignored. See `crate::codec::pkcs8::parse` for the exact rules.
 pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSecretKey> {
     let key = pkcs8::parse(der, Error::InvalidDecapsulationKey)?;
-    let alg = alg_from_oid_bytes(key.algorithm_oid).map_err(|_| Error::InvalidDecapsulationKey)?;
+    let alg = alg_from_oid_bytes(key.algorithm_oid)?;
     policy.validate_kem(alg)?;
 
     let (choice_tag, choice_val, choice_extra) =

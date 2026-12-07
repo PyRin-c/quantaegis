@@ -10,13 +10,13 @@ The Rust `quantaegis-sdk` crate and the Python `quantaegis` package provide appl
 | Import a public key from an existing tool | Decode its SPKI with the codec for that algorithm and convert the result to an SDK key |
 | Handle capsules or signatures in a format defined by an existing protocol | Use that protocol's implementation and the raw-key or raw-signature APIs for the required algorithm |
 
-The high-level envelope and keyring APIs are available in Rust and Python. See [binding support](api.md) for the individual algorithms exposed through C and JS/WASM and the supported standard key formats.
+The high-level `QAEN` v1 envelope, `AgileKem`, and `SecurityPolicy` APIs are available in Rust, Python, and JS/WASM; agile signature keyrings and standard DER/PEM codecs are available in Rust and Python. For long-lived rotation rings indexed by algorithm with configurable attempt budgets and optional tolerance for structurally valid unknown-algorithm wire frames, use `KemKeyring` and `SignatureKeyring` in Rust and Python. See [binding support](api.md) for full cross-language coverage.
 
 ## Basic workflow
 
 For encryption, the recipient generates a key pair and shares the public key through a trusted channel. The sender passes the public key, plaintext, and optional AAD to `seal`. The recipient uses their private key and the same AAD to `open` the result. For example, a different order ID causes the receiver to reject the message. The application keeps track of the AAD. [Basic encryption example](encrypt.md)
 
-`Envelope` uses QuantAegis's `QAEN` v1 format. Use it where both sides can handle this format. `inspect` reads the algorithm from the envelope header. Use header metadata for routing and use the plaintext only after authenticated decryption succeeds. [Python errors and policies](python.md) · [Envelope format in Rustdoc](../rustdoc/quantaegis_sdk/envelope/index.html)
+`Envelope` uses QuantAegis's `QAEN` v1 format. Use it where both sides can handle this format. `inspect` reads the algorithm from the envelope header (`EnvelopeHeader` exposes `version()`, `kem()`, `aead()`, and `kem_ct_len()` accessors in Rust). Use header metadata for routing and use the plaintext only after authenticated decryption succeeds; failed AEAD authentication returns `Error::AuthenticationFailed` in Rust (`DecryptionError` in Python, code `-14` in WASM). [Python errors and policies](python.md) · [Envelope format in Rustdoc](../rustdoc/quantaegis_sdk/envelope/index.html)
 
 ## Migrate stored envelopes to X-Wing
 

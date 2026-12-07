@@ -33,12 +33,32 @@ const { ct, sharedSecret } = qa.XWing.encaps(ek);
 assert.deepEqual(qa.XWing.decaps(dk, ct), sharedSecret);
 ```
 
-ブラウザでは `fetch` で取得した Wasm の `ArrayBuffer` を同じ初期化関数に渡します。鍵とカプセルは `Uint8Array` です。署名の `verify` は成功時に正常終了し、署名が一致しない場合は例外を送出します。ネイティブのエラーコードは `QuantAegisWasmError.code` で確認できます。[JS/WASM の型宣言](wasm-declarations.md) · [X-Wing の入出力](x-wing.md)
+ブラウザでは `fetch("/quantaegis_wasm.wasm")`（`Response` または `Promise<Response>`。初期化関数が `response.ok` を検証し、`WebAssembly.instantiateStreaming` と `arrayBuffer()` フォールバックを実行）、`WebAssembly.Module`、または `BufferSource` をそのまま `initQuantAegisWasm` に渡せます。
 
-ESM ラッパーとバイナリは同じパッケージから取得してください。初期化関数は Wasm ABI バージョン 1 を確認し、バージョンのエクスポートがない場合や互換性がない場合に `WebAssembly.LinkError` を送出します。
+ESM ラッパーとバイナリは同じパッケージから取得してください。初期化関数は Wasm ABI バージョン 2 を確認し、バージョンのエクスポートがない場合や互換性がない場合に `WebAssembly.LinkError` を送出します。
+
+認証付き暗号化には、WebCrypto AEAD に依存せず WASM 内で同期完結するネイティブ `qa.Envelope`（`QAEN` v1、`AES-256-GCM` および `ChaCha20-Poly1305`）、`qa.AgileKem`、`qa.SecurityPolicy` を利用できます。
+
+```js
+const { publicKey, secretKey } = qa.Envelope.generateKeypair({
+  algorithm: "x-wing",
+  policy: qa.SecurityPolicy.HYBRID_REQUIRED,
+});
+const packet = qa.Envelope.seal(publicKey, "confidential payload", {
+  aad: "order=42",
+  aead: "aes-256-gcm",
+  policy: qa.SecurityPolicy.HYBRID_REQUIRED,
+});
+const plaintext = qa.Envelope.open(secretKey, packet, {
+  aad: "order=42",
+  policy: qa.SecurityPolicy.HYBRID_REQUIRED,
+});
+```
+
+無停止の鍵ローテーションには `qa.Envelope.openWithKeyring(secretKeys, packet, { aad, policy, ignoreUnknownAlgorithms, maxAttempts })` を利用できます。低レベル KEM API では `validateEk(ek)`（ML-KEM / X-Wing）および `validateDk(dk)`（ML-KEM）による単体鍵検証も利用可能です。ネイティブのエラーコードは `QuantAegisWasmError.code` で確認できます（`-11`: ポリシー違反、`-12`: 未対応アルゴリズム、`-13`: 未対応バージョン、`-14`: 認証失敗、`-15`: 暗号化失敗）。[JS/WASM の型宣言](wasm-declarations.md) · [X-Wing の入出力](x-wing.md)
 
 `qa.shake256(data, outLen)` の出力長は 0 から 2,147,483,647 までの整数です。範囲外の値や整数以外の値には、メモリ確保前に `RangeError` が発生します。範囲内でも利用できるメモリに依存します。生のハッシュ関数は必須ポインタが NULL のとき `-1`、長さが不正なとき `-2` を返します。空のハッシュ入力と空の SHAKE 出力では長さ 0 と NULL を指定できます。
 
-ML-KEM と X-Wing の `decaps` は、正しい長さの不正なカプセルからも 32 バイトの値を返します。得られた値だけで通信相手や本文の正当性は確認できません。現行の `main` チェックアウトでは、ラッパーが SHA-3 と SHAKE の入出力の Wasm 内コピーを消去し、Wasm のシャドウスタックも消去します（公開済み npm `@quantaegis/wasm@0.1.1` では SHA-3 / SHAKE バッファを `freePublic` で解放し `scrubStack()` は呼び出しません）。機密値には `Uint8Array` を使い、使用後に JavaScript 側で所有するコピーを `.fill(0)` で消去してください。
+ML-KEM と X-Wing の `decaps` は、正しい長さの不正なカプセルからも 32 バイトの値を返します。得られた値だけで通信相手や本文の正当性は確認できないため、認証付き暗号化には `qa.Envelope` を使ってください。すべての秘密処理パス（`Envelope`・`AgileKem`・各 KEM・署名・SHA-3・SHAKE）は Wasm 線形メモリ内の秘密バッファを `freeSecret` で消去し、128 KiB の Wasm シャドウスタック（`quantaegis_wasm_scrub_stack`）も消去します。機密値には `Uint8Array` を使い、使用後に JavaScript 側で所有するコピーを `.fill(0)` で消去してください。
 
-バンドラ不要のブラウザ Wasm ⇔ Python FastAPI 連携デモ（`QAEN` v1 エンベロープ、`MLDSA65-Ed25519-SHA512` バイナリフレーム署名、`SecurityPolicy` 切替。公開 npm `@quantaegis/wasm@0.1.1` と現行チェックアウト `QUANTAEGIS_DEMO_LOCAL=1` の両モードに対応）は [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) を参照してください。
+バンドラ不要のブラウザ Wasm ⇔ Python FastAPI 連携デモ（`QUANTAEGIS_DEMO_LOCAL=1` / 0.2.0+ ではネイティブ `qa.Envelope` を優先使用、公開 `0.1.1` では互換ブリッジへフォールバック。`MLDSA65-Ed25519-SHA512` バイナリフレーム署名・`SecurityPolicy` 切替対応）は [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) を参照してください。

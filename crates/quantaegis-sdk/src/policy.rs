@@ -6,6 +6,7 @@ use crate::algorithm::{KemAlgorithm, SignatureAlgorithm};
 
 /// Security policy enforced across key generation, key import, and envelope encryption/decryption.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+#[non_exhaustive]
 pub enum SecurityPolicy {
     /// Allows all supported NIST PQC and hybrid KEMs (including Category 1 `ML-KEM-512`).
     Permissive,

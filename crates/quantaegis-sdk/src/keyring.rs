@@ -1,0 +1,683 @@
+//! Indexed, attempt-bounded keyrings with tolerance for structurally valid unknown-algorithm frames.
+//!
+//! [`KemKeyring`] and [`SignatureKeyring`] partition registered keys by algorithm wire ID so
+//! envelope decryption and signature verification only touch keys matching the incoming frame's
+//! algorithm, up to a configurable per-algorithm attempt budget (default:
+//! [`DEFAULT_MAX_KEYRING_ATTEMPTS`]).
+//!
+//! During multi-version rollouts where a newer producer distributes keys for an algorithm unknown
+//! to an older runtime, callers can register wire frames via
+//! [`KemKeyring::add_wire_bytes_ignoring_unknown`] or
+//! [`SignatureKeyring::add_wire_bytes_ignoring_unknown`]. Structurally valid frames carrying an
+//! unknown algorithm wire ID are skipped with a diagnostic [`KeyringInsertOutcome::SkippedUnknownAlgorithm`]
+//! result, while malformed frames, unsupported wire versions, and corrupted known-algorithm keys
+//! remain hard errors.
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use quantaegis_core::{Error, Result, Zeroize};
+
+use crate::agility::AgileSecretKey;
+use crate::algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
+use crate::envelope::{build_bound_aad_pub, decrypt_with_key, fixed_header_len, parse_header};
+use crate::policy::SecurityPolicy;
+use crate::signature_agility::{
+    AgileSignature, AgileVerifyingKey, inspect_verifying_wire_frame, max_ctx_len,
+};
+
+/// Default maximum number of candidate keys of the same algorithm tried per `open` or `verify`.
+pub const DEFAULT_MAX_KEYRING_ATTEMPTS: usize = 64;
+
+/// Diagnostic result of inserting a wire-encoded key into a [`KemKeyring`] or [`SignatureKeyring`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum KeyringInsertOutcome<A> {
+    /// Key was validated and inserted at `slot` (0-based index within its algorithm bucket).
+    Inserted {
+        /// Algorithm of the inserted key.
+        algorithm: A,
+        /// 0-based index within the algorithm's key bucket.
+        slot: usize,
+    },
+    /// Frame was structurally valid (`magic`, `version`, and framing checks passed) but declared
+    /// an unknown algorithm wire ID, so it was skipped without aborting keyring loading.
+    SkippedUnknownAlgorithm {
+        /// Big-endian 16-bit wire identifier declared in the frame header.
+        wire_id: u16,
+    },
+}
+
+/// Authenticated metadata returned by [`KemKeyring::open_with_metadata`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OpenOutcome {
+    kem: KemAlgorithm,
+    aead: AeadAlgorithm,
+    key_index: usize,
+    attempts: usize,
+}
+
+impl OpenOutcome {
+    /// Authenticated KEM algorithm of the opened envelope.
+    #[inline]
+    pub const fn kem(&self) -> KemAlgorithm {
+        self.kem
+    }
+
+    /// Authenticated AEAD algorithm of the opened envelope.
+    #[inline]
+    pub const fn aead(&self) -> AeadAlgorithm {
+        self.aead
+    }
+
+    /// 0-based slot index within `kem()`'s bucket for the key that opened the envelope.
+    #[inline]
+    pub const fn key_index(&self) -> usize {
+        self.key_index
+    }
+
+    /// Number of candidate keys attempted before decryption succeeded (`>= 1`).
+    #[inline]
+    pub const fn attempts(&self) -> usize {
+        self.attempts
+    }
+}
+
+/// Verified metadata returned by [`SignatureKeyring::verify_with_metadata`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct VerifyOutcome {
+    algorithm: SignatureAlgorithm,
+    key_index: usize,
+    attempts: usize,
+}
+
+impl VerifyOutcome {
+    /// Verified signature algorithm.
+    #[inline]
+    pub const fn algorithm(&self) -> SignatureAlgorithm {
+        self.algorithm
+    }
+
+    /// 0-based slot index within `algorithm()`'s bucket for the key that verified the signature.
+    #[inline]
+    pub const fn key_index(&self) -> usize {
+        self.key_index
+    }
+
+    /// Number of candidate keys attempted before verification succeeded (`>= 1`).
+    #[inline]
+    pub const fn attempts(&self) -> usize {
+        self.attempts
+    }
+}
+
+/// Indexed collection of [`AgileSecretKey`]s for zero-downtime envelope decryption and migration.
+///
+/// Keys are partitioned by [`KemAlgorithm`] wire ID. All secret keys are zeroized on drop.
+pub struct KemKeyring {
+    buckets: BTreeMap<u16, Vec<AgileSecretKey>>,
+    total_keys: usize,
+    max_attempts_per_algorithm: usize,
+}
+
+impl Default for KemKeyring {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KemKeyring {
+    /// Creates an empty keyring with [`DEFAULT_MAX_KEYRING_ATTEMPTS`] per algorithm.
+    pub fn new() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            total_keys: 0,
+            max_attempts_per_algorithm: DEFAULT_MAX_KEYRING_ATTEMPTS,
+        }
+    }
+
+    /// Sets the maximum number of candidate keys tried per `open` call for the envelope's KEM.
+    #[must_use]
+    pub fn with_max_attempts_per_algorithm(mut self, max_attempts: usize) -> Self {
+        self.max_attempts_per_algorithm = max_attempts;
+        self
+    }
+
+    /// Returns the configured per-algorithm attempt budget.
+    #[inline]
+    pub const fn max_attempts_per_algorithm(&self) -> usize {
+        self.max_attempts_per_algorithm
+    }
+
+    /// Returns the total number of keys across all algorithms.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.total_keys
+    }
+
+    /// Returns `true` if no keys are registered.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_keys == 0
+    }
+
+    /// Returns the number of registered keys for `algorithm`.
+    pub fn len_for(&self, algorithm: KemAlgorithm) -> usize {
+        self.buckets.get(&algorithm.wire_id()).map_or(0, Vec::len)
+    }
+
+    /// Inserts an already-validated [`AgileSecretKey`] and returns its 0-based slot index within
+    /// its algorithm bucket.
+    pub fn add_key(&mut self, key: AgileSecretKey) -> usize {
+        let bucket = self.buckets.entry(key.algorithm().wire_id()).or_default();
+        let slot = bucket.len();
+        bucket.push(key);
+        self.total_keys += 1;
+        slot
+    }
+
+    /// Parses and inserts a `QASK` wire-encoded secret key under `policy`.
+    ///
+    /// Unknown algorithm wire IDs fail with [`Error::UnsupportedAlgorithm`].
+    pub fn add_wire_bytes(
+        &mut self,
+        policy: SecurityPolicy,
+        bytes: &[u8],
+    ) -> Result<KeyringInsertOutcome<KemAlgorithm>> {
+        let key = AgileSecretKey::from_wire_bytes(policy, bytes)?;
+        let algorithm = key.algorithm();
+        let slot = self.add_key(key);
+        Ok(KeyringInsertOutcome::Inserted { algorithm, slot })
+    }
+
+    /// Parses and inserts a `QASK` wire-encoded secret key under `policy`, skipping structurally
+    /// valid frames that declare an unknown algorithm wire ID.
+    ///
+    /// Pass [`SecurityPolicy::Permissive`] during keyring loading when legacy keys must coexist
+    /// with newer keys, then enforce the active policy at [`Self::open`] time.
+    ///
+    /// Returns:
+    /// - `Ok(KeyringInsertOutcome::Inserted { .. })` when a known key passes `policy` and spec validation.
+    /// - `Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id })` for a `QASK` v1 frame with
+    ///   non-empty payload and an unknown `wire_id`.
+    /// - `Err(Error::InvalidDecapsulationKey)` / `Err(Error::InvalidLength)` / `Err(Error::UnsupportedVersion)` /
+    ///   `Err(Error::PolicyViolation)` for malformed frames, unsupported versions, or invalid known keys.
+    pub fn add_wire_bytes_ignoring_unknown(
+        &mut self,
+        policy: SecurityPolicy,
+        bytes: &[u8],
+    ) -> Result<KeyringInsertOutcome<KemAlgorithm>> {
+        match AgileSecretKey::inspect_wire_header(bytes)? {
+            Ok(alg) => {
+                let key = AgileSecretKey::from_raw(policy, alg, &bytes[7..])?;
+                let slot = self.add_key(key);
+                Ok(KeyringInsertOutcome::Inserted {
+                    algorithm: alg,
+                    slot,
+                })
+            }
+            Err(wire_id) => Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id }),
+        }
+    }
+
+    /// Decrypts `envelope` under `policy`, trying only keys registered for the envelope's KEM
+    /// algorithm up to [`Self::max_attempts_per_algorithm`].
+    pub fn open(&self, policy: SecurityPolicy, envelope: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        self.open_with_metadata(policy, envelope, aad)
+            .map(|(pt, _)| pt)
+    }
+
+    /// Decrypts `envelope` under `policy` and returns `(plaintext, OpenOutcome)`.
+    pub fn open_with_metadata(
+        &self,
+        policy: SecurityPolicy,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, OpenOutcome)> {
+        let (hdr, header_end) = parse_header(envelope)?;
+        let kem = hdr.kem();
+        let aead_alg = hdr.aead();
+        policy.validate_kem(kem)?;
+
+        let expected_ct_len = kem.ciphertext_len();
+        if hdr.kem_ct_len() != expected_ct_len {
+            return Err(Error::InvalidLength {
+                expected: expected_ct_len,
+                actual: hdr.kem_ct_len(),
+            });
+        }
+
+        let Some(candidates) = self.buckets.get(&kem.wire_id()) else {
+            return Err(Error::AuthenticationFailed);
+        };
+
+        let header_bytes = &envelope[..header_end];
+        let kem_ct = &envelope[fixed_header_len()..header_end];
+        let aead_ct = &envelope[header_end..];
+        let bound_aad = build_bound_aad_pub(header_bytes, aad);
+
+        let limit = self.max_attempts_per_algorithm.min(candidates.len());
+        for (idx, key) in candidates.iter().take(limit).enumerate() {
+            if let Ok(pt) = decrypt_with_key(
+                policy,
+                key,
+                aead_alg,
+                header_bytes,
+                kem_ct,
+                aead_ct,
+                &bound_aad,
+            ) {
+                return Ok((
+                    pt,
+                    OpenOutcome {
+                        kem,
+                        aead: aead_alg,
+                        key_index: idx,
+                        attempts: idx + 1,
+                    },
+                ));
+            }
+        }
+        Err(Error::AuthenticationFailed)
+    }
+}
+
+impl Zeroize for KemKeyring {
+    fn zeroize(&mut self) {
+        for keys in self.buckets.values_mut() {
+            for key in keys.iter_mut() {
+                key.zeroize();
+            }
+        }
+    }
+}
+
+impl Drop for KemKeyring {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for KemKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KemKeyring")
+            .field("total_keys", &self.total_keys)
+            .field("algorithm_buckets", &self.buckets.len())
+            .field(
+                "max_attempts_per_algorithm",
+                &self.max_attempts_per_algorithm,
+            )
+            .finish()
+    }
+}
+
+/// Indexed collection of [`AgileVerifyingKey`]s for zero-downtime signature verification and migration.
+///
+/// Keys are partitioned by [`SignatureAlgorithm`] wire ID.
+#[derive(Clone)]
+pub struct SignatureKeyring {
+    buckets: BTreeMap<u16, Vec<AgileVerifyingKey>>,
+    total_keys: usize,
+    max_attempts_per_algorithm: usize,
+}
+
+impl Default for SignatureKeyring {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignatureKeyring {
+    /// Creates an empty keyring with [`DEFAULT_MAX_KEYRING_ATTEMPTS`] per algorithm.
+    pub fn new() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            total_keys: 0,
+            max_attempts_per_algorithm: DEFAULT_MAX_KEYRING_ATTEMPTS,
+        }
+    }
+
+    /// Sets the maximum number of candidate keys tried per `verify` call for the signature's algorithm.
+    #[must_use]
+    pub fn with_max_attempts_per_algorithm(mut self, max_attempts: usize) -> Self {
+        self.max_attempts_per_algorithm = max_attempts;
+        self
+    }
+
+    /// Returns the configured per-algorithm attempt budget.
+    #[inline]
+    pub const fn max_attempts_per_algorithm(&self) -> usize {
+        self.max_attempts_per_algorithm
+    }
+
+    /// Returns the total number of keys across all algorithms.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.total_keys
+    }
+
+    /// Returns `true` if no keys are registered.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_keys == 0
+    }
+
+    /// Returns the number of registered keys for `algorithm`.
+    pub fn len_for(&self, algorithm: SignatureAlgorithm) -> usize {
+        self.buckets.get(&algorithm.wire_id()).map_or(0, Vec::len)
+    }
+
+    /// Inserts an already-validated [`AgileVerifyingKey`] and returns its 0-based slot index
+    /// within its algorithm bucket.
+    pub fn add_key(&mut self, key: AgileVerifyingKey) -> usize {
+        let bucket = self.buckets.entry(key.algorithm().wire_id()).or_default();
+        let slot = bucket.len();
+        bucket.push(key);
+        self.total_keys += 1;
+        slot
+    }
+
+    /// Parses and inserts a `QAVK` wire-encoded verifying key under `policy`.
+    ///
+    /// Unknown algorithm wire IDs fail with [`Error::UnsupportedAlgorithm`].
+    pub fn add_wire_bytes(
+        &mut self,
+        policy: SecurityPolicy,
+        bytes: &[u8],
+    ) -> Result<KeyringInsertOutcome<SignatureAlgorithm>> {
+        let key = AgileVerifyingKey::from_wire_bytes(policy, bytes)?;
+        let algorithm = key.algorithm();
+        let slot = self.add_key(key);
+        Ok(KeyringInsertOutcome::Inserted { algorithm, slot })
+    }
+
+    /// Parses and inserts a `QAVK` wire-encoded verifying key under `policy`, skipping
+    /// structurally valid frames (`QAVK`, v1, exact declared payload length) that declare an
+    /// unknown algorithm wire ID.
+    ///
+    /// Malformed or truncated frames, unsupported versions, and invalid known-algorithm keys still
+    /// return errors.
+    pub fn add_wire_bytes_ignoring_unknown(
+        &mut self,
+        policy: SecurityPolicy,
+        bytes: &[u8],
+    ) -> Result<KeyringInsertOutcome<SignatureAlgorithm>> {
+        match inspect_verifying_wire_frame(bytes)? {
+            Ok((alg, raw)) => {
+                let key = AgileVerifyingKey::from_raw(policy, alg, raw)?;
+                let slot = self.add_key(key);
+                Ok(KeyringInsertOutcome::Inserted {
+                    algorithm: alg,
+                    slot,
+                })
+            }
+            Err(wire_id) => Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id }),
+        }
+    }
+
+    /// Verifies `sig` over `msg` and `ctx` under `policy`, returning the verified algorithm.
+    pub fn verify(
+        &self,
+        policy: SecurityPolicy,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &AgileSignature,
+    ) -> Result<SignatureAlgorithm> {
+        self.verify_with_metadata(policy, msg, ctx, sig)
+            .map(|outcome| outcome.algorithm())
+    }
+
+    /// Verifies `sig` over `msg` and `ctx` under `policy`, returning [`VerifyOutcome`].
+    pub fn verify_with_metadata(
+        &self,
+        policy: SecurityPolicy,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &AgileSignature,
+    ) -> Result<VerifyOutcome> {
+        let sig_alg = sig.algorithm();
+        policy.validate_signature(sig_alg)?;
+        let max_ctx = max_ctx_len();
+        if ctx.len() > max_ctx {
+            return Err(Error::ContextTooLong {
+                max: max_ctx,
+                actual: ctx.len(),
+            });
+        }
+
+        let Some(candidates) = self.buckets.get(&sig_alg.wire_id()) else {
+            return Err(Error::InvalidSignature);
+        };
+
+        let limit = self.max_attempts_per_algorithm.min(candidates.len());
+        for (idx, vk) in candidates.iter().take(limit).enumerate() {
+            if vk.verify(policy, msg, ctx, sig).is_ok() {
+                return Ok(VerifyOutcome {
+                    algorithm: sig_alg,
+                    key_index: idx,
+                    attempts: idx + 1,
+                });
+            }
+        }
+        Err(Error::InvalidSignature)
+    }
+}
+
+impl fmt::Debug for SignatureKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignatureKeyring")
+            .field("total_keys", &self.total_keys)
+            .field("algorithm_buckets", &self.buckets.len())
+            .field(
+                "max_attempts_per_algorithm",
+                &self.max_attempts_per_algorithm,
+            )
+            .finish()
+    }
+}
+
+#[cfg(all(test, feature = "os-rng"))]
+mod tests {
+    use super::*;
+    use crate::agility::AgileKeyPair;
+    use crate::envelope::Envelope;
+    use crate::signature_agility::AgileSigningKeyPair;
+
+    #[test]
+    fn kem_keyring_handles_unknown_frames_indexing_and_attempt_budget() {
+        let old_kp = AgileKeyPair::generate(SecurityPolicy::Permissive, KemAlgorithm::MlKem768)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let xw1 = AgileKeyPair::generate(SecurityPolicy::HybridRequired, KemAlgorithm::XWing)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let xw2 = AgileKeyPair::generate(SecurityPolicy::HybridRequired, KemAlgorithm::XWing)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let env = Envelope::seal(
+            SecurityPolicy::HybridRequired,
+            &xw2.public,
+            AeadAlgorithm::Aes256Gcm,
+            b"secret-payload",
+            b"aad",
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        let mut ring = KemKeyring::new().with_max_attempts_per_algorithm(2);
+
+        // Unknown algorithm frame (e.g. future HQC wire ID 0x0901) is skipped cleanly.
+        let mut unknown_frame = Vec::from(&b"QASK\x01\x09\x01"[..]);
+        unknown_frame.extend_from_slice(&[0x42; 40]);
+        assert_eq!(
+            ring.add_wire_bytes(SecurityPolicy::Permissive, &unknown_frame),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(SecurityPolicy::Permissive, &unknown_frame),
+            Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id: 0x0901 })
+        );
+
+        // Empty-payload unknown frame or bad magic/version is still rejected.
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(SecurityPolicy::Permissive, b"QASK\x01\x09\x01"),
+            Err(Error::InvalidDecapsulationKey)
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(
+                SecurityPolicy::Permissive,
+                b"QASK\x02\x09\x01\x00"
+            ),
+            Err(Error::UnsupportedVersion)
+        );
+
+        let mut old_wire = old_kp.secret.expose_wire_bytes();
+        let mut xw1_wire = xw1.secret.expose_wire_bytes();
+        let mut xw2_wire = xw2.secret.expose_wire_bytes();
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(SecurityPolicy::Permissive, &old_wire),
+            Ok(KeyringInsertOutcome::Inserted {
+                algorithm: KemAlgorithm::MlKem768,
+                slot: 0
+            })
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(SecurityPolicy::Permissive, &xw1_wire),
+            Ok(KeyringInsertOutcome::Inserted {
+                algorithm: KemAlgorithm::XWing,
+                slot: 0
+            })
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(SecurityPolicy::Permissive, &xw2_wire),
+            Ok(KeyringInsertOutcome::Inserted {
+                algorithm: KemAlgorithm::XWing,
+                slot: 1
+            })
+        );
+        old_wire.zeroize();
+        xw1_wire.zeroize();
+        xw2_wire.zeroize();
+
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.len_for(KemAlgorithm::MlKem768), 1);
+        assert_eq!(ring.len_for(KemAlgorithm::XWing), 2);
+
+        let (pt, meta) = ring
+            .open_with_metadata(SecurityPolicy::HybridRequired, &env, b"aad")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(pt, b"secret-payload");
+        assert_eq!(meta.kem(), KemAlgorithm::XWing);
+        assert_eq!(meta.aead(), AeadAlgorithm::Aes256Gcm);
+        assert_eq!(meta.key_index(), 1);
+        assert_eq!(meta.attempts(), 2);
+
+        // Tightening attempt budget to 1 stops before slot 1.
+        let tight = ring.with_max_attempts_per_algorithm(1);
+        assert_eq!(
+            tight.open(SecurityPolicy::HybridRequired, &env, b"aad"),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn signature_keyring_handles_unknown_frames_indexing_and_attempt_budget() {
+        let ml = AgileSigningKeyPair::generate(
+            SecurityPolicy::CryptrecCategory3Plus,
+            SignatureAlgorithm::MlDsa65,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let hyb1 = AgileSigningKeyPair::generate(
+            SecurityPolicy::HybridRequired,
+            SignatureAlgorithm::MlDsa65Ed25519,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let hyb2 = AgileSigningKeyPair::generate(
+            SecurityPolicy::HybridRequired,
+            SignatureAlgorithm::MlDsa65Ed25519,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        let sig = hyb2
+            .signing
+            .sign(SecurityPolicy::HybridRequired, b"release", b"ctx")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let mut ring = SignatureKeyring::new().with_max_attempts_per_algorithm(2);
+
+        // Structurally valid unknown-algorithm QAVK frame (declared_len == payload.len()).
+        let mut unknown = Vec::from(&b"QAVK\x01\x06\x01"[..]);
+        unknown.extend_from_slice(&16u32.to_be_bytes());
+        unknown.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(
+            ring.add_wire_bytes(SecurityPolicy::Permissive, &unknown),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(SecurityPolicy::Permissive, &unknown),
+            Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id: 0x0601 })
+        );
+
+        // Truncated unknown-algorithm frame MUST still fail with InvalidLength!
+        assert!(matches!(
+            ring.add_wire_bytes_ignoring_unknown(
+                SecurityPolicy::Permissive,
+                &unknown[..unknown.len() - 1]
+            ),
+            Err(Error::InvalidLength { .. })
+        ));
+
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(
+                SecurityPolicy::Permissive,
+                &ml.verifying.to_wire_bytes()
+            ),
+            Ok(KeyringInsertOutcome::Inserted {
+                algorithm: SignatureAlgorithm::MlDsa65,
+                slot: 0
+            })
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(
+                SecurityPolicy::Permissive,
+                &hyb1.verifying.to_wire_bytes()
+            ),
+            Ok(KeyringInsertOutcome::Inserted {
+                algorithm: SignatureAlgorithm::MlDsa65Ed25519,
+                slot: 0
+            })
+        );
+        assert_eq!(
+            ring.add_wire_bytes_ignoring_unknown(
+                SecurityPolicy::Permissive,
+                &hyb2.verifying.to_wire_bytes()
+            ),
+            Ok(KeyringInsertOutcome::Inserted {
+                algorithm: SignatureAlgorithm::MlDsa65Ed25519,
+                slot: 1
+            })
+        );
+
+        let meta = ring
+            .verify_with_metadata(SecurityPolicy::HybridRequired, b"release", b"ctx", &sig)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(meta.algorithm(), SignatureAlgorithm::MlDsa65Ed25519);
+        assert_eq!(meta.key_index(), 1);
+        assert_eq!(meta.attempts(), 2);
+
+        let tight = ring.with_max_attempts_per_algorithm(1);
+        assert_eq!(
+            tight.verify(SecurityPolicy::HybridRequired, b"release", b"ctx", &sig),
+            Err(Error::InvalidSignature)
+        );
+    }
+}

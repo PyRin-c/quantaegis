@@ -21,8 +21,13 @@ fn archived_envelopes_open_with_v1_recipient() {
     ] {
         let header = Envelope::inspect(bytes).expect("v1 header");
         assert_eq!(
-            (header.kem, header.aead, header.kem_ct_len),
-            (KemAlgorithm::XWing, aead, 1120)
+            (
+                header.version(),
+                header.kem(),
+                header.aead(),
+                header.kem_ct_len()
+            ),
+            (1, KemAlgorithm::XWing, aead, 1120)
         );
         assert_eq!(
             Envelope::open(POLICY, &key, bytes, v1::AAD).as_deref(),
@@ -45,7 +50,7 @@ fn open_tries_next_key_of_same_algorithm() {
     for keys in [&[&new][..], &[]] {
         assert_eq!(
             Envelope::open_with_keyring(POLICY, keys, v1::AES, v1::AAD),
-            Err(Error::InvalidCiphertext)
+            Err(Error::AuthenticationFailed)
         );
     }
 }

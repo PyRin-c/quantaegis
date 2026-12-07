@@ -30,7 +30,7 @@
 [日本語利用ガイド](https://pyrin-c.github.io/quantaegis/ja/) · [English guide](https://pyrin-c.github.io/quantaegis/en/) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html) · [Web 版のビルド手順](docs/README.md)
 
 > [!NOTE]
-> **プレ `1.0.0` 版（`0.1.1`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
+> **プレ `1.0.0` 版（`0.2.0`）— 外部監査未完了。** 第三者による独立した暗号監査はまだ完了していない点に留意してご使用ください。現在の成熟度ステージと、各検証が CI で強制されているか定期／手動実行かの区別は、[SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status) の 1 か所で管理しています。
 
 ## QuantAegis を選ぶ理由
 
@@ -178,7 +178,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Python に返される秘密値（鍵、シード、共有鍵、復号した平文、PEM 文字列）は不変の `bytes` / `str` オブジェクトであり、ライブラリからはゼロ化できません。ネイティブ側は自身のコピーを消去するので、Python 側の秘密オブジェクトはできるだけ短い期間だけ保持してください。
 
 ### WebAssembly（`crates/quantaegis-wasm` + `wasm/`）
-外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（`@quantaegis/wasm@0.1.1` で約 372 KiB / 381,144 B）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
+外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（`0.2.0` で約 474 KiB / 484,897 B。ネイティブ `QAEN` v1 `Envelope`（`AES-256-GCM`・`ChaCha20-Poly1305`）・`AgileKem`・`SecurityPolicy` 搭載）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release
@@ -186,14 +186,24 @@ node --test wasm/test/quantaegis.test.mjs
 ```
 ```js
 import { readFile } from "node:fs/promises";
-import { initQuantAegisWasm } from "./wasm/quantaegis.mjs";
+import { initQuantAegisWasm, SecurityPolicy } from "./wasm/quantaegis.mjs";
 
 const qa = await initQuantAegisWasm(
   await readFile("./target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm"),
 );
-const { ek, dk } = qa.XWing.keygen();
-const { ct, sharedSecret } = qa.XWing.encaps(ek);
-const recovered = qa.XWing.decaps(dk, ct);
+const { publicKey, secretKey } = qa.Envelope.generateKeypair({
+  algorithm: "x-wing",
+  policy: SecurityPolicy.HYBRID_REQUIRED,
+});
+const packet = qa.Envelope.seal(publicKey, "confidential payload", {
+  aad: "order=42",
+  aead: "aes-256-gcm",
+  policy: SecurityPolicy.HYBRID_REQUIRED,
+});
+const plaintext = qa.Envelope.open(secretKey, packet, {
+  aad: "order=42",
+  policy: SecurityPolicy.HYBRID_REQUIRED,
+});
 ```
 
 ### 実行可能なミニ構成デモ（ブラウザ Wasm ⇔ Python FastAPI）

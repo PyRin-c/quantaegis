@@ -30,8 +30,9 @@ use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MuHasher, ml_dsa_44, ml_dsa_6
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{
     AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, AgileSignature, AgileSigningKey,
-    AgileSigningKeyPair, AgileVerifyingKey, Envelope, KemAlgorithm, SecurityPolicy,
-    SignatureAlgorithm, rfc9881, rfc9909, rfc9935,
+    AgileSigningKeyPair, AgileVerifyingKey, DEFAULT_MAX_KEYRING_ATTEMPTS, Envelope, KemAlgorithm,
+    KemKeyring, KeyringInsertOutcome, SecurityPolicy, SignatureAlgorithm, SignatureKeyring,
+    rfc9881, rfc9909, rfc9935,
 };
 use quantaegis_sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
 use quantaegis_slh_dsa::{
@@ -86,7 +87,7 @@ create_exception!(
     quantaegis._native,
     UnsupportedAlgorithmError,
     QuantAegisError,
-    "Raised when an unknown or unsupported algorithm or security policy name is requested."
+    "Raised when an unknown or unsupported algorithm, OID, wire ID, or security policy name is encountered."
 );
 
 /// Operating system CSPRNG adapter implementing [`quantaegis_core::CryptoRng`].
@@ -112,24 +113,30 @@ fn map_qa_err(err: Error) -> PyErr {
         | Error::InvalidVerifyingKey
         | Error::InvalidSigningKey => InvalidKeyError::new_err(err.to_string()),
         Error::InvalidCiphertext => InvalidCiphertextError::new_err(err.to_string()),
+        Error::AuthenticationFailed => DecryptionError::new_err(err.to_string()),
         Error::PolicyViolation => PolicyViolationError::new_err(err.to_string()),
+        Error::UnsupportedAlgorithm => UnsupportedAlgorithmError::new_err(err.to_string()),
         _ => QuantAegisError::new_err(err.to_string()),
     }
 }
 
-/// Maps errors from parsing a caller-supplied key: a wrong-length key raises `InvalidKeyError`.
+/// Maps errors from parsing a caller-supplied key: a wrong-length key or unsupported wire version
+/// raises `InvalidKeyError`; an unknown algorithm wire ID raises `UnsupportedAlgorithmError`.
 fn map_key_err(err: Error) -> PyErr {
     match err {
-        Error::InvalidLength { .. } => InvalidKeyError::new_err(format!("invalid key: {err}")),
+        Error::InvalidLength { .. } | Error::UnsupportedVersion => {
+            InvalidKeyError::new_err(format!("invalid key: {err}"))
+        }
         other => map_qa_err(other),
     }
 }
 
-/// Maps errors from parsing a caller-supplied signature: a wrong-length signature raises
-/// `VerificationError`.
+/// Maps errors from parsing a caller-supplied signature: a wrong-length signature or unsupported
+/// wire version raises `VerificationError`; an unknown algorithm wire ID raises
+/// `UnsupportedAlgorithmError`.
 fn map_signature_err(err: Error) -> PyErr {
     match err {
-        Error::InvalidLength { .. } => {
+        Error::InvalidLength { .. } | Error::UnsupportedVersion => {
             VerificationError::new_err(format!("invalid signature: {err}"))
         }
         other => map_qa_err(other),
@@ -147,13 +154,15 @@ fn map_ciphertext_err(err: Error) -> PyErr {
     }
 }
 
-/// Maps errors from envelope parsing / decryption: a malformed envelope (bad header, wrong
-/// embedded KEM ciphertext length) or failed authentication raises `DecryptionError`.
+/// Maps errors from envelope parsing / decryption: a malformed envelope (bad header, unsupported
+/// version, wrong embedded KEM ciphertext length) or failed authentication raises
+/// `DecryptionError`. An unknown KEM/AEAD wire ID raises `UnsupportedAlgorithmError`.
 fn map_decryption_err(err: Error) -> PyErr {
     match err {
-        Error::InvalidCiphertext | Error::InvalidLength { .. } => {
-            DecryptionError::new_err(err.to_string())
-        }
+        Error::InvalidCiphertext
+        | Error::InvalidLength { .. }
+        | Error::AuthenticationFailed
+        | Error::UnsupportedVersion => DecryptionError::new_err(err.to_string()),
         other => map_qa_err(other),
     }
 }
@@ -161,6 +170,7 @@ fn map_decryption_err(err: Error) -> PyErr {
 fn map_serialization_err(err: Error) -> PyErr {
     match err {
         Error::PolicyViolation => PolicyViolationError::new_err(err.to_string()),
+        Error::UnsupportedAlgorithm => UnsupportedAlgorithmError::new_err(err.to_string()),
         Error::RngFailure => QuantAegisError::new_err(err.to_string()),
         other => SerializationError::new_err(other.to_string()),
     }
@@ -640,15 +650,20 @@ pub struct PyEnvelope;
 #[pymethods]
 impl PyEnvelope {
     /// Generates a self-describing `(public_wire_bytes, secret_wire_bytes)` agile key pair.
+    ///
+    /// When `algorithm` is omitted (`None`), uses the policy's default KEM (`SecurityPolicy::default_kem`).
     #[staticmethod]
-    #[pyo3(signature = (algorithm = "x-wing", policy = "cryptrec_category3_plus"))]
+    #[pyo3(signature = (algorithm = None, policy = "cryptrec_category3_plus"))]
     fn generate_keypair(
         py: Python<'_>,
-        algorithm: &str,
+        algorithm: Option<&str>,
         policy: &str,
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let alg = parse_kem_alg(algorithm)?;
         let pol = parse_policy(policy)?;
+        let alg = match algorithm {
+            Some(name) => parse_kem_alg(name)?,
+            None => pol.default_kem(),
+        };
         let (pk_bytes, sk_bytes) = py
             .detach(|| -> QaResult<_> {
                 let kp = AgileKeyPair::generate(pol, alg)?;
@@ -687,6 +702,9 @@ impl PyEnvelope {
     }
 
     /// Decrypts `envelope` with `secret_key` (agile wire bytes) under `policy`.
+    ///
+    /// Validation order matches `open_with_keyring` and Rust `Envelope::open`: the envelope header
+    /// and its KEM policy compliance are checked before parsing `secret_key`.
     #[staticmethod]
     #[pyo3(signature = (secret_key, envelope, *, aad = None, policy = "cryptrec_category3_plus"))]
     fn open(
@@ -699,6 +717,8 @@ impl PyEnvelope {
         let pol = parse_policy(policy)?;
         let aad = aad.unwrap_or(&[]);
         let pt = py.detach(|| -> PyResult<_> {
+            let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
+            pol.validate_kem(hdr.kem()).map_err(map_qa_err)?;
             let sk = AgileSecretKey::from_wire_bytes(pol, secret_key).map_err(map_key_err)?;
             Envelope::open(pol, &sk, envelope, aad)
                 .map(SecretVec)
@@ -713,17 +733,20 @@ impl PyEnvelope {
     /// algorithm are then parsed and tried, so legacy keys of other (possibly policy-forbidden)
     /// algorithms may stay in the ring during a migration.
     ///
-    /// Every key's 7-byte wire header must be readable (`InvalidKeyError` otherwise); the rest of
-    /// a key of another algorithm is not examined. A key of the envelope's algorithm that fails
-    /// to parse raises `InvalidKeyError` even if another key in the ring would decrypt.
+    /// Every key's 7-byte wire header must be readable (`InvalidKeyError` otherwise); when
+    /// `ignore_unknown_algorithms=True`, structurally valid `QASK` v1 frames carrying an unknown
+    /// algorithm wire ID and non-empty payload are skipped instead of raising
+    /// `UnsupportedAlgorithmError`. For indexed multi-algorithm storage and configurable attempt
+    /// budgets, use `KemKeyring`.
     #[staticmethod]
-    #[pyo3(signature = (secret_keys, envelope, *, aad = None, policy = "cryptrec_category3_plus"))]
+    #[pyo3(signature = (secret_keys, envelope, *, aad = None, policy = "cryptrec_category3_plus", ignore_unknown_algorithms = false))]
     fn open_with_keyring(
         py: Python<'_>,
         secret_keys: Vec<Bound<'_, PyBytes>>,
         envelope: &[u8],
         aad: Option<&[u8]>,
         policy: &str,
+        ignore_unknown_algorithms: bool,
     ) -> PyResult<Py<PyBytes>> {
         // Borrow the key bytes from the Python objects instead of extracting `Vec<Vec<u8>>`:
         // PyO3 would drop such copies unwiped if a later element or argument failed to convert.
@@ -733,13 +756,19 @@ impl PyEnvelope {
         let aad = aad.unwrap_or(&[]);
         let pt = py.detach(|| -> PyResult<_> {
             let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
-            pol.validate_kem(hdr.kem).map_err(map_qa_err)?;
+            pol.validate_kem(hdr.kem()).map_err(map_qa_err)?;
             let mut candidates = Vec::new();
             for &raw in &secret_keys {
                 // Keys of other algorithms are skipped without being parsed or policy-checked.
-                if AgileSecretKey::wire_algorithm(raw).map_err(map_key_err)? == hdr.kem {
-                    candidates
-                        .push(AgileSecretKey::from_wire_bytes(pol, raw).map_err(map_key_err)?);
+                match AgileSecretKey::wire_algorithm(raw) {
+                    Ok(alg) if alg == hdr.kem() => {
+                        candidates
+                            .push(AgileSecretKey::from_wire_bytes(pol, raw).map_err(map_key_err)?);
+                    }
+                    Ok(_) => {}
+                    Err(Error::UnsupportedAlgorithm)
+                        if ignore_unknown_algorithms && raw.len() > 7 => {}
+                    Err(err) => return Err(map_key_err(err)),
                 }
             }
             let refs: Vec<&AgileSecretKey> = candidates.iter().collect();
@@ -755,9 +784,9 @@ impl PyEnvelope {
     fn inspect(envelope: &[u8]) -> PyResult<(String, String, usize)> {
         let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
         Ok((
-            hdr.kem.name().to_string(),
-            hdr.aead.name().to_string(),
-            hdr.kem_ct_len,
+            hdr.kem().name().to_string(),
+            hdr.aead().name().to_string(),
+            hdr.kem_ct_len(),
         ))
     }
 }
@@ -769,15 +798,20 @@ struct PyAgileKem;
 #[pymethods]
 impl PyAgileKem {
     /// Generates a self-describing `(public_wire, secret_wire)` agile KEM keypair.
+    ///
+    /// When `algorithm` is omitted (`None`), uses the policy's default KEM (`SecurityPolicy::default_kem`).
     #[staticmethod]
-    #[pyo3(signature = (algorithm = "x-wing", policy = "cryptrec_category3_plus"))]
+    #[pyo3(signature = (algorithm = None, policy = "cryptrec_category3_plus"))]
     fn generate_keypair(
         py: Python<'_>,
-        algorithm: &str,
+        algorithm: Option<&str>,
         policy: &str,
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let alg = parse_kem_alg(algorithm)?;
         let pol = parse_policy(policy)?;
+        let alg = match algorithm {
+            Some(name) => parse_kem_alg(name)?,
+            None => pol.default_kem(),
+        };
         let (pk_bytes, sk_bytes) = py
             .detach(|| -> QaResult<_> {
                 let kp = AgileKeyPair::generate(pol, alg)?;
@@ -989,15 +1023,21 @@ impl PyAgileSignature {
     }
 
     /// Generates a self-describing `(verifying_key_wire, signing_key_wire)` agile signing keypair.
+    ///
+    /// When `algorithm` is omitted (`None`), selects the policy's default signature scheme
+    /// (`MLDSA65-Ed25519-SHA512` for `hybrid_required`, `ML-DSA-65` otherwise).
     #[staticmethod]
-    #[pyo3(signature = (algorithm = "ml-dsa-65", policy = "cryptrec_category3_plus"))]
+    #[pyo3(signature = (algorithm = None, policy = "cryptrec_category3_plus"))]
     fn generate_keypair(
         py: Python<'_>,
-        algorithm: &str,
+        algorithm: Option<&str>,
         policy: &str,
     ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-        let alg = parse_sig_alg(algorithm)?;
         let pol = parse_policy(policy)?;
+        let alg = match algorithm {
+            Some(name) => parse_sig_alg(name)?,
+            None => pol.default_signature(),
+        };
         let (vk_bytes, sk_bytes) = py
             .detach(|| -> QaResult<_> {
                 let kp = AgileSigningKeyPair::generate(pol, alg)?;
@@ -1054,6 +1094,9 @@ impl PyAgileSignature {
     }
 
     /// Verifies a self-describing agile signature against a single agile verifying key.
+    ///
+    /// Validation order matches `verify_with_keyring` and Rust `AgileVerifyingKey::verify`:
+    /// the signature's algorithm is checked against `policy` before parsing `verifying_key`.
     #[staticmethod]
     #[pyo3(signature = (verifying_key, msg, signature, *, ctx = None, policy = "cryptrec_category3_plus"))]
     fn verify(
@@ -1067,8 +1110,10 @@ impl PyAgileSignature {
         let pol = parse_policy(policy)?;
         let ctx = ctx.unwrap_or(&[]);
         py.detach(|| -> PyResult<()> {
-            let vk = AgileVerifyingKey::from_wire_bytes(pol, verifying_key).map_err(map_key_err)?;
             let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
+            pol.validate_signature(sig.algorithm())
+                .map_err(map_qa_err)?;
+            let vk = AgileVerifyingKey::from_wire_bytes(pol, verifying_key).map_err(map_key_err)?;
             vk.verify(pol, msg, ctx, &sig).map_err(map_qa_err)
         })
     }
@@ -1081,14 +1126,15 @@ impl PyAgileSignature {
     /// algorithms may stay in the ring during a migration.
     ///
     /// Every key's wire frame (11-byte header and declared length) must be well-formed
-    /// (`InvalidKeyError` otherwise); the key material of a key of another algorithm is not
-    /// examined. A key of the signature's algorithm that fails to parse raises `InvalidKeyError`
-    /// even if another key in the ring would verify.
+    /// (`InvalidKeyError` otherwise); when `ignore_unknown_algorithms=True`, structurally valid
+    /// `QAVK` v1 frames carrying an unknown algorithm wire ID are skipped instead of raising
+    /// `UnsupportedAlgorithmError`. For indexed multi-algorithm storage and configurable attempt
+    /// budgets, use `SignatureKeyring`.
     ///
     /// Returns the matched signature algorithm name on success; raises `VerificationError`
     /// or `PolicyViolationError` otherwise, and `QuantAegisError` if `ctx` exceeds 255 bytes.
     #[staticmethod]
-    #[pyo3(signature = (verifying_keys, msg, signature, *, ctx = None, policy = "cryptrec_category3_plus"))]
+    #[pyo3(signature = (verifying_keys, msg, signature, *, ctx = None, policy = "cryptrec_category3_plus", ignore_unknown_algorithms = false))]
     fn verify_with_keyring(
         py: Python<'_>,
         verifying_keys: Vec<Vec<u8>>,
@@ -1096,6 +1142,7 @@ impl PyAgileSignature {
         signature: &[u8],
         ctx: Option<&[u8]>,
         policy: &str,
+        ignore_unknown_algorithms: bool,
     ) -> PyResult<String> {
         let pol = parse_policy(policy)?;
         let ctx = ctx.unwrap_or(&[]);
@@ -1106,9 +1153,15 @@ impl PyAgileSignature {
             let mut candidates = Vec::new();
             for raw in &verifying_keys {
                 // Keys of other algorithms are skipped without being parsed or policy-checked.
-                if AgileVerifyingKey::wire_algorithm(raw).map_err(map_key_err)? == sig_alg {
-                    candidates
-                        .push(AgileVerifyingKey::from_wire_bytes(pol, raw).map_err(map_key_err)?);
+                match AgileVerifyingKey::wire_algorithm(raw) {
+                    Ok(alg) if alg == sig_alg => {
+                        candidates.push(
+                            AgileVerifyingKey::from_wire_bytes(pol, raw).map_err(map_key_err)?,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(Error::UnsupportedAlgorithm) if ignore_unknown_algorithms => {}
+                    Err(err) => return Err(map_key_err(err)),
                 }
             }
             let refs: Vec<&AgileVerifyingKey> = candidates.iter().collect();
@@ -1131,6 +1184,276 @@ impl PyAgileSignature {
     fn inspect_signature(signature: &[u8]) -> PyResult<String> {
         let alg = AgileSignature::wire_algorithm(signature).map_err(map_signature_err)?;
         Ok(alg.name().to_string())
+    }
+}
+
+const _: () = assert!(DEFAULT_MAX_KEYRING_ATTEMPTS == 64);
+
+/// Indexed, attempt-bounded keyring of agile KEM secret keys (zeroized on drop).
+#[pyclass(name = "KemKeyring")]
+struct PyKemKeyring {
+    inner: Mutex<KemKeyring>,
+}
+
+#[pymethods]
+impl PyKemKeyring {
+    /// Creates an empty KEM keyring with `max_attempts_per_algorithm` attempt budget.
+    #[new]
+    #[pyo3(signature = (*, max_attempts_per_algorithm = 64))]
+    fn new(max_attempts_per_algorithm: usize) -> Self {
+        Self {
+            inner: Mutex::new(
+                KemKeyring::new().with_max_attempts_per_algorithm(max_attempts_per_algorithm),
+            ),
+        }
+    }
+
+    /// Configured maximum candidate keys tried per algorithm on `open`.
+    #[getter]
+    fn max_attempts_per_algorithm(&self) -> PyResult<usize> {
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.max_attempts_per_algorithm())
+    }
+
+    /// Total number of registered keys across all KEM algorithms.
+    fn __len__(&self) -> PyResult<usize> {
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.len())
+    }
+
+    /// Number of registered keys for `algorithm`.
+    fn len_for(&self, algorithm: &str) -> PyResult<usize> {
+        let alg = parse_kem_alg(algorithm)?;
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.len_for(alg))
+    }
+
+    /// Validates and adds a `QASK` wire-encoded secret key.
+    ///
+    /// Returns the canonical algorithm name if inserted, or `None` if `ignore_unknown_algorithm`
+    /// is `True` and a structurally valid frame declared an unknown algorithm wire ID.
+    #[pyo3(signature = (secret_key, *, policy = "permissive", ignore_unknown_algorithm = false))]
+    fn add_wire_key(
+        &self,
+        py: Python<'_>,
+        secret_key: &[u8],
+        policy: &str,
+        ignore_unknown_algorithm: bool,
+    ) -> PyResult<Option<String>> {
+        let pol = parse_policy(policy)?;
+        py.detach(|| {
+            let mut ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            let outcome = if ignore_unknown_algorithm {
+                ring.add_wire_bytes_ignoring_unknown(pol, secret_key)
+            } else {
+                ring.add_wire_bytes(pol, secret_key)
+            }
+            .map_err(map_key_err)?;
+            Ok(match outcome {
+                KeyringInsertOutcome::Inserted { algorithm, .. } => {
+                    Some(algorithm.name().to_string())
+                }
+                KeyringInsertOutcome::SkippedUnknownAlgorithm { .. } | _ => None,
+            })
+        })
+    }
+
+    /// Decrypts `envelope` under `policy`, trying only indexed keys for the envelope's KEM.
+    #[pyo3(signature = (envelope, *, aad = None, policy = "cryptrec_category3_plus"))]
+    fn open(
+        &self,
+        py: Python<'_>,
+        envelope: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let aad = aad.unwrap_or(&[]);
+        let pt = py.detach(|| -> PyResult<_> {
+            let ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            ring.open(pol, envelope, aad)
+                .map(SecretVec)
+                .map_err(map_decryption_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
+    }
+
+    /// Decrypts `envelope` and returns `(plaintext, kem_name, aead_name, key_index, attempts)`.
+    #[pyo3(signature = (envelope, *, aad = None, policy = "cryptrec_category3_plus"))]
+    fn open_with_metadata(
+        &self,
+        py: Python<'_>,
+        envelope: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<(Py<PyBytes>, String, String, usize, usize)> {
+        let pol = parse_policy(policy)?;
+        let aad = aad.unwrap_or(&[]);
+        let (pt, meta) = py.detach(|| -> PyResult<_> {
+            let ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            let (pt, meta) = ring
+                .open_with_metadata(pol, envelope, aad)
+                .map_err(map_decryption_err)?;
+            Ok((SecretVec(pt), meta))
+        })?;
+        Ok((
+            copy_to_py_bytes(py, &pt)?.unbind(),
+            meta.kem().name().to_string(),
+            meta.aead().name().to_string(),
+            meta.key_index(),
+            meta.attempts(),
+        ))
+    }
+}
+
+/// Indexed, attempt-bounded keyring of agile signature verifying keys.
+#[pyclass(name = "SignatureKeyring")]
+struct PySignatureKeyring {
+    inner: Mutex<SignatureKeyring>,
+}
+
+#[pymethods]
+impl PySignatureKeyring {
+    /// Creates an empty signature keyring with `max_attempts_per_algorithm` attempt budget.
+    #[new]
+    #[pyo3(signature = (*, max_attempts_per_algorithm = 64))]
+    fn new(max_attempts_per_algorithm: usize) -> Self {
+        Self {
+            inner: Mutex::new(
+                SignatureKeyring::new().with_max_attempts_per_algorithm(max_attempts_per_algorithm),
+            ),
+        }
+    }
+
+    /// Configured maximum candidate keys tried per algorithm on `verify`.
+    #[getter]
+    fn max_attempts_per_algorithm(&self) -> PyResult<usize> {
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.max_attempts_per_algorithm())
+    }
+
+    /// Total number of registered keys across all signature algorithms.
+    fn __len__(&self) -> PyResult<usize> {
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.len())
+    }
+
+    /// Number of registered keys for `algorithm`.
+    fn len_for(&self, algorithm: &str) -> PyResult<usize> {
+        let alg = parse_sig_alg(algorithm)?;
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.len_for(alg))
+    }
+
+    /// Validates and adds a `QAVK` wire-encoded verifying key.
+    ///
+    /// Returns the canonical algorithm name if inserted, or `None` if `ignore_unknown_algorithm`
+    /// is `True` and a structurally valid frame declared an unknown algorithm wire ID.
+    #[pyo3(signature = (verifying_key, *, policy = "permissive", ignore_unknown_algorithm = false))]
+    fn add_wire_key(
+        &self,
+        py: Python<'_>,
+        verifying_key: &[u8],
+        policy: &str,
+        ignore_unknown_algorithm: bool,
+    ) -> PyResult<Option<String>> {
+        let pol = parse_policy(policy)?;
+        py.detach(|| {
+            let mut ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            let outcome = if ignore_unknown_algorithm {
+                ring.add_wire_bytes_ignoring_unknown(pol, verifying_key)
+            } else {
+                ring.add_wire_bytes(pol, verifying_key)
+            }
+            .map_err(map_key_err)?;
+            Ok(match outcome {
+                KeyringInsertOutcome::Inserted { algorithm, .. } => {
+                    Some(algorithm.name().to_string())
+                }
+                KeyringInsertOutcome::SkippedUnknownAlgorithm { .. } | _ => None,
+            })
+        })
+    }
+
+    /// Verifies `signature` over `msg` and `ctx` under `policy`, returning the algorithm name.
+    #[pyo3(signature = (msg, signature, *, ctx = None, policy = "cryptrec_category3_plus"))]
+    fn verify(
+        &self,
+        py: Python<'_>,
+        msg: &[u8],
+        signature: &[u8],
+        ctx: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<String> {
+        let pol = parse_policy(policy)?;
+        let ctx = ctx.unwrap_or(&[]);
+        let alg = py.detach(|| -> PyResult<_> {
+            let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
+            let ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            ring.verify(pol, msg, ctx, &sig).map_err(map_qa_err)
+        })?;
+        Ok(alg.name().to_string())
+    }
+
+    /// Verifies `signature` and returns `(algorithm_name, key_index, attempts)`.
+    #[pyo3(signature = (msg, signature, *, ctx = None, policy = "cryptrec_category3_plus"))]
+    fn verify_with_metadata(
+        &self,
+        py: Python<'_>,
+        msg: &[u8],
+        signature: &[u8],
+        ctx: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<(String, usize, usize)> {
+        let pol = parse_policy(policy)?;
+        let ctx = ctx.unwrap_or(&[]);
+        let meta = py.detach(|| -> PyResult<_> {
+            let sig = AgileSignature::from_wire_bytes(signature).map_err(map_signature_err)?;
+            let ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            ring.verify_with_metadata(pol, msg, ctx, &sig)
+                .map_err(map_qa_err)
+        })?;
+        Ok((
+            meta.algorithm().name().to_string(),
+            meta.key_index(),
+            meta.attempts(),
+        ))
     }
 }
 
@@ -2095,6 +2418,8 @@ fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Envelope", py.get_type::<PyEnvelope>())?;
     m.add("AgileKem", py.get_type::<PyAgileKem>())?;
     m.add("AgileSignature", py.get_type::<PyAgileSignature>())?;
+    m.add("KemKeyring", py.get_type::<PyKemKeyring>())?;
+    m.add("SignatureKeyring", py.get_type::<PySignatureKeyring>())?;
     // FIPS 202
     m.add_function(wrap_pyfunction!(sha3_256, m)?)?;
     m.add_function(wrap_pyfunction!(sha3_512, m)?)?;

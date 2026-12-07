@@ -2,10 +2,11 @@
 
 use core::fmt;
 
-use quantaegis_core::{Error, Kem, Result, SharedSecret, Zeroize};
+use quantaegis_core::{CryptoRng, Error, Kem, Result, SharedSecret, Zeroize};
 use quantaegis_hybrid::{XWing, xwing};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
 
+#[cfg(feature = "os-rng")]
 use crate::OsRng;
 use crate::algorithm::KemAlgorithm;
 use crate::policy::SecurityPolicy;
@@ -79,37 +80,53 @@ impl AgilePublicKey {
     }
 
     /// Deserializes a self-describing public key and enforces `policy` + spec key checks.
+    ///
+    /// Returns [`Error::UnsupportedVersion`] for unknown wire versions and
+    /// [`Error::UnsupportedAlgorithm`] for unknown algorithm wire IDs.
     pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 7 || &bytes[0..4] != PUBLIC_WIRE_MAGIC || bytes[4] != WIRE_VERSION {
+        if bytes.len() < 7 || &bytes[0..4] != PUBLIC_WIRE_MAGIC {
             return Err(Error::InvalidEncapsulationKey);
         }
+        if bytes[4] != WIRE_VERSION {
+            return Err(Error::UnsupportedVersion);
+        }
         let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
-        let alg = KemAlgorithm::from_wire_id(alg_id).map_err(|_| Error::InvalidEncapsulationKey)?;
+        let alg = KemAlgorithm::from_wire_id(alg_id)?;
         Self::from_raw(policy, alg, &bytes[7..])
     }
 
-    /// Encapsulates a fresh `(kem_ciphertext, shared_secret)` using the OS CSPRNG.
-    pub fn encaps(&self, policy: SecurityPolicy) -> Result<(Vec<u8>, SharedSecret)> {
+    /// Encapsulates a fresh `(kem_ciphertext, shared_secret)` using caller-supplied `rng`.
+    pub fn encaps_with_rng<R: CryptoRng>(
+        &self,
+        policy: SecurityPolicy,
+        rng: &mut R,
+    ) -> Result<(Vec<u8>, SharedSecret)> {
         policy.validate_kem(self.algorithm)?;
-        let mut rng = OsRng;
         match &self.inner {
             PublicInner::MlKem512(ek) => {
-                let (ct, ss) = MlKem512::encaps(ek, &mut rng)?;
+                let (ct, ss) = MlKem512::encaps(ek, rng)?;
                 Ok((ct.as_bytes().to_vec(), ss))
             }
             PublicInner::MlKem768(ek) => {
-                let (ct, ss) = MlKem768::encaps(ek, &mut rng)?;
+                let (ct, ss) = MlKem768::encaps(ek, rng)?;
                 Ok((ct.as_bytes().to_vec(), ss))
             }
             PublicInner::MlKem1024(ek) => {
-                let (ct, ss) = MlKem1024::encaps(ek, &mut rng)?;
+                let (ct, ss) = MlKem1024::encaps(ek, rng)?;
                 Ok((ct.as_bytes().to_vec(), ss))
             }
             PublicInner::XWing(ek) => {
-                let (ct, ss) = XWing::encaps(ek, &mut rng)?;
+                let (ct, ss) = XWing::encaps(ek, rng)?;
                 Ok((ct.as_bytes().to_vec(), ss))
             }
         }
+    }
+
+    /// Encapsulates a fresh `(kem_ciphertext, shared_secret)` using the OS CSPRNG.
+    #[cfg(feature = "os-rng")]
+    pub fn encaps(&self, policy: SecurityPolicy) -> Result<(Vec<u8>, SharedSecret)> {
+        let mut rng = OsRng;
+        self.encaps_with_rng(policy, &mut rng)
     }
 }
 
@@ -194,14 +211,43 @@ impl AgileSecretKey {
     /// with [`AgileSecretKey::from_wire_bytes`] under the active policy, so that unrelated legacy
     /// keys in the ring never trigger a policy violation.
     ///
-    /// Returns [`Error::InvalidDecapsulationKey`] if the wire header is malformed or declares an
-    /// unknown algorithm (the same checks performed by [`AgileSecretKey::from_wire_bytes`]).
+    /// Returns [`Error::InvalidDecapsulationKey`] if the wire header is truncated or has the wrong
+    /// magic, [`Error::UnsupportedVersion`] for unknown wire versions, and
+    /// [`Error::UnsupportedAlgorithm`] for unknown algorithm wire IDs.
     pub fn wire_algorithm(bytes: &[u8]) -> Result<KemAlgorithm> {
-        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC || bytes[4] != WIRE_VERSION {
+        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC {
             return Err(Error::InvalidDecapsulationKey);
         }
+        if bytes[4] != WIRE_VERSION {
+            return Err(Error::UnsupportedVersion);
+        }
         let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
-        KemAlgorithm::from_wire_id(alg_id).map_err(|_| Error::InvalidDecapsulationKey)
+        KemAlgorithm::from_wire_id(alg_id)
+    }
+
+    /// Parses the 7-byte `QASK` wire header, distinguishing structurally plausible unknown
+    /// algorithm wire IDs (`Ok(Err(wire_id))`) from malformed headers and unsupported versions.
+    pub(crate) fn inspect_wire_header(
+        bytes: &[u8],
+    ) -> Result<core::result::Result<KemAlgorithm, u16>> {
+        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC {
+            return Err(Error::InvalidDecapsulationKey);
+        }
+        if bytes[4] != WIRE_VERSION {
+            return Err(Error::UnsupportedVersion);
+        }
+        let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
+        match KemAlgorithm::from_wire_id(alg_id) {
+            Ok(alg) => Ok(Ok(alg)),
+            Err(Error::UnsupportedAlgorithm) => {
+                // Unknown-algorithm key frames must still carry a non-empty key payload.
+                if bytes.len() == 7 {
+                    return Err(Error::InvalidDecapsulationKey);
+                }
+                Ok(Err(alg_id))
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Deserializes a self-describing secret key and enforces `policy` + spec key checks.
@@ -265,34 +311,37 @@ pub struct AgileKeyPair {
 }
 
 impl AgileKeyPair {
-    /// Generates a fresh key pair for `algorithm` under `policy` using the OS CSPRNG.
-    pub fn generate(policy: SecurityPolicy, algorithm: KemAlgorithm) -> Result<Self> {
+    /// Generates a fresh key pair for `algorithm` under `policy` using caller-supplied `rng`.
+    pub fn generate_with_rng<R: CryptoRng>(
+        policy: SecurityPolicy,
+        algorithm: KemAlgorithm,
+        rng: &mut R,
+    ) -> Result<Self> {
         policy.validate_kem(algorithm)?;
-        let mut rng = OsRng;
         let (pub_inner, sec_inner) = match algorithm {
             KemAlgorithm::MlKem512 => {
-                let (ek, dk) = MlKem512::keygen(&mut rng)?;
+                let (ek, dk) = MlKem512::keygen(rng)?;
                 (
                     PublicInner::MlKem512(Box::new(ek)),
                     SecretInner::MlKem512(Box::new(dk)),
                 )
             }
             KemAlgorithm::MlKem768 => {
-                let (ek, dk) = MlKem768::keygen(&mut rng)?;
+                let (ek, dk) = MlKem768::keygen(rng)?;
                 (
                     PublicInner::MlKem768(Box::new(ek)),
                     SecretInner::MlKem768(Box::new(dk)),
                 )
             }
             KemAlgorithm::MlKem1024 => {
-                let (ek, dk) = MlKem1024::keygen(&mut rng)?;
+                let (ek, dk) = MlKem1024::keygen(rng)?;
                 (
                     PublicInner::MlKem1024(Box::new(ek)),
                     SecretInner::MlKem1024(Box::new(dk)),
                 )
             }
             KemAlgorithm::XWing => {
-                let (ek, dk) = XWing::keygen(&mut rng)?;
+                let (ek, dk) = XWing::keygen(rng)?;
                 (PublicInner::XWing(Box::new(ek)), SecretInner::XWing(dk))
             }
         };
@@ -308,9 +357,16 @@ impl AgileKeyPair {
             },
         })
     }
+
+    /// Generates a fresh key pair for `algorithm` under `policy` using the OS CSPRNG.
+    #[cfg(feature = "os-rng")]
+    pub fn generate(policy: SecurityPolicy, algorithm: KemAlgorithm) -> Result<Self> {
+        let mut rng = OsRng;
+        Self::generate_with_rng(policy, algorithm, &mut rng)
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "os-rng"))]
 mod tests {
     use super::*;
 
@@ -342,14 +398,21 @@ mod tests {
             AgileSecretKey::wire_algorithm(&bad_magic),
             Err(Error::InvalidDecapsulationKey)
         );
+        let mut bad_ver = wire.clone();
+        bad_ver[4] = 0x02;
+        assert_eq!(
+            AgileSecretKey::wire_algorithm(&bad_ver),
+            Err(Error::UnsupportedVersion)
+        );
         let mut bad_alg = wire.clone();
         bad_alg[5] = 0xFF;
         assert_eq!(
             AgileSecretKey::wire_algorithm(&bad_alg),
-            Err(Error::InvalidDecapsulationKey)
+            Err(Error::UnsupportedAlgorithm)
         );
 
         bad_magic.zeroize();
+        bad_ver.zeroize();
         bad_alg.zeroize();
         wire.zeroize();
     }
