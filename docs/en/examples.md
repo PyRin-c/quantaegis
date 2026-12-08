@@ -5,6 +5,7 @@ QuantAegis includes runnable examples under the repository's `examples/` directo
 | Use case | Stack | Example |
 | --- | --- | --- |
 | Bridge existing X.509 PKI (CA / CSR / leaf verification) with QuantAegis ML-DSA-65 application signatures | Python + OpenSSL 3.5 LTS (`default` provider) | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md) |
+| Issue and strictly verify RFC 9964 pure `ML-DSA-65` backchannel JWTs with 3-stage key rotation and a BFF 4 KB cookie boundary | Python (`quantaegis` + stdlib; optional Node `>= 24.6` interop peer) | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.md) |
 | Verify signed release manifests (`MLDSA65-Ed25519-SHA512` + `SHA3-256`) and run `X-Wing` hybrid key exchange across C11 and Python | C11 (`quantaegis-ffi` archive) + Python (`quantaegis`) | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.md) |
 | End-to-end browser-to-backend PQC encryption (`QAEN` v1), composite signatures, and live `SecurityPolicy` cutover | Browser `@quantaegis/wasm` + Python FastAPI | [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/web-wasm-fastapi/README.md) |
 | Migrate RSA-protected stored records to X-Wing | Python (`cryptography` + `quantaegis`) | [Migrate from classical cryptography](legacy-migration.md) |
@@ -22,6 +23,18 @@ Use [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tre
 - **Out of scope**: Public CA / WebPKI / browser trust, TLS handshakes, SAN/EKU/hostname checks, revocation (CRL/OCSP), RFC 9935 ML-KEM certificates, RFC 9909 SLH-DSA certificates, RFC 10073 composite certificates, and FIPS 140-3 certification.
 
 Read the full walkthrough and setup commands in the [English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md) ([日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md)).
+
+## RFC 9964 Pure `ML-DSA-65` Backchannel JWT & Key Rotation (`examples/pqc-jwt-backchannel/`)
+
+Use [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) when internal services exchange pure `ML-DSA-65` JWTs conforming strictly to RFC 9964 §§3–6 (`alg: "ML-DSA-65"`, `kty: "AKP"`, 1,952-byte `pub`, 32-byte seed `priv`, empty `ctx = b""`, 3,309-byte raw signature, and RFC 7638 / RFC 9964 §6 `{"alg","kty","pub"}` JWK thumbprints) while keeping browser cookies safely below the RFC 6265 4,096-byte boundary.
+
+- **Two-layer verification split**: Layer 1 (`verify_jws_compact`) verifies raw ASCII `protected64.payload64` wire bytes verbatim against RFC 9964 Appendix A.1 Figure 4 (including 1-byte tamper rejection). Layer 2 (`BackchannelJwtVerifier`) intentionally rejects Figure 4 and enforces explicit `typ: "quantaegis-backchannel+jwt"`, duplicate JSON key & `NaN`/`Infinity` rejection, `b64`/`crit`/`jku`/`jwk`/`x5u` rejection, pre-lookup string validation of `(iss, kid)` into a fixed local trust table resolving a single unique key, and post-signature `iss`–`sub`/`aud`/`exp`/`iat` checks (documenting that `SecurityPolicy.HYBRID_REQUIRED` rejects pure `ML-DSA-65`).
+- **3-stage zero-downtime key rotation**: Pre-distributes `k2` alongside `k1`, switches signing to `k2` while accepting both, and retires `k1` so unexpired `k1` tokens fail with `UnknownKeyError` (`unknown_or_retired_kid`) — distinct from `TokenExpiredError` (`token_expired`).
+- **BFF 4 KB cookie boundary & same-fixture sizing**: Never sends `ML-DSA-65` JWTs (4,766 B compact / 4,821 B `Set-Cookie` value on a 6-claim fixture, exceeding 4,096 B) to browsers; instead emits a 32-byte CSPRNG opaque `__Host-session` cookie (43-char ID, 98 B field value, 110 B `Set-Cookie:` line excluding CRLF) and mints short-lived backchannel JWTs only server-to-server.
+- **Conditional independent peer**: Includes a bidirectional Node.js `>= 24.6` `node:crypto` ML-DSA-65 AKP JWK + JWS/JWT interop test (auto-skipped on Node 22 CI runners).
+- **Out of scope**: Offline software licensing, composite/custom JOSE algorithms, remote JWKS fetching, OAuth 2.0/OIDC flows, stateless `jti` replay protection (requires server-side consumed-`jti` state), and FIPS 140-3 certification.
+
+Read the full walkthrough and test details in the [English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.md) ([日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.ja.md)).
 
 ## C11 <-> Python FFI quickstart (`examples/c11-ffi-quickstart/`)
 

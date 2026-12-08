@@ -5,6 +5,7 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 | やりたいこと（ユースケース） | 構成 | サンプル |
 | --- | --- | --- |
 | 既存の X.509 PKI（CA / CSR / leaf 証明書検証）と QuantAegis の ML-DSA-65 アプリ署名を連携する | Python + OpenSSL 3.5 LTS（`default` provider） | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md) |
+| RFC 9964 純 `ML-DSA-65` バックチャネル JWT の厳格検証・3 段階無停止鍵ローテ・BFF 4 KB Cookie 境界を試す | Python（`quantaegis` + 標準ライブラリ、任意で Node `>= 24.6` 相互運用） | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.ja.md) |
 | C11 バイナリと Python 間でリリース manifest 検証（`MLDSA65-Ed25519-SHA512`＋`SHA3-256`）と `X-Wing` 鍵交換を行う | C11（`quantaegis-ffi` アーカイブ）+ Python（`quantaegis`） | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md) |
 | ブラウザ WebAssembly と Python FastAPI 間で `QAEN` v1 暗号化・複合署名・`SecurityPolicy` 切替を試す | ブラウザ `@quantaegis/wasm` + Python FastAPI | [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/web-wasm-fastapi/README.ja.md) |
 | RSA などで保護した保存データを X-Wing へ段階移行する | Python（`cryptography` + `quantaegis`） | [従来の暗号からポスト量子暗号へ移行する](legacy-migration.md) |
@@ -22,6 +23,18 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 - **対象外**: 公開 CA 信頼・ブラウザ / WebPKI 受理、TLS ハンドシェイク・ホスト名 / SAN / EKU 検証・失効確認（CRL / OCSP）、RFC 9935 ML-KEM 証明書、RFC 9909 SLH-DSA 証明書、RFC 10073 複合証明書、FIPS 140-3 認証。
 
 詳しい手順と設計境界は [日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md)（[English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md)）を参照してください。
+
+## RFC 9964 純 `ML-DSA-65` バックチャネル JWT・無停止鍵ローテ（`examples/pqc-jwt-backchannel/`）
+
+RFC 9964 §§3–6 に厳密準拠した純 `ML-DSA-65`（`alg: "ML-DSA-65"`、`kty: "AKP"`、1,952 B `pub`、32 B シード `priv`、空 `ctx = b""`、3,309 B 署名、RFC 7638 / RFC 9964 §6 `{"alg","kty","pub"}` サムプリント）によるサービス間 JWT と、BFF の 4 KB Cookie 境界設計を確認する場合は [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) を参照してください。
+
+- **2 層検証分離**: 層 1（`verify_jws_compact`）は生の ASCII `protected64.payload64` を再シリアライズせずに RFC 9964 Appendix A.1 Figure 4 の署名検証・1 バイト改変拒否を確認します。層 2（`BackchannelJwtVerifier`）は Figure 4 を意図どおり拒否し、`typ: "quantaegis-backchannel+jwt"`・重複 JSON キーおよび `NaN`/`Infinity` 拒否・`b64`/`crit`/`jku`/`jwk`/`x5u` 拒否・辞書参照前の `(iss, kid)` 文字列型検査・固定ローカル信頼表からの 1 鍵解決・署名検証成功後の `iss`–`sub`/`aud`/`exp`/`iat` 検証を強制します（`SecurityPolicy.HYBRID_REQUIRED` は純 `ML-DSA-65` を拒否する点も明記）。
+- **3 段階無停止鍵ローテーション**: 新公開鍵事前配布 → 新鍵署名切替 → 旧鍵撤去の 3 段階を検証し、撤去済み鍵のトークンが有効期限内でも期限切れ（`TokenExpiredError`）とは異なる `UnknownKeyError`（`unknown_or_retired_kid`）で拒否されることを確認します。
+- **BFF 4 KB Cookie 境界とサイズ比較**: 短い 6 クレームでも 4,766 B（Cookie 値 4,821 B で 4,096 B 超過）になる `ML-DSA-65` JWT はブラウザへ流さず、ブラウザには 32 B 乱数の不透明 `__Host-session` Cookie（値 98 B・`Set-Cookie:` 行 110 B・CRLF 除外）のみを返却します。
+- **条件付き独立相互運用**: Node.js `>= 24.6` 環境では `node:crypto` との双方向 `ML-DSA-65` AKP JWK / JWS / JWT 相互運用テストを自動実行します（CI の Node 22 環境では自動スキップ）。
+- **対象外**: オフラインライセンス配布、複合／独自 JOSE アルゴリズム、リモート JWKS 取得、OAuth 2.0 / OIDC フロー、状態管理なしの `jti` リプレイ防止（消費済み `jti` 管理が別途必要）、FIPS 140-3 認証。
+
+詳しい手順と検証内容は [日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.ja.md)（[English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.md)）を参照してください。
 
 ## C11 ⇔ Python FFI クイックスタート（`examples/c11-ffi-quickstart/`）
 

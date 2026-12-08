@@ -209,6 +209,7 @@ const plaintext = qa.Envelope.open(secretKey, packet, {
 ### 実行可能なサンプル
 ユースケース別の一覧は [ユースケース別サンプル一覧ガイド](https://pyrin-c.github.io/quantaegis/ja/examples.html) を参照してください。各サンプルの詳細は以下から直接確認できます。
 - **OpenSSL 3.5+ ML-DSA-65 X.509 PKI 連携**: [`examples/openssl-x509-interop/`](examples/openssl-x509-interop/README.ja.md) — Python と OpenSSL 3.5 LTS（`default` provider）によるローカル CA 構築、CSR 署名検証、CSR 拡張コピー禁止での leaf 証明書発行、厳格チェーン検証、RFC 9881 SPKI 抽出、および用途別 `ctx` 付き QuantAegis アプリ署名検証（負例自動テスト付き）。
+- **RFC 9964 純 ML-DSA-65 バックチャネル JWT・無停止鍵ローテ**: [`examples/pqc-jwt-backchannel/`](examples/pqc-jwt-backchannel/README.ja.md) — 追加依存ゼロの Python サンプル。RFC 9964 Appendix A.1 Figure 4 の JWS 検証、厳格 RFC 8725 バックチャネル JWT 検証器（`typ: "quantaegis-backchannel+jwt"`・重複キー / `b64` / `crit` / `jwk` 拒否・固定ローカル信頼表）、3 段階無停止鍵ローテーション、BFF 4 KB 不透明 `__Host-session` Cookie 境界のサイズ比較、および条件付き Node.js `>= 24.6` 相互運用を収録。
 - **C11 ⇔ Python FFI クイックスタート**: [`examples/c11-ffi-quickstart/`](examples/c11-ffi-quickstart/README.ja.md) — 外部 C 依存ゼロで配布済み `quantaegis-ffi` アーカイブにリンクし、オフライン 5 段階 `MLDSA65-Ed25519-SHA512` 固定バイナリ manifest（`QAMG` v1）＋`SHA3-256` 実ファイル検証と `X-Wing` ハイブリッド鍵交換を Linux / macOS / Windows で確認するテンプレート。
 - **ブラウザ Wasm ⇔ Python FastAPI ミニ構成デモ**: [`examples/web-wasm-fastapi/`](examples/web-wasm-fastapi/README.ja.md) — バンドラ不要のブラウザ `@quantaegis/wasm` ⇔ Python FastAPI（`quantaegis`）連携デモ（`X-Wing` / `ML-KEM-768` の `QAEN` v1 エンベロープ、長さプレフィックス付き `MLDSA65-Ed25519-SHA512` 署名、`SecurityPolicy` の無停止切替、独立 WASM インスタンスの指定 32 B パターン検査）。
 

@@ -71,6 +71,7 @@ updates:
       - "/docs/examples"
       - "/examples/c11-ffi-quickstart"
       - "/examples/openssl-x509-interop"
+      - "/examples/pqc-jwt-backchannel"
     schedule:
       interval: "weekly"
       day: "monday"
