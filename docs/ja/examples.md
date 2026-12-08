@@ -28,9 +28,9 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 
 RFC 9964 §§3–6 に厳密準拠した純 `ML-DSA-65`（`alg: "ML-DSA-65"`、`kty: "AKP"`、1,952 B `pub`、32 B シード `priv`、空 `ctx = b""`、3,309 B 署名、RFC 7638 / RFC 9964 §6 `{"alg","kty","pub"}` サムプリント）によるサービス間 JWT と、BFF の 4 KB Cookie 境界設計を確認する場合は [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) を参照してください。
 
-- **2 層検証分離**: 層 1（`verify_jws_compact`）は生の ASCII `protected64.payload64` を再シリアライズせずに RFC 9964 Appendix A.1 Figure 4 の署名検証・1 バイト改変拒否を確認します。層 2（`BackchannelJwtVerifier`）は Figure 4 を意図どおり拒否し、`typ: "quantaegis-backchannel+jwt"`・重複 JSON キーおよび `NaN`/`Infinity` 拒否・`b64`/`crit`/`jku`/`jwk`/`x5u` 拒否・辞書参照前の `(iss, kid)` 文字列型検査・固定ローカル信頼表からの 1 鍵解決・署名検証成功後の `iss`–`sub`/`aud`/`exp`/`iat` 検証を強制します（`SecurityPolicy.HYBRID_REQUIRED` は純 `ML-DSA-65` を拒否する点も明記）。
-- **3 段階無停止鍵ローテーション**: 新公開鍵事前配布 → 新鍵署名切替 → 旧鍵撤去の 3 段階を検証し、撤去済み鍵のトークンが有効期限内でも期限切れ（`TokenExpiredError`）とは異なる `UnknownKeyError`（`unknown_or_retired_kid`）で拒否されることを確認します。
-- **BFF 4 KB Cookie 境界とサイズ比較**: 短い 6 クレームでも 4,766 B（Cookie 値 4,821 B で 4,096 B 超過）になる `ML-DSA-65` JWT はブラウザへ流さず、ブラウザには 32 B 乱数の不透明 `__Host-session` Cookie（値 98 B・`Set-Cookie:` 行 110 B・CRLF 除外）のみを返却します。
+- **2 層検証分離**: 層 1（`verify_jws_compact`）は生の ASCII `protected64.payload64` を再シリアライズせずに RFC 9964 Appendix A.1 Figure 4 の署名検証・1 バイト改変拒否を確認します。層 2（`BackchannelJwtVerifier`）は Figure 4 を意図どおり拒否し、`typ: "quantaegis-backchannel+jwt"`・重複 JSON キーおよび `NaN`/`Infinity`/非有限数値（`1e400`）拒否・`b64`/`crit`/`jku`/`jwk`/`x5u` 拒否・辞書参照前の `(iss, kid)` 文字列型検査・固定ローカル信頼表からの 1 鍵解決・直接検証と `AgileSignature` 両経路での `SecurityPolicy` 一貫強制（`HYBRID_REQUIRED` で純 `ML-DSA-65` 拒否）・署名検証成功後の `iss`–`sub`/`aud`/`exp`/`iat`/`nbf`（`nbf: null` 拒否）検証を強制します。
+- **3 段階無停止鍵ローテーション**: 新公開鍵事前配布 → 新鍵署名切替 → `max_lifetime + clock_skew + cache_ttl` 待機後の旧鍵撤去の 3 段階を検証し、同一時刻 `t_retire` において撤去前は `TokenExpiredError`（`token_expired`）、撤去後は同一旧トークンが `UnknownKeyError`（`unknown_or_retired_kid`）で拒否され、新鍵トークンが受理されることを確認します。
+- **BFF 4 KB Cookie 境界とサイズ比較**: 短い 6 クレームでも 4,766 B（Cookie 値 4,821 B で RFC 6265 §6.1 の 4,096 B 最低互換性目安・Chromium 等の `name + value` 上限を超過）になる `ML-DSA-65` JWT はブラウザへ流さず、ブラウザには 32 B 乱数の不透明 `__Host-session` Cookie（値 98 B・`Set-Cookie:` 行 110 B・CRLF 除外）のみを返却します。
 - **条件付き独立相互運用**: Node.js `>= 24.6` 環境では `node:crypto` との双方向 `ML-DSA-65` AKP JWK / JWS / JWT 相互運用テストを自動実行します（CI の Node 22 環境では自動スキップ）。
 - **対象外**: オフラインライセンス配布、複合／独自 JOSE アルゴリズム、リモート JWKS 取得、OAuth 2.0 / OIDC フロー、状態管理なしの `jti` リプレイ防止（消費済み `jti` 管理が別途必要）、FIPS 140-3 認証。
 

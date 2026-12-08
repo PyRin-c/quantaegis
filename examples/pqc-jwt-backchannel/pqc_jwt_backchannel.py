@@ -54,6 +54,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -263,11 +264,21 @@ def parse_strict_json_object(
             code="invalid_json_constant",
         )
 
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise error_cls(
+                f"Non-finite JSON number {token!r} is forbidden in {label}",
+                code="invalid_json_number",
+            )
+        return value
+
     try:
         parsed: Any = json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
         )
     except PqcJwtError:
         raise
@@ -544,11 +555,11 @@ def verify_pure_mldsa65_single_key(
 ) -> None:
     """Verify a raw pure ML-DSA-65 signature (empty ``ctx = b""``) against ONE key.
 
-    When ``use_agile_keyring=True``, wraps only the single resolved key via
-    ``AgileSignature.verifying_from_raw`` / ``signature_from_raw`` and calls
-    ``AgileSignature.verify_with_keyring([vk], ..., policy=policy)``.
-    Note: ``SecurityPolicy.HYBRID_REQUIRED`` raises ``PolicyViolationError``
-    for pure ML-DSA-65 because RFC 9964 pure ML-DSA-65 is not a hybrid scheme.
+    Enforces ``policy`` consistently on BOTH verification paths (direct
+    ``MlDsa65.verify`` and single-key ``AgileSignature.verify_with_keyring``).
+    In particular, ``SecurityPolicy.HYBRID_REQUIRED`` raises
+    ``PolicyViolationError`` on both paths because RFC 9964 pure ML-DSA-65 is
+    not a hybrid scheme.
     """
     if len(public_key) != MlDsa65.PK_LEN:
         raise SignatureVerificationError(
@@ -561,8 +572,12 @@ def verify_pure_mldsa65_single_key(
             code="invalid_signature_length",
         )
 
+    # Enforce QuantAegis SecurityPolicy consistently across both direct and
+    # AgileSignature verification paths (raises PolicyViolationError under
+    # SecurityPolicy.HYBRID_REQUIRED).
+    vk_wire = AgileSignature.verifying_from_raw("ml-dsa-65", public_key, policy=policy)
+
     if use_agile_keyring:
-        vk_wire = AgileSignature.verifying_from_raw("ml-dsa-65", public_key, policy=policy)
         sig_wire = AgileSignature.signature_from_raw("ml-dsa-65", signature, policy=policy)
         try:
             AgileSignature.verify_with_keyring(
@@ -655,7 +670,9 @@ def sign_jws_compact(
             code="unsupported_alg",
         )
     _reject_forbidden_headers(header)
-    header_json = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    header_json = json.dumps(
+        header, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
     protected64 = b64url_encode(header_json)
     payload64 = b64url_encode(payload)
     signing_input = f"{protected64}.{payload64}".encode("ascii")
@@ -918,7 +935,9 @@ def issue_backchannel_jwt(
         "typ": BACKCHANNEL_JWT_TYP,
         "kid": keypair.kid,
     }
-    payload_bytes = json.dumps(claims, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_bytes = json.dumps(
+        claims, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
     return sign_jws_compact(keypair.sk, payload_bytes, header=header)
 
 
@@ -1082,9 +1101,12 @@ class BackchannelJwtVerifier:
         if not _is_strict_int(exp):
             raise ClaimValidationError("Claim 'exp' must be an int", code="invalid_exp_type")
 
-        nbf = claims.get("nbf")
-        if nbf is not None and not _is_strict_int(nbf):
-            raise ClaimValidationError("Claim 'nbf' must be an int", code="invalid_nbf_type")
+        nbf: int | None = None
+        if "nbf" in claims:
+            raw_nbf = claims["nbf"]
+            if not _is_strict_int(raw_nbf):
+                raise ClaimValidationError("Claim 'nbf' must be an int", code="invalid_nbf_type")
+            nbf = raw_nbf
 
         if exp <= iat:
             raise ClaimValidationError("Claim 'exp' must be greater than 'iat'", code="invalid_lifetime")
@@ -1205,7 +1227,7 @@ def assert_browser_cookie_safe(set_cookie_value: str) -> None:
     raw_len = len(set_cookie_value.encode("ascii"))
     if raw_len > RFC6265_COOKIE_LIMIT_BYTES:
         raise CookieBoundaryError(
-            f"Set-Cookie field value ({raw_len} B) exceeds RFC 6265 4,096-byte boundary",
+            f"Set-Cookie field value ({raw_len} B) exceeds RFC 6265 §6.1 4,096-byte baseline",
             code="cookie_exceeds_4kb",
         )
     first_pair = set_cookie_value.split(";", 1)[0]
@@ -1465,24 +1487,44 @@ def main() -> int:
     print(f"[Stage 1    ] Pre-distributed k2 ({k2.kid[:16]}...); k1 token still accepted")
 
     # Stage 2: switch issuer signing key to k2 while k1 remains trusted for in-flight tokens
+    t_cutover = t0 + 30
     bff.signing_key = k2
     tok_v2 = bff.mint_backchannel_jwt_for_cookie(
-        cookie.session_id, target_audience=audience, now=t0 + 30, ttl_seconds=120
+        cookie.session_id, target_audience=audience, now=t_cutover, ttl_seconds=120
     )
-    verifier.verify(tok_v1, now=t0 + 40)
-    verifier.verify(tok_v2, now=t0 + 40)
+    verifier.verify(tok_v1, now=t_cutover + 10)
+    verifier.verify(tok_v2, now=t_cutover + 10)
     print("[Stage 2    ] Cut over signing to k2; both in-flight k1 and new k2 tokens accepted")
 
-    # Stage 3: retire k1 -> still-unexpired k1 token rejected as unknown_or_retired_kid
-    trust.remove_public_key(issuer, k1.kid)
-    verifier.verify(tok_v2, now=t0 + 50)
+    # Stage 3: wait max_lifetime + clock_skew + cache_ttl before retiring k1
+    cache_ttl_seconds = 60
+    t_retire = (
+        t_cutover
+        + verifier.max_lifetime_seconds
+        + verifier.clock_skew_seconds
+        + cache_ttl_seconds
+    )
+    tok_v2_fresh = bff.mint_backchannel_jwt_for_cookie(
+        cookie.session_id, target_audience=audience, now=t_retire - 10, ttl_seconds=120
+    )
     try:
-        verifier.verify(tok_v1, now=t0 + 50)
-        raise AssertionError("Retired k1 token must be rejected")
+        verifier.verify(tok_v1, now=t_retire)
+        raise AssertionError("Old k1 token must be expired before retirement")
+    except TokenExpiredError as exc:
+        print(
+            f"[Stage 3a   ] At t_retire (before retiring k1): old k1 token rejected as "
+            f"{type(exc).__name__} ({exc.code})"
+        )
+
+    trust.remove_public_key(issuer, k1.kid)
+    verifier.verify(tok_v2_fresh, now=t_retire)
+    try:
+        verifier.verify(tok_v1, now=t_retire)
+        raise AssertionError("Retired k1 token must be rejected as unknown_or_retired_kid")
     except UnknownKeyError as exc:
         print(
-            f"[Stage 3    ] Retired k1 rejected (while still unexpired): "
-            f"{type(exc).__name__} ({exc.code})"
+            f"[Stage 3b   ] At same t_retire (after retiring k1): identical old k1 token rejected as "
+            f"{type(exc).__name__} ({exc.code}); fresh k2 token accepted"
         )
 
     # 3. Same-fixture ASCII byte length comparison

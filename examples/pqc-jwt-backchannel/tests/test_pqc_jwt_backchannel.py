@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 from typing import Any
@@ -231,7 +232,7 @@ class TestLayer2StrictBackchannelJwt(unittest.TestCase):
         verified_agile = agile_verifier.verify(token, now=self.now + 10)
         self.assertEqual(verified_agile.jti, verified.jti)
 
-    def test_hybrid_required_policy_rejects_pure_mldsa65(self) -> None:
+    def test_hybrid_required_policy_rejects_pure_mldsa65_on_both_paths(self) -> None:
         token = mod.issue_backchannel_jwt(
             self.kp_a1,
             issuer=self.issuer_a,
@@ -240,14 +241,25 @@ class TestLayer2StrictBackchannelJwt(unittest.TestCase):
             now=self.now,
             ttl_seconds=120,
         )
-        hybrid_verifier = mod.BackchannelJwtVerifier(
-            self.trust,
-            expected_audience=self.audience,
-            use_agile_keyring=True,
-            policy=SecurityPolicy.HYBRID_REQUIRED,
-        )
-        with self.assertRaises(PolicyViolationError):
-            hybrid_verifier.verify(token, now=self.now + 10)
+        for use_agile in (False, True):
+            with self.subTest(layer="jwt", use_agile_keyring=use_agile):
+                hybrid_verifier = mod.BackchannelJwtVerifier(
+                    self.trust,
+                    expected_audience=self.audience,
+                    use_agile_keyring=use_agile,
+                    policy=SecurityPolicy.HYBRID_REQUIRED,
+                )
+                with self.assertRaises(PolicyViolationError):
+                    hybrid_verifier.verify(token, now=self.now + 10)
+
+            with self.subTest(layer="jws", use_agile_keyring=use_agile):
+                with self.assertRaises(PolicyViolationError):
+                    mod.verify_jws_compact(
+                        token,
+                        self.kp_a1.public_jwk(),
+                        use_agile_keyring=use_agile,
+                        policy=SecurityPolicy.HYBRID_REQUIRED,
+                    )
 
     def test_same_kid_different_issuer_isolation(self) -> None:
         # Both issuer_a and issuer_b have kid="shared-kid-01" with DIFFERENT keys.
@@ -566,6 +578,93 @@ class TestLayer2StrictBackchannelJwt(unittest.TestCase):
             self.verifier.verify(oversized, now=self.now)
         self.assertEqual(ctx.exception.code, "oversized_input")
 
+    def test_nbf_null_and_nonfinite_json_numbers_rejected(self) -> None:
+        good_hdr = json.dumps(
+            {
+                "alg": mod.ALG_ML_DSA_65,
+                "typ": mod.BACKCHANNEL_JWT_TYP,
+                "kid": self.kp_a1.kid,
+            }
+        ).encode("utf-8")
+
+        # Signed JWT with explicit nbf: null must be rejected (unlike omitted nbf).
+        nbf_null_claims = json.dumps(
+            {
+                "iss": self.issuer_a,
+                "sub": "svc-checkout",
+                "aud": self.audience,
+                "iat": self.now,
+                "exp": self.now + 120,
+                "nbf": None,
+                "jti": "jti-nbf-null",
+            }
+        ).encode("utf-8")
+        tok_nbf_null = _craft_raw_jwt(self.kp_a1.sk, good_hdr, nbf_null_claims)
+        with self.assertRaises(mod.ClaimValidationError) as nbf_ctx:
+            self.verifier.verify(tok_nbf_null, now=self.now)
+        self.assertEqual(nbf_ctx.exception.code, "invalid_nbf_type")
+
+        # Non-finite JSON numbers (e.g. 1e400 -> inf, -1e400 -> -inf) rejected in claims, header, and JWK.
+        for bad_num in ("1e400", "-1e400", "1e309"):
+            with self.subTest(bad_claims_num=bad_num):
+                raw_claims = (
+                    f'{{"iss":"{self.issuer_a}","sub":"svc-checkout","aud":"{self.audience}",'
+                    f'"iat":{self.now},"exp":{self.now + 120},"jti":"j-inf","weight":{bad_num}}}'
+                ).encode("utf-8")
+                tok_inf = _craft_raw_jwt(self.kp_a1.sk, good_hdr, raw_claims)
+                with self.assertRaises(mod.MalformedTokenError) as num_ctx:
+                    self.verifier.verify(tok_inf, now=self.now)
+                self.assertEqual(num_ctx.exception.code, "invalid_json_number")
+
+            with self.subTest(bad_hdr_num=bad_num):
+                raw_hdr = (
+                    f'{{"alg":"ML-DSA-65","typ":"quantaegis-backchannel+jwt",'
+                    f'"kid":"{self.kp_a1.kid}","x":{bad_num}}}'
+                ).encode("utf-8")
+                raw_claims_ok = json.dumps(
+                    {
+                        "iss": self.issuer_a,
+                        "sub": "svc-checkout",
+                        "aud": self.audience,
+                        "iat": self.now,
+                        "exp": self.now + 120,
+                        "jti": "j-ok",
+                    }
+                ).encode("utf-8")
+                tok_hdr_inf = _craft_raw_jwt(self.kp_a1.sk, raw_hdr, raw_claims_ok)
+                with self.assertRaises(mod.MalformedTokenError) as hdr_num_ctx:
+                    self.verifier.verify(tok_hdr_inf, now=self.now)
+                self.assertEqual(hdr_num_ctx.exception.code, "invalid_json_number")
+
+        # Non-finite JSON number in JWK JSON rejected
+        pub_b64 = mod.b64url_encode(self.kp_a1.pk)
+        jwk_inf = (
+            f'{{"kty":"AKP","alg":"ML-DSA-65","pub":"{pub_b64}",'
+            f'"kid":"{self.kp_a1.kid}","ver":1e400}}'
+        )
+        with self.assertRaises(mod.MalformedJwkError) as jwk_num_ctx:
+            mod.parse_public_jwk(jwk_inf)
+        self.assertEqual(jwk_num_ctx.exception.code, "invalid_json_number")
+
+        # Issuance side rejects non-finite floats (allow_nan=False)
+        for bad_float in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(issue_float=bad_float):
+                with self.assertRaises(ValueError):
+                    mod.issue_backchannel_jwt(
+                        self.kp_a1,
+                        issuer=self.issuer_a,
+                        subject="svc-checkout",
+                        audience=self.audience,
+                        now=self.now,
+                        extra_claims={"score": bad_float},
+                    )
+                with self.assertRaises(ValueError):
+                    mod.sign_jws_compact(
+                        self.kp_a1.sk,
+                        b"payload",
+                        header={"alg": mod.ALG_ML_DSA_65, "x": bad_float},
+                    )
+
     def test_three_stage_zero_downtime_key_rotation(self) -> None:
         k1 = mod.generate_ml_dsa_65_keypair()
         k2 = mod.generate_ml_dsa_65_keypair()
@@ -595,35 +694,67 @@ class TestLayer2StrictBackchannelJwt(unittest.TestCase):
         self.assertEqual(set(trust.active_kids(issuer)), {k1.kid, k2.kid})
         self.assertEqual(verifier.verify(tok_k1, now=self.now + 10).kid, k1.kid)
 
-        # Stage 2: switch issuer signing to k2; both in-flight k1 and new k2 accepted
-        tok_k2 = mod.issue_backchannel_jwt(
+        # Stage 2: cut over issuer signing to k2 at t_cutover; both in-flight k1 and new k2 accepted
+        t_cutover = self.now + 20
+        tok_k2_cutover = mod.issue_backchannel_jwt(
             k2,
             issuer=issuer,
             subject="svc-api",
             audience=self.audience,
-            now=self.now + 20,
+            now=t_cutover,
             ttl_seconds=120,
         )
-        self.assertEqual(verifier.verify(tok_k1, now=self.now + 30).kid, k1.kid)
-        self.assertEqual(verifier.verify(tok_k2, now=self.now + 30).kid, k2.kid)
+        self.assertEqual(verifier.verify(tok_k1, now=t_cutover + 10).kid, k1.kid)
+        self.assertEqual(verifier.verify(tok_k2_cutover, now=t_cutover + 10).kid, k2.kid)
 
-        # Stage 3: retire k1 from trust table.
-        # Verify at t = now + 40 (strictly BEFORE tok_k1.exp = now + 120) so tok_k1
-        # is NOT expired -> rejected specifically as UnknownKeyError, NOT TokenExpiredError!
+        # Stage 3: after full wait window (max_lifetime + clock_skew + cache_ttl) from t_cutover,
+        # demonstrate at the EXACT SAME timestamp t_retire:
+        #   1) Before retiring k1: old k1 token fails as TokenExpiredError ("token_expired")
+        #   2) After retiring k1: identical old k1 token fails as UnknownKeyError
+        #      ("unknown_or_retired_kid") — distinct from expiration
+        #   3) Fresh k2 token issued near t_retire is accepted cleanly
+        cache_ttl_seconds = 60
+        t_retire = (
+            t_cutover
+            + verifier.max_lifetime_seconds
+            + verifier.clock_skew_seconds
+            + cache_ttl_seconds
+        )
+        tok_k2_fresh = mod.issue_backchannel_jwt(
+            k2,
+            issuer=issuer,
+            subject="svc-api",
+            audience=self.audience,
+            now=t_retire - 10,
+            ttl_seconds=120,
+        )
+
+        # (1) Before removing k1 at t_retire -> TokenExpiredError ("token_expired")
+        with self.assertRaises(mod.TokenExpiredError) as before_retire_ctx:
+            verifier.verify(tok_k1, now=t_retire)
+        self.assertEqual(before_retire_ctx.exception.code, "token_expired")
+
+        # (2) Remove k1, then verify the IDENTICAL tok_k1 at the EXACT SAME t_retire
+        #     -> UnknownKeyError ("unknown_or_retired_kid")
         trust.remove_public_key(issuer, k1.kid)
         self.assertEqual(trust.active_kids(issuer), (k2.kid,))
-        self.assertEqual(verifier.verify(tok_k2, now=self.now + 40).kid, k2.kid)
+        with self.assertRaises(mod.UnknownKeyError) as after_retire_ctx:
+            verifier.verify(tok_k1, now=t_retire)
+        self.assertEqual(after_retire_ctx.exception.code, "unknown_or_retired_kid")
+        self.assertNotIsInstance(after_retire_ctx.exception, mod.TokenExpiredError)
+        self.assertNotEqual(before_retire_ctx.exception.code, after_retire_ctx.exception.code)
 
-        with self.assertRaises(mod.UnknownKeyError) as retired_ctx:
-            verifier.verify(tok_k1, now=self.now + 40)
-        self.assertEqual(retired_ctx.exception.code, "unknown_or_retired_kid")
-        self.assertNotIsInstance(retired_ctx.exception, mod.TokenExpiredError)
+        # (3) Fresh k2 token verifies cleanly at t_retire
+        self.assertEqual(verifier.verify(tok_k2_fresh, now=t_retire).kid, k2.kid)
 
-        # Contrast with an expired k2 token -> TokenExpiredError ("token_expired")
-        with self.assertRaises(mod.TokenExpiredError) as expired_ctx:
-            verifier.verify(tok_k2, now=self.now + 20 + 120 + 30)
-        self.assertEqual(expired_ctx.exception.code, "token_expired")
-        self.assertNotEqual(retired_ctx.exception.code, expired_ctx.exception.code)
+    def test_requirements_txt_hashes_are_valid_64_hex_sha256(self) -> None:
+        req_path = EXAMPLE_DIR / "requirements.txt"
+        content = req_path.read_text(encoding="utf-8")
+        hashes = re.findall(r"--hash=sha256:([0-9a-fA-F]+)", content)
+        self.assertEqual(len(hashes), 30)
+        for digest in hashes:
+            self.assertEqual(len(digest), 64, f"Invalid SHA-256 hex length: {digest}")
+            self.assertEqual(digest, digest.lower())
 
 
 class TestBffBoundaryAndSizes(unittest.TestCase):

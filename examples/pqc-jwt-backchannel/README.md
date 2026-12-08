@@ -23,22 +23,24 @@ A zero-extra-dependency Python (`quantaegis` + standard library) example demonst
 - Enforces RFC 8725 §3 & RFC 7797 hardening rules:
   - Compact 3-segment ASCII token within a strict size cap (`12,288` B default) checked **before** decoding or parsing.
   - Strict unpadded Base64url decoding verified by exact canonical re-encoding match (rejects `=`, non-Base64url chars, trailing newlines, and non-canonical trailing bits).
-  - Strict UTF-8 JSON object parsing rejecting **duplicate JSON members** (at any nesting depth in headers, claims, and JWKs) and **non-standard JSON constants** (`NaN`, `Infinity`, `-Infinity`).
+  - Strict UTF-8 JSON object parsing rejecting **duplicate JSON members** (at any nesting depth in headers, claims, and JWKs), **non-standard JSON constants** (`NaN`, `Infinity`, `-Infinity`), and **non-finite JSON numbers** such as `1e400` (which Python's `float()` overflows to `inf`); issuance also enforces `allow_nan=False`.
   - Explicit typing fixed to `typ == "quantaegis-backchannel+jwt"` (RFC 8725 §3.11) and `alg == "ML-DSA-65"`.
   - Unconditionally rejects `b64` (RFC 7797), `crit`, and in-token key references (`jku`, `jwk`, `x5u`, `x5c`, `x5t`, `x5t#S256`).
   - Checks that `kid` and `iss` are **strictly non-empty `str` objects before any dictionary lookup** (preventing unhashable-type errors or type confusion).
   - Uses `(iss, kid)` solely as an index into a **fixed local trust table** (`LocalTrustTable`), enforces 3-way `alg` equality (header == JWK == local policy == `"ML-DSA-65"`), and verifies against **that single unique key** (`MlDsa65.verify`, or `AgileSignature.verifying_from_raw` / `signature_from_raw` + single-key `AgileSignature.verify_with_keyring([vk], ...)`).
-    - **Policy note**: `SecurityPolicy.HYBRID_REQUIRED` rejects pure `ML-DSA-65` with `PolicyViolationError` because pure ML-DSA-65 is not a hybrid scheme; use `SecurityPolicy.CRYPTREC_CATEGORY3_PLUS` (the default) when calling `AgileSignature` with pure ML-DSA-65.
-  - Validates `iss`–`sub` authorization, expected `aud`, `jti`, strict integer `iat`/`exp`/`nbf` (rejecting `bool`), clock skew, and maximum lifetime **strictly after** cryptographic signature verification succeeds.
+    - **Policy note**: `SecurityPolicy.HYBRID_REQUIRED` rejects pure `ML-DSA-65` with `PolicyViolationError` consistently on **both** verification paths (direct `MlDsa65.verify` and `AgileSignature.verify_with_keyring`) because pure ML-DSA-65 is not a hybrid scheme; use `SecurityPolicy.CRYPTREC_CATEGORY3_PLUS` (the default) for pure RFC 9964 ML-DSA-65.
+  - Validates `iss`–`sub` authorization, expected `aud`, `jti`, strict integer `iat`/`exp`/`nbf` (rejecting `bool` and explicit `nbf: null`), clock skew, and maximum lifetime **strictly after** cryptographic signature verification succeeds.
 
 ### 3. Three-Stage Zero-Downtime Key Rotation
 1. **Stage 1 (Pre-distribution)**: Add the new public AKP JWK (`k2`) to `LocalTrustTable` via `add_public_key()` while the issuer still signs with `k1`.
 2. **Stage 2 (Signing cutover)**: Switch the issuer to sign new backchannel JWTs with `k2` while `k1` remains trusted; both in-flight `k1` tokens and new `k2` tokens verify cleanly.
-3. **Stage 3 (Retirement)**: After `max_lifetime + clock_skew + cache_ttl`, remove `k1` via `remove_public_key()`. Any remaining `k1` token — even if still unexpired — is rejected with `UnknownKeyError` (`code="unknown_or_retired_kid"`), distinctly separated from `TokenExpiredError` (`code="token_expired"`).
+3. **Stage 3 (Retirement after full wait window)**: After `max_lifetime + clock_skew + cache_ttl` has elapsed from cutover (`t_retire`), at that **same timestamp**:
+   - **Before removing `k1`**: old `k1` tokens are rejected as `TokenExpiredError` (`code="token_expired"`), confirming all legitimate in-flight `k1` tokens have already expired.
+   - **After removing `k1` via `remove_public_key()`**: the **identical** old `k1` token is rejected with `UnknownKeyError` (`code="unknown_or_retired_kid"`), distinctly separated from `TokenExpiredError` (`code="token_expired"`), while fresh `k2` tokens are accepted.
 
 ### 4. BFF 4 KB Browser Cookie Boundary & Same-Fixture ASCII Byte Length Comparison
 
-An RFC 9964 pure `ML-DSA-65` JWT carries a 3,309-byte raw signature (4,412 ASCII characters in Base64url) and **exceeds the RFC 6265 4,096-byte cookie limit** even with only 6 short claims (`iss`, `sub`, `aud`, `iat`, `exp`, `jti`). Therefore:
+An RFC 9964 pure `ML-DSA-65` JWT carries a 3,309-byte raw signature (4,412 ASCII characters in Base64url) and **exceeds the 4,096-byte minimum user-agent interoperability baseline of RFC 6265 §6.1** (also enforced as a `name + value` limit by browsers such as Chromium) even with only 6 short claims (`iss`, `sub`, `aud`, `iat`, `exp`, `jti`). Therefore:
 
 - **ML-DSA-65 JWTs are strictly server-to-server (backchannel) tokens and are never sent to browsers.**
 - **Browsers receive only an opaque 32-byte CSPRNG session ID** (43-character unpadded Base64url) inside:
@@ -50,7 +52,7 @@ An RFC 9964 pure `ML-DSA-65` JWT carries a 3,309-byte raw signature (4,412 ASCII
 
 Measured ASCII byte lengths on the identical 6-claim fixture (`measure_same_fixture_sizes()`):
 
-| Format | Raw Sig (B) | Compact Token / ID (ASCII B) | `Set-Cookie` Field Value (ASCII B) | `Authorization: Bearer ...` Line (ASCII B, excl. CRLF) | Fits 4,096 B Cookie Limit? |
+| Format | Raw Sig (B) | Compact Token / ID (ASCII B) | `Set-Cookie` Field Value (ASCII B) | `Authorization: Bearer ...` Line (ASCII B, excl. CRLF) | Fits 4,096 B Baseline? |
 | :--- | ---: | ---: | ---: | ---: | :---: |
 | Ed25519 JWT (RFC 8037 wire-size ref) | 64 | 434 | 489 | 456 | YES |
 | ML-DSA-44 JWT (`MlDsa44.sign`) | 2,420 | 3,581 | 3,636 | 3,603 | YES (460 B margin) |
@@ -100,8 +102,8 @@ All tests run with Python's standard-library `unittest` (zero extra dependencies
 
 1. **`tests/test_pqc_jwt_backchannel.py`**:
    - RFC 9964 Appendix A.1 Figure 4: Layer 1 JWS PASS + 1-byte tamper rejection (signature, payload, header) + raw non-canonical JSON wire-byte preservation + Layer 2 strict JWT rejection.
-   - Strict JWT security regressions: identical `kid` across two issuers (issuer isolation), non-string `iss`/`kid` rejected before dict lookup, wrong `typ`/`alg`/`aud`/`sub`, signature verification strictly before claim validation, top-level & nested duplicate JSON keys (header, claims, JWK), `NaN`/`Infinity`, `b64`/`crit`/`jwk`/`jku`/`x5u`/`x5c`, padded/non-canonical Base64url, trailing newline, expired tokens, future `iat`, lifetime cap, boolean `iat`/`exp`, oversized input, and `SecurityPolicy.HYBRID_REQUIRED` rejecting pure ML-DSA-65.
-   - 3-stage zero-downtime key rotation confirming retired `k1` fails with `UnknownKeyError` (`unknown_or_retired_kid`) while still unexpired, distinctly separated from `TokenExpiredError` (`token_expired`).
+   - Strict JWT security regressions: identical `kid` across two issuers (issuer isolation), non-string `iss`/`kid` rejected before dict lookup, wrong `typ`/`alg`/`aud`/`sub`, signature verification strictly before claim validation, top-level & nested duplicate JSON keys (header, claims, JWK), `NaN`/`Infinity` and non-finite JSON numbers (`1e400`/`-1e400` on parse and `allow_nan=False` on issuance), `b64`/`crit`/`jwk`/`jku`/`x5u`/`x5c`, padded/non-canonical Base64url, trailing newline, expired tokens, future `iat`, lifetime cap, boolean `iat`/`exp`, explicit `nbf: null`, oversized input, and `SecurityPolicy.HYBRID_REQUIRED` rejecting pure ML-DSA-65 on both direct and `AgileSignature` verification paths.
+   - 3-stage zero-downtime key rotation proving that at the same `t_retire = t_cutover + max_lifetime + clock_skew + cache_ttl` timestamp, the old `k1` token fails as `TokenExpiredError` (`token_expired`) before retirement, the identical token fails as `UnknownKeyError` (`unknown_or_retired_kid`) after retiring `k1`, and fresh `k2` tokens verify cleanly.
    - BFF cookie boundary (`98` B value / `110` B `Set-Cookie:` line, JWT-in-cookie rejection) and same-fixture ASCII byte length comparison.
 2. **`tests/test_node_interop.py` (Conditional Independent Peer: Node.js `>= 24.6`)**:
    - Exercises bidirectional pure `ML-DSA-65` AKP JWK & JWS/JWT interop against Node.js `node:crypto` via [`node_interop_peer.mjs`](node_interop_peer.mjs) (Python -> Node verify + tamper reject, Node -> Python strict JWT verify + tamper reject, and Node verifying RFC 9964 Figure 4).
