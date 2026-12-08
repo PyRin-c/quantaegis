@@ -5,6 +5,7 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 | やりたいこと（ユースケース） | 構成 | サンプル |
 | --- | --- | --- |
 | 既存の X.509 PKI（CA / CSR / leaf 証明書検証）と QuantAegis の ML-DSA-65 アプリ署名を連携する | Python + OpenSSL 3.5 LTS（`default` provider） | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md) |
+| C11 バイナリと Python 間でリリース manifest 検証（`MLDSA65-Ed25519-SHA512`＋`SHA3-256`）と `X-Wing` 鍵交換を行う | C11（`quantaegis-ffi` アーカイブ）+ Python（`quantaegis`） | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md) |
 | ブラウザ WebAssembly と Python FastAPI 間で `QAEN` v1 暗号化・複合署名・`SecurityPolicy` 切替を試す | ブラウザ `@quantaegis/wasm` + Python FastAPI | [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/web-wasm-fastapi/README.ja.md) |
 | RSA などで保護した保存データを X-Wing へ段階移行する | Python（`cryptography` + `quantaegis`） | [従来の暗号からポスト量子暗号へ移行する](legacy-migration.md) |
 | 既存の QuantAegis エンベロープ移行・署名鍵ローテーション・SPKI 公開鍵の取り込みを行う | Python / Rust SDK | [SDK を使う](sdk.md) |
@@ -21,6 +22,17 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 - **対象外**: 公開 CA 信頼・ブラウザ / WebPKI 受理、TLS ハンドシェイク・ホスト名 / SAN / EKU 検証・失効確認（CRL / OCSP）、RFC 9935 ML-KEM 証明書、RFC 9909 SLH-DSA 証明書、RFC 10073 複合証明書、FIPS 140-3 認証。
 
 詳しい手順と設計境界は [日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md)（[English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md)）を参照してください。
+
+## C11 ⇔ Python FFI クイックスタート（`examples/c11-ffi-quickstart/`）
+
+外部 C 依存ゼロで配布済み `quantaegis-ffi` アーカイブ（`quantaegis.h`・共有ライブラリ・Windows インポートライブラリ）にリンクし、Python（`quantaegis`）サービスと署名付き成果物やハイブリッド鍵交換を連携させる場合は、[`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) を参照してください。
+
+- **Flow 1 — オフライン・リリース manifest 検証（`MLDSA65-Ed25519-SHA512`＋`SHA3-256`）**: Python 側が `MlDsa65Ed25519` で固定ビッグエンディアン形式のバイナリ manifest（`QAMG` v1）に署名し、帯域外ピニング用の公開鍵（`--pk-out`）を出力します。C11 側検証器は、検証前の上限付き読み込み、ピン留め公開鍵での複合署名検証、末尾余剰バイト拒否を含む固定形式パース、`product` / `version` の完全一致確認、ワンショット `quantaegis_sha3_256` による実ファイル検証の 5 段階を厳格に実行します。
+- **Flow 2 — ハイブリッド鍵交換（`X-Wing`）**: C11 側で `X-Wing` 鍵対を生成し、Python 側で `XWing.encaps` によるカプセル化、C11 側で `quantaegis_xwing_decaps` によるデカプセル化を実行します。すべての終了経路で `quantaegis_zeroize` による秘密メモリ消去を行い、暗黙拒否（implicit rejection）や不正長の自動テストを含みます。
+- **クロスプラットフォーム CI 検証**: Linux（`x86_64`）・macOS（`arm64`）・Windows（`x64` MSVC）の実配布 C ABI アーカイブとチェックアウト Python wheel を使って自動検証しており、Windows CP932 / Unicode パス処理・POSIX `SIGPIPE` 下でのゼロ化・改ざん／出力パス衝突の負例テストを含みます。
+- **対象外**: 鍵ローテーション、PKI / 証明書チェーン、TLS などのトランスポート認証、大容量ファイルのストリーミングハッシュ、秘密鍵の暗号化保管。
+
+詳しい手順とビルド方法は [日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md)（[English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.md)）を参照してください。
 
 ## ブラウザ WebAssembly ⇔ Python FastAPI デモ（`examples/web-wasm-fastapi/`）
 

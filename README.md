@@ -151,7 +151,7 @@ Builds `quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib`
 ```bash
 cargo build -p quantaegis-ffi --release
 ```
-See [`crates/quantaegis-ffi/examples/smoke.c`](crates/quantaegis-ffi/examples/smoke.c) for a full C11 smoke test covering SHA3-256, ML-KEM-768, X-Wing, ML-DSA-65, Composite `MLDSA65-Ed25519-SHA512`, and SLH-DSA-SHAKE-128f.
+See [`crates/quantaegis-ffi/examples/smoke.c`](crates/quantaegis-ffi/examples/smoke.c) for a single-language C11 smoke test covering SHA3-256, ML-KEM-768, X-Wing, ML-DSA-65, Composite `MLDSA65-Ed25519-SHA512`, and SLH-DSA-SHAKE-128f, and [`examples/c11-ffi-quickstart/`](examples/c11-ffi-quickstart/README.md) for a cross-language C11 <-> Python template built against the packaged `quantaegis-ffi` release archive (offline `MLDSA65-Ed25519-SHA512` manifest + `SHA3-256` payload verification and `X-Wing` hybrid key exchange).
 
 ### Python Package (`quantaegis` via `PyO3` + `maturin`)
 ```bash
@@ -206,6 +206,7 @@ const plaintext = qa.Envelope.open(secretKey, packet, {
 ### Runnable Examples
 See the [Examples by use case](https://pyrin-c.github.io/quantaegis/en/examples.html) guide for a full index, or jump directly to:
 - **OpenSSL 3.5+ ML-DSA-65 X.509 PKI Interop**: [`examples/openssl-x509-interop/`](examples/openssl-x509-interop/README.md) — Python + OpenSSL 3.5 LTS (`default` provider) local CA, CSR verification, leaf issuance without CSR extension copying, strict chain validation, RFC 9881 SPKI extraction, and domain-separated QuantAegis application signing (with automated negative tests).
+- **C11 <-> Python FFI Quickstart**: [`examples/c11-ffi-quickstart/`](examples/c11-ffi-quickstart/README.md) — zero-external-C-dependency template built against the packaged `quantaegis-ffi` release archive covering offline 5-stage `MLDSA65-Ed25519-SHA512` canonical manifest (`QAMG` v1) + `SHA3-256` payload verification and `X-Wing` hybrid key exchange across Linux, macOS, and Windows.
 - **Browser Wasm <-> Python FastAPI Demo**: [`examples/web-wasm-fastapi/`](examples/web-wasm-fastapi/README.md) — zero-bundler browser `@quantaegis/wasm` <-> Python FastAPI (`quantaegis`) demo covering `X-Wing` / `ML-KEM-768` `QAEN` v1 envelopes, `MLDSA65-Ed25519-SHA512` binary-framed signatures, live `SecurityPolicy` cutover (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`), and an isolated 32-byte WASM linear-memory pattern probe.
 
 ## Toolchain

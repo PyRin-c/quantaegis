@@ -5,6 +5,7 @@ QuantAegis includes runnable examples under the repository's `examples/` directo
 | Use case | Stack | Example |
 | --- | --- | --- |
 | Bridge existing X.509 PKI (CA / CSR / leaf verification) with QuantAegis ML-DSA-65 application signatures | Python + OpenSSL 3.5 LTS (`default` provider) | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md) |
+| Verify signed release manifests (`MLDSA65-Ed25519-SHA512` + `SHA3-256`) and run `X-Wing` hybrid key exchange across C11 and Python | C11 (`quantaegis-ffi` archive) + Python (`quantaegis`) | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.md) |
 | End-to-end browser-to-backend PQC encryption (`QAEN` v1), composite signatures, and live `SecurityPolicy` cutover | Browser `@quantaegis/wasm` + Python FastAPI | [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/web-wasm-fastapi/README.md) |
 | Migrate RSA-protected stored records to X-Wing | Python (`cryptography` + `quantaegis`) | [Migrate from classical cryptography](legacy-migration.md) |
 | Migrate existing QuantAegis envelopes, rotate signing keys, or import SPKI keys | Python / Rust SDK | [Use the SDK](sdk.md) |
@@ -21,6 +22,17 @@ Use [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tre
 - **Out of scope**: Public CA / WebPKI / browser trust, TLS handshakes, SAN/EKU/hostname checks, revocation (CRL/OCSP), RFC 9935 ML-KEM certificates, RFC 9909 SLH-DSA certificates, RFC 10073 composite certificates, and FIPS 140-3 certification.
 
 Read the full walkthrough and setup commands in the [English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md) ([日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md)).
+
+## C11 <-> Python FFI quickstart (`examples/c11-ffi-quickstart/`)
+
+Use [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) when a C/C++ application links directly against a packaged `quantaegis-ffi` release archive (`quantaegis.h` + shared library + Windows import library) with zero external C dependencies and exchanges artifacts with a Python (`quantaegis`) service.
+
+- **Flow 1 — Offline release manifest verification (`MLDSA65-Ed25519-SHA512` + `SHA3-256`)**: Python signs a canonical big-endian binary manifest (`QAMG` v1) with `MlDsa65Ed25519` and writes the out-of-band pinned public key (`--pk-out`). The C11 verifier enforces strict 5-stage validation: bounded manifest/payload reads before verification, composite signature verification against the pinned public key, bounded canonical header parsing with trailing-byte rejection, exact `product`/`version` matching, and one-shot `quantaegis_sha3_256` payload verification.
+- **Flow 2 — Hybrid key exchange (`X-Wing`)**: C11 generates an `X-Wing` key pair, Python encapsulates a shared secret (`XWing.encaps`), and C11 decapsulates it (`quantaegis_xwing_decaps`) while wiping all secret buffers via `quantaegis_zeroize` on every exit path, accompanied by implicit-rejection and invalid-length checks.
+- **Cross-platform CI coverage**: Verified across Linux (`x86_64`), macOS (`arm64`), and Windows (`x64` MSVC) against the real packaged C ABI archives and checkout Python wheel, including Unicode/CP932 path handling, `SIGPIPE` cleanup safety, and negative tamper/collision tests.
+- **Out of scope**: Key rotation, PKI/certificate chains, TLS/transport authentication, streaming chunked hashing, and encrypted-at-rest secret storage.
+
+Read the full walkthrough and build commands in the [English README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.md) ([日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md)).
 
 ## Browser WebAssembly <-> Python FastAPI (`examples/web-wasm-fastapi/`)
 
