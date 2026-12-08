@@ -10,6 +10,7 @@
 - [Use the SDK](sdk.md)
 - [Send an encrypted message](encrypt.md)
 - [Sign a release manifest](sign.md)
+- [Examples by use case](examples.md)
 
 # Cryptographic foundations and algorithms
 

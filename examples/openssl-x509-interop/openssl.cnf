@@ -1,0 +1,35 @@
+# Dedicated OpenSSL 3.5+ configuration for the QuantAegis ML-DSA-65 X.509
+# interoperability example.
+#
+# - Activates only the OpenSSL default provider (native FIPS 204 ML-DSA-65).
+# - Defines explicit X.509v3 extension sections for the local CA and leaf certs.
+# - Leaves CSR extension copying disabled; the CA applies [leaf_ext] directly
+#   alongside `-copy_extensions none`.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+
+[provider_sect]
+default = default_sect
+
+[default_sect]
+activate = 1
+
+[req]
+distinguished_name = req_distinguished_name
+prompt = no
+
+[req_distinguished_name]
+CN = QuantAegis X.509 Example
+
+[ca_ext]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign
+subjectKeyIdentifier = hash
+
+[leaf_ext]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+authorityKeyIdentifier = keyid,issuer

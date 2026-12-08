@@ -70,6 +70,7 @@ updates:
       - "/docs"
       - "/docs/examples"
       - "/examples/c11-ffi-quickstart"
+      - "/examples/openssl-x509-interop"
     schedule:
       interval: "weekly"
       day: "monday"
