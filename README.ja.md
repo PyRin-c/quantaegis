@@ -206,8 +206,10 @@ const plaintext = qa.Envelope.open(secretKey, packet, {
 });
 ```
 
-### 実行可能なミニ構成デモ（ブラウザ Wasm ⇔ Python FastAPI）
-バンドラ不要のブラウザ `@quantaegis/wasm` ⇔ Python FastAPI（`quantaegis`）連携デモは [`examples/web-wasm-fastapi/`](examples/web-wasm-fastapi/README.ja.md) を参照してください。`X-Wing` / `ML-KEM-768` の `QAEN` v1 エンベロープ、長さプレフィックス付き `MLDSA65-Ed25519-SHA512` 署名、`SecurityPolicy` の無停止切替（`CRYPTREC_CATEGORY3_PLUS` → `HYBRID_REQUIRED`）、および独立 WASM インスタンスの指定 32 B パターン検査をローカルで確認できます。
+### 実行可能なサンプル
+ユースケース別の一覧は [ユースケース別サンプル一覧ガイド](https://pyrin-c.github.io/quantaegis/ja/examples.html) を参照してください。各サンプルの詳細は以下から直接確認できます。
+- **OpenSSL 3.5+ ML-DSA-65 X.509 PKI 連携**: [`examples/openssl-x509-interop/`](examples/openssl-x509-interop/README.ja.md) — Python と OpenSSL 3.5 LTS（`default` provider）によるローカル CA 構築、CSR 署名検証、CSR 拡張コピー禁止での leaf 証明書発行、厳格チェーン検証、RFC 9881 SPKI 抽出、および用途別 `ctx` 付き QuantAegis アプリ署名検証（負例自動テスト付き）。
+- **ブラウザ Wasm ⇔ Python FastAPI ミニ構成デモ**: [`examples/web-wasm-fastapi/`](examples/web-wasm-fastapi/README.ja.md) — バンドラ不要のブラウザ `@quantaegis/wasm` ⇔ Python FastAPI（`quantaegis`）連携デモ（`X-Wing` / `ML-KEM-768` の `QAEN` v1 エンベロープ、長さプレフィックス付き `MLDSA65-Ed25519-SHA512` 署名、`SecurityPolicy` の無停止切替、独立 WASM インスタンスの指定 32 B パターン検査）。
 
 ## 開発環境
 

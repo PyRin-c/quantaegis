@@ -389,7 +389,7 @@ jobs:
           verify_cpython "310" "${{ steps.py310.outputs.python-path }}"
           verify_cpython "312" "${{ steps.py312.outputs.python-path }}"
           verify_cpython "315" "${{ steps.py315.outputs.python-path }}"
-      - name: Verify Web/Wasm <-> FastAPI demo (local wheel + local Wasm) and sdist exclusion
+      - name: Verify Web/Wasm <-> FastAPI demo (local wheel + local Wasm)
         shell: bash
         run: |
           set -euo pipefail
@@ -408,7 +408,10 @@ jobs:
           QUANTAEGIS_DEMO_LOCAL=1 "$vpy" -m pytest -v examples/web-wasm-fastapi/tests/test_api.py
           QUANTAEGIS_DEMO_LOCAL=1 DEMO_PYTHON="$vpy" node --test examples/web-wasm-fastapi/tests/e2e_interop.test.mjs
           rm -rf .venv-demo
-
+      - name: Verify PyPI sdist excludes top-level examples/
+        shell: bash
+        run: |
+          set -euo pipefail
           .venv-maturin/bin/maturin sdist --out dist-sdist
           sdists=(dist-sdist/quantaegis-*.tar.gz)
           test "${#sdists[@]}" -eq 1
@@ -883,9 +886,25 @@ jobs:
     name: Hardening, Interop & SBOM
     # The 26.04 runner includes OpenSSL 3.5 LTS with the default PQ algorithms.
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Determine whether to run examples/openssl-x509-interop smoke test
+        id: openssl-x509-filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_NATIVE_KATS: ${{ inputs.full_native_kats }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: python3 .github/scripts/check_example_trigger.py
+      - id: py312
+        if: steps.openssl-x509-filter.outputs.run == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -933,6 +952,37 @@ jobs:
         with:
           manifest-path: ./tests/interop/rustcrypto/Cargo.toml
           arguments: --all-features --locked --config ./deny.toml
+      - name: Verify OpenSSL 3.5 X.509 interop example (local wheel, --no-deps)
+        if: steps.openssl-x509-filter.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_py="${{ steps.py312.outputs.python-path }}"
+          "$base_py" -m venv .venv-maturin
+          .venv-maturin/bin/python -m pip install --require-hashes -r .github/requirements/requirements-maturin.txt
+          .venv-maturin/bin/maturin build --release --locked --out dist-x509 -i "$base_py"
+          shopt -s nullglob
+          whls=(dist-x509/quantaegis-*-cp310-abi3-*.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single local cp310-abi3 wheel for OpenSSL 3.5 X.509 example: $whl"
+
+          "$base_py" -m venv .venv-x509
+          vpy=".venv-x509/bin/python"
+          "$vpy" -VV
+          "$vpy" -m pip install --no-deps --force-reinstall "$whl"
+          "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          print(f"Verified checkout wheel loaded from venv: {native_path}")
+          '
+          QUANTAEGIS_OPENSSL=/usr/bin/openssl "$vpy" examples/openssl-x509-interop/x509_interop.py
+          QUANTAEGIS_OPENSSL=/usr/bin/openssl "$vpy" -m unittest discover -s examples/openssl-x509-interop/tests -v
+          rm -rf .venv-maturin .venv-x509 dist-x509
 
   # ---------------------------------------------------------------------------
   # 9. Fuzz Targets Build & Smoke (nightly)
