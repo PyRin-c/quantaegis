@@ -292,6 +292,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -429,6 +431,45 @@ jobs:
           QUANTAEGIS_DEMO_LOCAL=1 "$vpy" -m pytest -v examples/web-wasm-fastapi/tests/test_api.py
           QUANTAEGIS_DEMO_LOCAL=1 DEMO_PYTHON="$vpy" node --test examples/web-wasm-fastapi/tests/e2e_interop.test.mjs
           rm -rf .venv-demo
+      - name: Determine whether to run examples/pqc-jwt-backchannel smoke test
+        id: pqc-jwt-filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          FULL_NATIVE_KATS: ${{ inputs.full_native_kats }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: python3 .github/scripts/check_pqc_jwt_trigger.py
+      - name: Verify PQC JWT backchannel example (local wheel, --no-deps)
+        if: steps.pqc-jwt-filter.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          whls=(dist-abi3/quantaegis-*-cp310-abi3-*.whl)
+          test "${#whls[@]}" -eq 1
+          whl="${whls[0]}"
+          echo "Verified single local cp310-abi3 wheel for PQC JWT backchannel example: $whl"
+
+          "${{ steps.py312.outputs.python-path }}" -m venv .venv-pqc-jwt
+          vpy=".venv-pqc-jwt/bin/python"
+          "$vpy" -VV
+          "$vpy" -m pip install --no-deps --force-reinstall "$whl"
+          "$vpy" -c '
+          import sys
+          from pathlib import Path
+          import quantaegis._native as native
+          prefix = Path(sys.prefix).resolve()
+          native_path = Path(native.__file__).resolve()
+          assert native_path.is_relative_to(prefix), f"_native outside venv: {native_path} not in {prefix}"
+          print(f"Verified checkout wheel loaded from venv: {native_path}")
+          '
+          "$vpy" examples/pqc-jwt-backchannel/pqc_jwt_backchannel.py
+          "$vpy" -m unittest discover -s examples/pqc-jwt-backchannel/tests -v
+          "$vpy" -m pip install --require-hashes -r .github/requirements/requirements-ci-test.txt
+          "$vpy" -m mypy --strict examples/pqc-jwt-backchannel .github/scripts/check_pqc_jwt_trigger.py
+          rm -rf .venv-pqc-jwt
       - name: Build and verify Python 3.14t free-threaded wheel + C ABI + type stubs
         shell: bash
         run: |
