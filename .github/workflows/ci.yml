@@ -186,6 +186,9 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: python3 .github/scripts/verify-rust-vault.py --gate
+      - name: Test Rust vault lock verification
+        if: steps.vault.outputs.run == 'true'
+        run: python3 -B .github/scripts/test-verify-rust-vault.py
       - name: Test Rust vault CLI (crates.io and checkout SDK)
         if: steps.vault.outputs.run == 'true'
         run: python3 .github/scripts/verify-rust-vault.py
@@ -618,6 +621,9 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: python .github/scripts/verify-rust-vault.py --gate
+      - name: Test Rust vault lock verification
+        if: steps.vault.outputs.run == 'true'
+        run: python -B .github/scripts/test-verify-rust-vault.py
       - name: Test Rust vault CLI (crates.io and checkout SDK)
         if: steps.vault.outputs.run == 'true'
         run: python .github/scripts/verify-rust-vault.py
@@ -750,9 +756,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - id: py314t
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -769,6 +778,16 @@ jobs:
         with:
           prefix-key: macos-15
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Determine whether to test the Rust vault CLI
+        id: vault
+        env:
+          FULL_NATIVE_KATS: ${{ inputs.full_native_kats }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: python3 .github/scripts/verify-rust-vault.py --gate
+      - name: Test Rust vault CLI (crates.io and checkout SDK)
+        if: steps.vault.outputs.run == 'true'
+        run: python3 .github/scripts/verify-rust-vault.py
       - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets

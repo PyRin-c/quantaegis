@@ -1,6 +1,7 @@
 """Exercise the standalone vault against crates.io and this checkout (Python 3.11+)."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "examples/rust-vault-cli"
 SDK = ROOT / "crates/quantaegis-sdk"
+PUBLIC_LOCK = EXAMPLE / "Cargo.lock"
 CHECKOUT_LOCK = EXAMPLE / "ci/Cargo.lock"
 PIN = 'quantaegis-sdk = "=0.2.0"'
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -92,6 +94,24 @@ def main() -> None:
     source = (EXAMPLE / "Cargo.toml").read_text(encoding="utf-8")
     if tomllib.loads(source)["dependencies"]["quantaegis-sdk"] != "=0.2.0" or source.count(PIN) != 1:
         raise RuntimeError("keep the published SDK exactly pinned")
+    public_lock = PUBLIC_LOCK.read_bytes()
+    # Compare the input to the last successful refresh. Cargo can legitimately
+    # resolve different packages for the checkout SDK, including shared crates.
+    digest = hashlib.sha256(public_lock.replace(b"\r\n", b"\n")).hexdigest()
+    stamp = f"# Source: examples/rust-vault-cli/Cargo.lock (SHA-256 {digest})".encode("ascii")
+    if not args.refresh_lock:
+        try:
+            checkout_lock = CHECKOUT_LOCK.read_bytes()
+        except FileNotFoundError:
+            checkout_lock = b""
+        if checkout_lock.splitlines()[:1] != [stamp]:
+            raise SystemExit(
+                "examples/rust-vault-cli/ci/Cargo.lock is missing or stale. "
+                "From the repository root, run "
+                "`python .github/scripts/verify-rust-vault.py --refresh-lock`, "
+                "review the checkout lock diff, and commit it with the dependency update."
+            )
+
     verify(EXAMPLE, checkout=False)
     with tempfile.TemporaryDirectory(prefix="vault-checkout-") as name:
         work = Path(name)
@@ -104,16 +124,16 @@ def main() -> None:
         lock = work / "Cargo.lock"
         if args.refresh_lock:
             # Start with the public third-party versions, then resolve path crates.
-            shutil.copyfile(EXAMPLE / "Cargo.lock", lock)
+            lock.write_bytes(public_lock)
             subprocess.run(["cargo", "metadata", "--manifest-path", str(manifest),
                             "--format-version", "1"], cwd=work, check=True,
                            stdout=subprocess.DEVNULL)
         else:
-            shutil.copyfile(CHECKOUT_LOCK, lock)
+            lock.write_bytes(checkout_lock)
         verify(work, checkout=True)
         if args.refresh_lock:
             CHECKOUT_LOCK.parent.mkdir(exist_ok=True)
-            shutil.copyfile(lock, CHECKOUT_LOCK)
+            CHECKOUT_LOCK.write_bytes(stamp + b"\n" + lock.read_bytes())
 
 
 if __name__ == "__main__":

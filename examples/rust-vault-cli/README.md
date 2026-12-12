@@ -58,7 +58,7 @@ Reads probe one byte past the relevant cap. The parser checks the decrypted fram
 Use a private directory under trusted parents, free of untrusted writers and temporary-file cleaners. On success the CLI publishes a fully written file without replacing an existing path. It creates an exclusive temporary file beside the destination, writes it and calls `sync_all`.
 
 - Unix uses mode `0600` subject to umask, then a hard link and removal of the temporary name. The filesystem must support hard links.
-- Windows denies sharing from creation and installs and verifies a protected DACL granting only the process user access before writing. Use a filesystem with persistent ACLs such as NTFS. The locked `tempfile` implementation of `persist_noclobber` uses [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) without replacement.
+- Windows denies sharing from creation. Before writing, the CLI installs and verifies a protected DACL whose sole allow entry grants access to the process user. An elevated session can create the file with the built-in Administrators group as its owner. Windows implicitly lets the owner read the security descriptor (`READ_CONTROL`) and modify the DACL (`WRITE_DAC`). Use a filesystem with persistent ACLs such as NTFS. The locked `tempfile` implementation of `persist_noclobber` uses [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) without replacement.
 
 Failures exit nonzero. A wrong key, invalid signature or wrong ID produces no output file. Write and conflict errors trigger temporary-file cleanup. If unlinking the temporary name fails after a successful hard link, the complete output can already exist. A crash may leave temporary files. This example provides neither crash-durable directory updates nor secure deletion.
 
@@ -68,12 +68,15 @@ Run from the repository root with Python 3.11+, Rust, rustfmt, Clippy and cargo-
 
 ```sh
 python .github/scripts/verify-rust-vault.py
+python -B .github/scripts/test-verify-rust-vault.py
 cargo deny --manifest-path examples/rust-vault-cli/Cargo.toml --all-features --locked --config ./deny.toml check
 ```
 
 The script checks the registry SDK and `Cargo.lock`, then copies the sources and tests into a temporary workspace with an absolute checkout SDK path and the separate [CI lock](ci/Cargo.lock). It verifies `cargo metadata --locked` before formatting checks, Clippy, tests and the demo in both workspaces. The example has its own dependency monitoring and stays outside the root workspace, SBOM, third-party notices and Python sdist.
 
-Dependabot updates the example's `Cargo.lock` but leaves `ci/Cargo.lock` unchanged. After reviewing any dependency update, including a lockfile-only Dependabot PR, regenerate the CI lock from the public lock, review the diff and rerun the script without `--refresh-lock` to verify both locks. Include any CI lock changes in the same PR.
+Normal verification compares the public lock's SHA-256 fingerprint with the one recorded in `ci/Cargo.lock` at refresh time, ignoring line-ending differences. It fails if the fingerprint is missing or stale. Both lockfiles are read-only during this check, and Cargo validates each dependency graph independently. This permits the checkout SDK to use local crates and different dependency versions.
+
+After reviewing a dependency update, including a lockfile-only Dependabot PR, regenerate the CI lock from the public lock, review the diff and rerun normal verification. Commit the refreshed CI lock in the same PR.
 
 ```sh
 python .github/scripts/verify-rust-vault.py --refresh-lock
