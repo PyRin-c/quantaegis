@@ -1,4 +1,5 @@
 """Exercise the real CLI, Python extension and Wasm using the same disposable bytes."""
+from base64 import b64decode
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -14,6 +15,7 @@ if not __debug__:
 
 HERE = Path(__file__).resolve().parent
 ARCHIVE = HERE.parents[2] / "crates/quantaegis-sdk/tests/fixtures/envelope_v1"
+VECTORS = HERE.parents[2] / "tests/vectors"
 _, package, cli, wasm = sys.argv
 sys.path.insert(0, package)
 import quantaegis as qa
@@ -35,11 +37,19 @@ def flip(data: bytes) -> bytes:
     return data[:-1] + bytes([data[-1] ^ 1])
 
 
+def public_vector(filename: str, case: int) -> dict[str, str]:
+    for block in (VECTORS / filename).read_text("utf-8").split("\n\n"):
+        lines = block.splitlines()
+        if f"tc={case}" in lines:
+            return dict(line.split("=", 1) for line in lines if not line.startswith("#"))
+    raise AssertionError(f"missing test vector {filename} tc={case}")
+
+
 @dataclass(frozen=True, repr=False)
 class Fixture:
     kind: str
     env: bytes
-    secret: bytes
+    qask_vector: bytes
     aad: bytes = AAD
     vk: bytes = b""
     sig: bytes = b""
@@ -56,15 +66,27 @@ def fixtures():
     ok = ("pass", "pass")
     bare = ("pass", "absent")
     bad = ("auth", "absent")
-    pk, sk = qa.Envelope.generate_keypair("X-Wing")
-    old_pk, old_sk = qa.Envelope.generate_keypair("ML-KEM-768")
+    # The CLI requires regular files. Only published test vectors (or their
+    # deliberate corruptions) go into recipient files, never fresh private keys.
+    xwing = public_vector("xwing_draft11.txt", 2)
+    pk = qa.AgileKem.public_from_raw("X-Wing", b64decode(xwing["pk"], validate=True))
+    sk = qa.AgileKem.secret_from_raw("X-Wing", b64decode(xwing["sk"], validate=True))
+    recipient = qa.AgileKem.secret_from_raw("X-Wing", (ARCHIVE / "recipient.bin").read_bytes())
+    assert sk != recipient  # The archived QAEN samples use X-Wing tc=1.
+    mlkem = public_vector("acvp_fips203_mlkem.txt", 86)
+    assert (mlkem["fn"], mlkem["param"]) == ("decapsulation", "ML-KEM-768")
+    dk = b64decode(mlkem["dk"], validate=True)
+    # FIPS 203, Algorithm 16, line 2: dk_PKE || ek || H(ek) || z.
+    ek = dk[-(qa.MlKem768.EK_LEN + 64):-64]
+    old_pk = qa.AgileKem.public_from_raw("ML-KEM-768", ek)
+    old_sk = qa.AgileKem.secret_from_raw("ML-KEM-768", dk)
     vk, signing = qa.AgileSignature.generate_keypair(COMPOSITE)
     message = field(b"\x01") + field(AAD) + field(DATA)
     wire = qa.AgileSignature.sign(signing, message, ctx=INNER)
     frame = message + field(qa.AgileSignature.signature_to_raw(wire))
 
-    def vault(public: bytes, secret: bytes, inner: bytes) -> Fixture:
-        return Fixture("vault", qa.Envelope.seal(public, inner, aad=AAD), secret, vk=vk)
+    def vault(public: bytes, qask_vector: bytes, inner: bytes) -> Fixture:
+        return Fixture("vault", qa.Envelope.seal(public, inner, aad=AAD), qask_vector, vk=vk)
 
     yield "legacy-vault", vault(old_pk, old_sk, frame), ok, ("policy", "blocked")
     yield "hybrid-vault", vault(pk, sk, frame), ok, ok
@@ -75,7 +97,7 @@ def fixtures():
     yield "bare", item, bare, bare
     yield "wrong-aad", replace(item, aad=b"wrong"), bad, bad
     yield "tag", replace(item, env=flip(env)), bad, bad
-    yield "wrong-recipient", replace(item, secret=qa.Envelope.generate_keypair("X-Wing")[1]), bad, bad
+    yield "wrong-recipient", replace(item, qask_vector=recipient), bad, bad
     yield "truncated", replace(item, env=env[:20]), ("malformed", "absent"), ("malformed", "absent")
     unknown = ("unsupported", "absent")
     yield "unknown-kem", replace(item, env=env[:5] + b"\xff\xff" + env[7:]), unknown, unknown
@@ -88,7 +110,6 @@ def fixtures():
     yield "missing-outer", replace(signed, sig=b""), ("blocked", "missing"), ("blocked", "missing")
     vk65, signing65 = qa.AgileSignature.generate_keypair("ML-DSA-65")
     yield "pure-outer", replace(signed, vk=vk65, sig=qa.AgileSignature.sign(signing65, env, ctx=OUTER)), ok, ("blocked", "policy")
-    recipient = qa.AgileKem.secret_from_raw("X-Wing", (ARCHIVE / "recipient.bin").read_bytes())
     for name in ["aes-256-gcm", "chacha20-poly1305"]:
         blob = (ARCHIVE / f"corpus/{name}.bin").read_bytes()
         yield name, Fixture("qaen", blob, recipient, b"quantaegis-fuzz-aad"), bare, bare
@@ -99,7 +120,7 @@ def fixtures():
         ("version-key", lambda k: k[:4] + b"\xff" + k[5:]),
         ("short-key", lambda k: k[:-1]),
     ]:
-        yield label + "-qask", replace(signed, secret=mutate(sk)), (label, "pass"), (label, "pass")
+        yield label + "-qask", replace(signed, qask_vector=mutate(sk)), (label, "pass"), (label, "pass")
         yield label + "-qavk", replace(signed, vk=mutate(vk)), ("blocked", label), ("blocked", label)
 
     def short_ct(blob: bytes) -> bytes:
@@ -111,10 +132,10 @@ def fixtures():
     damaged = Fixture("qaen", old, old_sk)
     denied = ("policy", "absent")
     yield "length", damaged, ("length", "absent"), denied
-    yield "length-mismatch", replace(damaged, secret=sk), ("invalid-key", "absent"), denied
+    yield "length-mismatch", replace(damaged, qask_vector=sk), ("invalid-key", "absent"), denied
     unknown_sk = old_sk[:5] + b"\xff\xff" + old_sk[7:]
-    yield "length-unknown-key", replace(damaged, secret=unknown_sk), ("unknown-key", "absent"), denied
-    yield "length-key-policy", replace(item, env=short_ct(env), secret=old_sk), ("invalid-key", "absent"), denied
+    yield "length-unknown-key", replace(damaged, qask_vector=unknown_sk), ("unknown-key", "absent"), denied
+    yield "length-key-policy", replace(item, env=short_ct(env), qask_vector=old_sk), ("invalid-key", "absent"), denied
     outer = replace(damaged, kind="signed", vk=vk, sig=qa.AgileSignature.sign(signing, old, ctx=OUTER))
     yield "signed-length", outer, ("length", "pass"), ("policy", "pass")
     yield "signed-length-bad-signature", replace(outer, sig=flip(outer.sig)), invalid, invalid
@@ -142,7 +163,7 @@ def python_check(f: Fixture, policy: str):
     except qa.DecryptionError:
         return "malformed", verify
     try:
-        frame = qa.Envelope.open(f.secret, f.env, aad=f.aad, policy=policy)
+        frame = qa.Envelope.open(f.qask_vector, f.env, aad=f.aad, policy=policy)
     except qa.PolicyViolationError:
         return "policy", verify
     except qa.UnsupportedAlgorithmError:
@@ -167,8 +188,8 @@ def python_check(f: Fixture, policy: str):
 
 
 def wasm_check(f: Fixture, policy: str):
-    # Only ephemeral synthetic material goes over the local child pipe.
-    case = dict(mode=f.kind, policy=policy, env=f.env.hex(), sk=f.secret.hex(), aad=f.aad.hex(),
+    # Only public vectors and synthetic records go over the local child pipe.
+    case = dict(mode=f.kind, policy=policy, env=f.env.hex(), sk=f.qask_vector.hex(), aad=f.aad.hex(),
                 vk=qa.AgileSignature.verifying_to_raw(f.vk).hex() if f.vk else "",
                 sig=qa.AgileSignature.signature_to_raw(f.sig).hex() if f.sig else "",
                 algorithm=qa.AgileSignature.inspect_signature(f.sig) if f.sig else "")
@@ -248,7 +269,7 @@ def cli_check(f: Fixture, current, candidate) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         args = [cli, CURRENT, HYBRID, f.kind]
-        for flag, value in [("--recipient", f.secret), ("--trusted", f.vk)]:
+        for flag, value in [("--recipient", f.qask_vector), ("--trusted", f.vk)]:
             if value:
                 path = root / ("private-filename" + flag)
                 path.write_bytes(value)
@@ -266,7 +287,7 @@ def cli_check(f: Fixture, current, candidate) -> None:
                 proc = subprocess.run([*args, *flags], cwd=root, stdin=stdin, capture_output=True, timeout=30)
             assert proc.returncode == expected and not proc.stderr
             assert original == snapshot()
-            for value in [DATA, f.aad, f.secret, f.vk, f.sig, f.env, b"private-filename", str(root).encode()]:
+            for value in [DATA, f.aad, f.qask_vector, f.vk, f.sig, f.env, b"private-filename", str(root).encode()]:
                 if len(value) > 8:
                     assert value not in proc.stdout and value.hex().encode() not in proc.stdout
             return proc.stdout
@@ -314,7 +335,7 @@ def cli_errors_and_contract(legacy: Fixture) -> None:
             assert proc.stderr.startswith(b"migration-check: ") and b"private" not in proc.stderr
             assert str(root).encode() not in proc.stderr and b"KKKK" not in proc.stderr
 
-        key.write_bytes(legacy.secret)
+        key.write_bytes(legacy.qask_vector)
         mixed = legacy.row() + replace(legacy, env=flip(legacy.env)).row()
         proc = run(mixed, HYBRID, "vault", *keys)
         assert proc.returncode == 1 and b"records=2 lost_reads=1 " in proc.stdout
@@ -329,7 +350,7 @@ def check_endings(f: Fixture) -> None:
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         key, batch = root / "recipient", root / "batch"
-        key.write_bytes(f.secret)
+        key.write_bytes(f.qask_vector)
         args = [cli, CURRENT, HYBRID, "qaen", "--recipient", str(key)]
         for ending in (b"\n", b"\r\n", b"", b"\r"):
             # A malformed final line must suppress even a valid first row.
@@ -346,7 +367,7 @@ def check_endings(f: Fixture) -> None:
                         assert [r["count"] for r in json.loads(p.stdout)["observations"]] == [2] * 6
                     else:
                         assert p.stdout.startswith(b"records=2 lost_reads=0 ")
-                assert batch.read_bytes() == data and key.read_bytes() == f.secret
+                assert batch.read_bytes() == data and key.read_bytes() == f.qask_vector
                 assert set(root.iterdir()) == {key, batch}
 
 
@@ -377,7 +398,7 @@ def main() -> None:
             node += 1
         if name == "outer":
             cli_check(replace(fixture, vk=b""), ("blocked", "no-vk"), ("blocked", "no-vk"))
-            cli_check(replace(fixture, secret=b""), ("no-key", "pass"), ("no-key", "pass"))
+            cli_check(replace(fixture, qask_vector=b""), ("no-key", "pass"), ("no-key", "pass"))
             unknown_sig = fixture.sig[:5] + b"\xff\xff" + fixture.sig[7:]
             cli_check(replace(fixture, sig=unknown_sig), ("blocked", "unsupported"), ("blocked", "unsupported"))
             rust += 6
@@ -385,10 +406,10 @@ def main() -> None:
             check_endings(fixture)
             unknown = ("unsupported", "absent")
             cli_check(replace(fixture, env=b"QAEN\xff" + fixture.env[5:]), unknown, unknown)
-            cli_check(replace(fixture, secret=b""), ("no-key", "absent"), ("no-key", "absent"))
+            cli_check(replace(fixture, qask_vector=b""), ("no-key", "absent"), ("no-key", "absent"))
             rust += 4
         if name in ("length", "signed-length"):
-            cli_check(replace(fixture, secret=b""), current, candidate)
+            cli_check(replace(fixture, qask_vector=b""), current, candidate)
             rust += 2
     print("Passed 8 additional CLI checks and 4 line endings in both output modes")
     print(f"Passed profile checks: Rust {rust}, Python {python}, Wasm {node} ({skipped} unverified)")
