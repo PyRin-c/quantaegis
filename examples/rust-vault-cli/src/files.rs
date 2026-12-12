@@ -158,7 +158,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn published_file_has_protected_owner_only_dacl() -> io::Result<()> {
+    fn published_file_has_protected_process_user_only_dacl() -> io::Result<()> {
         use windows_permissions::{
             constants::{
                 AccessRights, AceType, SeObjectType::SE_FILE_OBJECT, SecurityInformation as Info,
@@ -173,16 +173,16 @@ mod tests {
         let dest = dir.path().join("output");
         publish(&dest, b"test")?;
         let file = File::open(dest)?;
-        let sd = GetSecurityInfo(&file, SE_FILE_OBJECT, Info::Owner | Info::Dacl)?;
-        assert_eq!(sd.owner(), Some(&*current_process_sid()?));
+        let sd = GetSecurityInfo(&file, SE_FILE_OBJECT, Info::Dacl)?;
         // P means protected. Windows may also retain the AI marker.
         assert!(sddl(&sd, Info::Dacl)?.to_string_lossy().starts_with("D:P"));
         let dacl = sd.dacl().expect("missing DACL");
         assert_eq!(dacl.len(), 1);
-        let ace = dacl.get_ace(0).expect("missing owner ACE");
+        let ace = dacl.get_ace(0).expect("missing process user ACE");
         assert_eq!(ace.ace_type(), AceType::ACCESS_ALLOWED_ACE_TYPE);
         assert!(ace.flags().is_empty());
-        assert_eq!(ace.sid(), sd.owner());
+        // The file owner can be the Administrators group on elevated runners.
+        assert_eq!(ace.sid(), Some(&*current_process_sid()?));
         assert_eq!(ace.mask(), AccessRights::FileAllAccess);
         Ok(())
     }
