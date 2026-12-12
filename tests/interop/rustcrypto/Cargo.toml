@@ -11,7 +11,7 @@ publish = false
 
 [dependencies]
 ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
-ml-kem = { version = "=0.3.4", features = ["getrandom", "pem", "zeroize"] }
+ml-kem = { version = "=0.3.5", features = ["getrandom", "pem", "zeroize"] }
 x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 pkcs8 = { version = "0.11", features = ["pem"] }
 quantaegis-core = { path = "../../../crates/quantaegis-core" }
