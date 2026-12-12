@@ -58,7 +58,7 @@ frame   = message || field(raw_signature(message))
 親ディレクトリを含めて信頼でき、第三者や一時ファイル清掃処理が介入しない非公開の場所で実行します。出力先と同じディレクトリに一時ファイルを排他的に作り、書き込みと `sync_all` を済ませ、既存のファイルを上書きせずに完成品を原子的に公開します。
 
 - Unix では `0600`（umask 適用）で作り、ハードリンクを作成して一時名を削除します。ハードリンクに対応したファイルシステムが必要です。
-- Windows では作成時から共有を禁止し、書き込み前に実行ユーザーだけにアクセスを許す保護された DACL を設定・照合します。NTFS など永続 ACL 対応の環境で使います。固定した `tempfile` の `persist_noclobber` は置換指定なしの [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) を使います。
+- Windows では作成時から共有を禁止します。書き込み前に保護された DACL を設定・照合し、唯一の許可エントリで実行ユーザーにアクセスを許可します。昇格したセッションで作成すると、組み込みの Administrators グループがファイルの所有者になる場合があります。Windows では所有者にセキュリティ記述子の読み取り権限（`READ_CONTROL`）と DACL の変更権限（`WRITE_DAC`）が暗黙に付与されます。NTFS など永続 ACL 対応の環境で使います。固定した `tempfile` の `persist_noclobber` は置換指定なしの [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) を使います。
 
 失敗時は非ゼロで終了します。鍵・署名・ID の検証に失敗すると出力ファイルを作りません。書き込み失敗や競合時は一時ファイルを掃除します。ハードリンク作成後に一時名の削除だけが失敗した場合は、完成した出力がすでに存在します。異常終了では一時ファイルが残る可能性があります。クラッシュ時のディレクトリ更新の永続性や安全な消去は保証しません。
 
@@ -68,12 +68,15 @@ Python 3.11 以降と Rust、rustfmt、Clippy、cargo-deny を用意し、リポ
 
 ```sh
 python .github/scripts/verify-rust-vault.py
+python -B .github/scripts/test-verify-rust-vault.py
 cargo deny --manifest-path examples/rust-vault-cli/Cargo.toml --all-features --locked --config ./deny.toml check
 ```
 
 公開 SDK と `Cargo.lock` の確認後、一時ワークスペースにソースとテストをコピーし、チェックアウトした SDK の絶対パスと[専用の CI ロック](ci/Cargo.lock)を使います。両方で `cargo metadata --locked` の解決先を照合し、書式・Clippy・テスト・デモを検証します。この例の依存関係は個別に監視し、ルートのワークスペース・SBOM・第三者ライセンス表示・Python sdist の対象から外しています。
 
-Dependabot はこの例の `Cargo.lock` を更新しますが、`ci/Cargo.lock` は更新しません。ロックファイルだけを変更する Dependabot PR も含め、依存関係の更新内容を確認したら、公開版のロックから CI ロックを再生成します。差分を確認し、`--refresh-lock` を付けずに再実行して両方のロックを検証します。CI ロックの変更も同じ PR に含めてください。
+通常の検証では、公開版ロックの SHA-256 指紋を、再生成時に `ci/Cargo.lock` に記録した指紋と照合します。改行コードの違いは無視し、指紋が欠けているか一致しない場合は失敗します。この照合ではどちらのロックも書き換えません。Cargo が両方の依存関係を個別に検証するため、開発版 SDK はローカルクレートや異なるバージョンの依存クレートを使えます。
+
+ロックファイルだけを変更する Dependabot PR も含め、依存関係の更新内容を確認したら、公開版のロックから CI ロックを再生成します。差分を確認して通常の検証を再実行し、再生成した CI ロックも同じ PR に含めてください。
 
 ```sh
 python .github/scripts/verify-rust-vault.py --refresh-lock
