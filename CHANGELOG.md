@@ -11,9 +11,17 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+---
+
+## [0.3.0] — 2026-12-12
+
+This release adds tools for rehearsing a policy change and checking interoperability. Run the examples and CBOM tool from the [source tree](https://github.com/PyRin-c/quantaegis/tree/v0.3.0) with disposable data. Installing a library package does not install these commands. Some standalone examples pin published 0.2.0 dependencies for reproducibility.
+
+The public library APIs, C ABI v1, Wasm ABI v2 and QAEN v1 wire format are unchanged.
+
 ### Added
 
-- Standalone [Rust vault CLI](examples/rust-vault-cli/README.md) for signed small files. It verifies an inner composite signature and the expected record ID before writing plaintext or migrating a signed ML-KEM-768 envelope to X-Wing. Windows and Linux CI test both the pinned crates.io release and the checkout SDK.
+- Standalone [Rust vault CLI](examples/rust-vault-cli/README.md) for signed small files. It verifies an inner composite signature and the expected record ID before writing plaintext or migrating a signed ML-KEM-768 envelope to X-Wing. Windows, macOS and Linux CI test both the pinned crates.io release and the checkout SDK.
 - Standalone Python (`quantaegis` + stdlib) RFC 9964 pure `ML-DSA-65` service-to-service backchannel JWT, zero-downtime key rotation, and BFF 4 KB cookie boundary example in `examples/pqc-jwt-backchannel/`: separates Layer 1 pure RFC 9964 JWS verification (verified verbatim against RFC 9964 Appendix A.1 Figure 4 and 1-byte tamper checks) from a strict Layer 2 RFC 8725 / RFC 7797 backchannel JWT verifier (`typ: "quantaegis-backchannel+jwt"`, unpadded canonical Base64url, duplicate JSON key, `NaN`/`Infinity`, and non-finite number rejection across headers/claims/JWKs, `b64`/`crit`/`jku`/`jwk`/`x5u` rejection, pre-lookup string validation on `(iss, kid)` into a fixed local trust table resolving a single unique key, consistent `SecurityPolicy` enforcement across direct and `AgileSignature` paths, and post-signature claim verification rejecting explicit `nbf: null`), demonstrates 3-stage key rotation across the `max_lifetime + clock_skew + cache_ttl` wait window distinguishing retired `kid` (`UnknownKeyError`) from expiration (`TokenExpiredError`) at the same timestamp, measures same-fixture ASCII byte lengths against the RFC 6265 §6.1 4,096-byte user-agent interoperability baseline (showing opaque 98 B `__Host-session` cookies vs 4,821 B ML-DSA-65 JWT cookies), includes conditional bidirectional Node.js `>= 24.6` interop tests, hash-pinned `requirements.txt` (`quantaegis==0.2.0`), Dependabot registration, bilingual guides, and conditional `python-ubuntu` CI smoke + `mypy --strict` execution against the local checkout wheel.
 - Cross-language C11 <-> Python quickstart in `examples/c11-ffi-quickstart/` built against the packaged `quantaegis-ffi` release archive (`quantaegis.h` + shared library + Windows import library) with zero external C dependencies: Flow 1 demonstrates Python `MlDsa65Ed25519` canonical binary manifest (`QAMG` v1) signing and strict 5-stage C11 verification (pre-verification manifest/payload read caps, pinned-key composite verification, bounded canonical parsing with trailing-byte rejection, exact `product`/`version` matching, and one-shot `quantaegis_sha3_256` payload verification); Flow 2 demonstrates C11 `X-Wing` keygen -> Python `XWing.encaps` -> C11 `decaps` with `quantaegis_zeroize` cleanup, implicit-rejection testing, and invalid-length checks. Verified across Linux, macOS, and Windows in CI's `c-abi-archives` job against the real packaged C ABI archives and freshly built checkout Python wheel, with bilingual guides and a hash-locked `requirements.txt` (`quantaegis==0.2.0`).
 - Standalone Python + OpenSSL 3.5 LTS ML-DSA-65 X.509 PKI interoperability example in `examples/openssl-x509-interop/` covering separate 32-byte OS CSPRNG seeds (`MlDsa65.from_seed` + `ml_dsa_seed_to_pkcs8_pem`), local CA / CSR / leaf issuance with a dedicated `openssl.cnf` (`-provider default`, `-copy_extensions none`), strict trust-anchor chain verification (`-x509_strict`), RFC 9881 SPKI extraction (`ml_dsa_public_from_spki_pem`), domain-separated application-layer signing, automated positive and negative tests, hash-pinned `requirements.txt` (`quantaegis==0.2.0`), and `hardening` CI smoke execution on `ubuntu-26.04`.
@@ -24,7 +32,14 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ### Changed
 
+- The [Web/Wasm and FastAPI demo](examples/web-wasm-fastapi/README.md) now uses the published 0.2.0 Python and npm packages by default and exercises native Wasm envelopes.
+- Timing checks interleave randomized pairs of samples. Valgrind taint checks now cover X-Wing encapsulation with an all-zero X25519 peer point.
+- Updated `getrandom` to 0.4.4, the RustCrypto `ml-kem` test dependency to 0.3.7, and pinned CI and fuzzing dependencies.
 - Separated the PyPI `sdist` `examples/` exclusion check in `.github/workflows/ci.yml` (`python-ubuntu`) into an independent always-running step.
+
+### Fixed
+
+- The macOS arm64 C archive now uses `@rpath/libquantaegis_ffi.dylib` as its install name. Packaging checks the extracted example's link target so it can run away from the build directory.
 
 ---
 
@@ -126,7 +141,8 @@ as defined in [RELEASING.md](RELEASING.md).
   - Strict Go 1.27.4 stdlib interoperability checks (`xtask interop --strict`).
   - Zero ignored `RUSTSEC` advisories (`deny.toml`), verbatim `THIRD_PARTY_NOTICES.txt` (52 crates), and per-artifact CycloneDX 1.5 SBOM + `SHA256SUMS.txt` / `SHA3-256SUMS.txt` generation in `.github/workflows/release.yml`.
 
-[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/PyRin-c/quantaegis/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0a0...v0.1.0
