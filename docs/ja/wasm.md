@@ -61,4 +61,4 @@ const plaintext = qa.Envelope.open(secretKey, packet, {
 
 ML-KEM と X-Wing の `decaps` は、正しい長さの不正なカプセルからも 32 バイトの値を返します。得られた値だけで通信相手や本文の正当性は確認できないため、認証付き暗号化には `qa.Envelope` を使ってください。すべての秘密処理パス（`Envelope`・`AgileKem`・各 KEM・署名・SHA-3・SHAKE）は Wasm 線形メモリ内の秘密バッファを `freeSecret` で消去し、128 KiB の Wasm シャドウスタック（`quantaegis_wasm_scrub_stack`）も消去します。機密値には `Uint8Array` を使い、使用後に JavaScript 側で所有するコピーを `.fill(0)` で消去してください。
 
-バンドラ不要のブラウザ Wasm ⇔ Python FastAPI 連携デモ（`QUANTAEGIS_DEMO_LOCAL=1` / 0.2.0+ ではネイティブ `qa.Envelope` を優先使用、公開 `0.1.1` では互換ブリッジへフォールバック。`MLDSA65-Ed25519-SHA512` バイナリフレーム署名・`SecurityPolicy` 切替対応）は [`examples/web-wasm-fastapi/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/web-wasm-fastapi) を参照してください。
+バンドラ不要のブラウザ Wasm ⇔ Python FastAPI デモは、既定で公開 v0.2.0 パッケージを使います。公開版とチェックアウト版のどちらも QAEN v1 にネイティブの `qa.Envelope` と `qa.AgileKem` を使い、`MLDSA65-Ed25519-SHA512` バイナリフレーム署名と `SecurityPolicy` の切替を試せます。[デモのセットアップ](https://github.com/PyRin-c/quantaegis/blob/main/examples/web-wasm-fastapi/README.ja.md)

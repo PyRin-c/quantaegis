@@ -431,6 +431,19 @@ jobs:
           verify_cpython "310" "${{ steps.py310.outputs.python-path }}"
           verify_cpython "312" "${{ steps.py312.outputs.python-path }}"
           verify_cpython "315" "${{ steps.py315.outputs.python-path }}"
+      - name: Verify Web/Wasm <-> FastAPI demo (published PyPI + npm)
+        working-directory: examples/web-wasm-fastapi
+        shell: bash
+        env:
+          QUANTAEGIS_DEMO_LOCAL: "0"
+        run: |
+          set -euo pipefail
+          "${{ steps.py312.outputs.python-path }}" -m venv .venv
+          vpy=".venv/bin/python"
+          "$vpy" -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+          npm ci --ignore-scripts
+          "$vpy" -m pytest -v tests/test_api.py
+          DEMO_PYTHON="$PWD/$vpy" npm test
       - name: Verify Web/Wasm <-> FastAPI demo (local wheel + local Wasm)
         shell: bash
         run: |

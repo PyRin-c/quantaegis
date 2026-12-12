@@ -2,9 +2,9 @@
 
 [English](README.md) · [日本語](README.ja.md)
 
-JS バンドラ不要（Zero-Bundler）のブラウザ WebAssembly（`@quantaegis/wasm@0.1.1`、約 372 KiB / `381,144` バイト）⇔ Python FastAPI（`quantaegis==0.1.1`）ミニ構成デモです。以下をローカル 1 画面で体験・検証できます。
+JS バンドラ不要のブラウザ WebAssembly（`@quantaegis/wasm@0.2.0`、約 442 KiB / `452,796` バイト）⇔ Python FastAPI（`quantaegis==0.2.0`）デモです。以下をローカルで体験・検証できます。
 
-- **ブラウザ内 `QAEN` v1 ハイブリッド暗号化**: ブラウザ Wasm で `X-Wing` / `ML-KEM-768` + `AES-256-GCM` エンベロープを生成し、Python バックエンドの `Envelope.open_with_keyring` で復号します。`0.2.0` / `QUANTAEGIS_DEMO_LOCAL=1` ではネイティブ `@quantaegis/wasm`（`qa.Envelope` + `qa.AgileKem`）を優先使用し、公開済み `@quantaegis/wasm@0.1.1` での起動時のみ WebCrypto `AES-256-GCM` 互換ブリッジへフォールバックします。
+- **ブラウザ内 `QAEN` v1 ハイブリッド暗号化**は、ネイティブの `qa.Envelope` と `qa.AgileKem`（Wasm ABI v2）で `X-Wing` / `ML-KEM-768` + `AES-256-GCM` のエンベロープを生成します。Python は `Envelope.open_with_keyring` で復号します。必要な API が Wasm ビルドにない場合は初期化エラーになります。
 - **RFC 10073 `MLDSA65-Ed25519-SHA512` 署名**: Key Bundle・提出物・受領証の 3 種ペイロードを長さプレフィックス付きバイナリフレームで署名・検証します（PQ 側・Ed25519 側の各 1-bit 改ざん拒否実験を含む）。
 - **無停止 `SecurityPolicy` 切替（Cutover）**: 鍵リングを変更せず `CRYPTREC_CATEGORY3_PLUS` → `HYBRID_REQUIRED` へ切り替え、旧方式 `ML-KEM-768` の `422 PolicyViolationError` 拒否と `X-Wing` の継続受理を確認します。
 - **誠実な信頼モデルとメモリ衛生境界**: 成熟度と検証範囲は [`SECURITY.md`](../../SECURITY.md#maturity--production-readiness-status) に準拠します。
@@ -37,7 +37,7 @@ python -m venv .venv
   .venv\Scripts\python.exe app.py
   ```
 
-ブラウザで **`http://127.0.0.1:8000`** を開いてください。
+ブラウザで **`http://127.0.0.1:8000`** を開いてください。起動画面に Wasm ABI v2 と Python quantaegis 0.2.0 が表示されます。
 
 ### ライブポリシー切替を有効化する場合（`DEMO_ALLOW_POLICY_TOGGLE=1`）
 
@@ -57,11 +57,21 @@ python -m venv .venv
 
 ### ローカルチェックアウト検証モード（PR / CI 用）
 
-リポジトリ内のビルド済み wheel と `wasm/quantaegis.mjs` + `target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm` を使って動作させる場合（CI 等で公開 `quantaegis==0.1.1` による上書きを避ける用途）：
+リポジトリルートで専用の仮想環境を作成し、wheel と Wasm をチェックアウトからビルドします。Rust、`wasm32-unknown-unknown` ターゲット、maturin が必要です。FastAPI とテスト用の依存は CI と同じロックから導入します。
 
 ```bash
-QUANTAEGIS_DEMO_LOCAL=1 python app.py
+rustup target add wasm32-unknown-unknown
+cargo build --locked -p quantaegis-wasm --target wasm32-unknown-unknown --release
+python -m venv target/demo-venv
+vpy="$PWD/target/demo-venv/bin/python"
+"$vpy" -m pip install maturin
+"$vpy" -m maturin build --locked --release --interpreter "$vpy" --out target/demo-wheels
+"$vpy" -m pip install --require-hashes --only-binary=:all: -r .github/requirements/requirements-demo-ci.txt
+"$vpy" -m pip install --no-deps target/demo-wheels/quantaegis-*.whl
+QUANTAEGIS_DEMO_LOCAL=1 "$vpy" examples/web-wasm-fastapi/app.py
 ```
+
+Windows の Python は `target\demo-venv\Scripts\python.exe` です。pip にはビルドした wheel のファイル名を指定し、サーバ起動前に `$env:QUANTAEGIS_DEMO_LOCAL = "1"` を設定してください。この設定でチェックアウトの JS と Wasm を選びます。Python パッケージは使用する仮想環境で決まります。
 
 ---
 
@@ -82,7 +92,7 @@ QUANTAEGIS_DEMO_LOCAL=1 python app.py
 | **受領証（Receipt）** | `quantaegis-demo-receipt-v1` | `submission_id`, `challenge_id`, `kem_name`, `aead_name`, `active_policy`, `policy_epoch`, `sha3_256(envelope)`（32 B）, `received_at`, `client_signed` |
 
 - **SPKI の等価性検証**: `ML-KEM-768` の RFC 9935 SPKI PEM は署名済みの生 `ML-KEM-768` 公開鍵からブラウザ側で直接導出し、`/api/v1/bootstrap` の値との完全一致を確認します。
-- **ハイブリッド鍵形式**: `X-Wing` 公開鍵は署名済み Key Bundle フレーム内で生バイトとして交換します。一方、サーバの複合署名検証鍵 `MLDSA65-Ed25519-SHA512`（`server_sig_pk`。OID `1.3.6.1.5.5.7.6.48` は RFC 10073 で確定済みですが、QuantAegis `v0.1.1` では SPKI/PKCS#8 コーデック未実装）は、署名フレーム外の `/api/v1/bootstrap` トップレベルフィールド `server_sig_pk_b64u` に Base64url エンコード済み生バイトとして配信します。
+- `X-Wing` 公開鍵は署名済み Key Bundle フレーム内で生バイトとして交換します。サーバの複合署名検証鍵 `MLDSA65-Ed25519-SHA512`（`server_sig_pk`、OID `1.3.6.1.5.5.7.6.48`、RFC 10073）は、署名フレーム外の `/api/v1/bootstrap` トップレベルフィールド `server_sig_pk_b64u` に Base64url エンコード済み生バイトとして配信します。
 - **受領証の厳密照合**: ブラウザは `server_sig_pk` で署名を検証するだけでなく、送信時の `submission_id` / `challenge_id` / `kem_name` / `aead_name` / `sha3_256(envelope)` / `client_signed` との厳密一致を確認します。
 
 ### `QAEN` v1 形式と提出物検証順序
@@ -110,11 +120,9 @@ QUANTAEGIS_DEMO_LOCAL=1 python app.py
 ## メモリ衛生（誠実な適用範囲）
 
 - **WASM の KEM / 署名エクスポート**: `@quantaegis/wasm` は秘密領域を `quantaegis_wasm_zeroize_free` で消去し、128 KiB のシャドウスタックを `quantaegis_wasm_scrub_stack` で消去します。隔離テスト（`wasm/test/quantaegis.test.mjs` および `WebAssembly.instantiate` のモンキーパッチを使わない UI の独立プローブ）では **指定 32 B パターンの検出数 0** を確認しています（ブラウザ・OS メモリ全体での完全無残留を保証するものではありません）。
-- **`qa.shake256` / `qa.sha3_256` の挙動（公開済み `0.1.1` と現行 `main` チェックアウトの違い）**:
-  - **公開済み npm `@quantaegis/wasm@0.1.1`（既定モード）**: `qa.shake256` と `qa.sha3_256` は WASM バッファを `freePublic` で解放し `scrubStack()` を呼び出しません。そのため公開 `0.1.1` 使用時は、`static/qaen.mjs` の KDF 経路にある WASM 線形メモリ内エフェメラル中間値は明示消去されません（短命 `WebAssembly.Instance` も決定的な明示消去を提供しません）。長期秘密鍵（`dk`, `sk`）は `qa.shake256` に渡しません。
-  - **現行 `main` / 未公開チェックアウト（`QUANTAEGIS_DEMO_LOCAL=1`）**: `wasm/quantaegis.mjs` が SHA-3 / SHAKE の WASM 入出力バッファも `freeSecret`（`quantaegis_wasm_zeroize_free`）で消去し、終了時に `scrubStack()` を実行します。
-- **JS 所有バッファ**: `sharedSecret`・`kdfInput`・`derived`・`key`・`nonce`・`plaintextBytes`・エフェメラル `clientSk` は `finally { buf.fill(0); }` および `pagehide` で消去します。
-- **範囲外**: DOM `<textarea>` 文字列、不変 JS 文字列、WebCrypto 内部の `CryptoKey` 記憶領域、および Python の不変 `bytes`（`dk`, `sk`, 復号平文）はアプリコードからゼロ化できません。
+- **ネイティブ Envelope** では KEM 共有秘密と導出された AEAD 鍵・nonce を Wasm 内で扱います。Wasm 実装は秘密バッファとシャドウスタックを消去します。
+- **JS が所有する平文バイト列**は `finally` ブロックで消去します。一時署名鍵は鍵の更新時と `pagehide` 時に消去します。
+- DOM の `<textarea>` 文字列、不変 JS 文字列、Python の不変 `bytes`（`dk`、`sk`、復号平文）はアプリコードによるゼロ化の範囲外です。
 
 ---
 
@@ -126,9 +134,11 @@ QUANTAEGIS_DEMO_LOCAL=1 python app.py
 # Python FastAPI 単体・セキュリティ境界テスト
 .venv/bin/python -m pytest -v tests/test_api.py
 
-# Node.js 20+ WebCrypto + @quantaegis/wasm ⇔ 実 FastAPI E2E テスト
-node --test tests/e2e_interop.test.mjs
+# ネイティブ Wasm ⇔ FastAPI の E2E 相互運用テスト
+npm test
 ```
+
+チェックアウトで検証する場合は、両方のテストで `QUANTAEGIS_DEMO_LOCAL=1` を設定し、`npm test` の `DEMO_PYTHON` に専用仮想環境の Python の絶対パスを指定します。アーカイブ済み QAEN v1、両 KEM、不正 AAD、リプレイ、ポリシー切替を検証します。Node テストでは FastAPI が選択モードの JS と Wasm をバイト単位で一致する形で配信することも確認します。
 
 ---
 

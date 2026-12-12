@@ -2,9 +2,9 @@
 
 [English](README.md) · [日本語](README.ja.md)
 
-A minimal, **zero-bundler** browser WebAssembly (`@quantaegis/wasm@0.1.1`, ~372 KiB / `381,144` bytes) <-> Python FastAPI (`quantaegis==0.1.1`) demo showcasing:
+A minimal, **zero-bundler** browser WebAssembly (`@quantaegis/wasm@0.2.0`, ~442 KiB / `452,796` bytes) <-> Python FastAPI (`quantaegis==0.2.0`) demo showcasing:
 
-- **End-to-end `QAEN` v1 hybrid encryption** in the browser (`X-Wing` / `ML-KEM-768` + `AES-256-GCM`) decrypted on the backend via `Envelope.open_with_keyring`. Uses native `@quantaegis/wasm` (`qa.Envelope` + `qa.AgileKem`) when running against `0.2.0` / `QUANTAEGIS_DEMO_LOCAL=1`, and falls back to the WebCrypto `AES-256-GCM` compatibility bridge when running against published `@quantaegis/wasm@0.1.1`.
+- **End-to-end `QAEN` v1 hybrid encryption** in the browser (`X-Wing` / `ML-KEM-768` + `AES-256-GCM`) uses native `qa.Envelope` and `qa.AgileKem` (Wasm ABI v2). Python decrypts with `Envelope.open_with_keyring`. A Wasm build missing these APIs fails at startup.
 - **RFC 10073 `MLDSA65-Ed25519-SHA512`** binary-framed signatures for key bundle, submission, and server receipt (including 1-bit tamper checks on both the PQ half and Ed25519 half).
 - **Zero-downtime `SecurityPolicy` cutover** (`CRYPTREC_CATEGORY3_PLUS` -> `HYBRID_REQUIRED`) without replacing the keyring.
 - **Explicit, honest security & memory-hygiene boundaries** aligned with [`SECURITY.md`](../../SECURITY.md#maturity--production-readiness-status).
@@ -37,7 +37,7 @@ Install the hash-locked Python dependencies and start the single-worker server:
   .venv\Scripts\python.exe app.py
   ```
 
-Open **`http://127.0.0.1:8000`** in your browser.
+Open **`http://127.0.0.1:8000`** in your browser. The bootstrap panel shows Wasm ABI v2 and Python quantaegis 0.2.0.
 
 ### Opting In to Live Policy Cutover (`DEMO_ALLOW_POLICY_TOGGLE=1`)
 
@@ -57,11 +57,21 @@ Copy the startup `QUANTAEGIS_DEMO_ADMIN_TOKEN=<token>` printed to `stderr` into 
 
 ### Local Checkout Mode (for PRs & CI)
 
-To run against the current repository checkout's built wheel and `wasm/quantaegis.mjs` + `target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm` without pulling public `@quantaegis/wasm` or overwriting your local wheel with public `quantaegis==0.1.1`:
+From the repository root, use a separate virtual environment and build both artifacts from the checkout. This requires Rust, its `wasm32-unknown-unknown` target, and maturin. The command below uses the CI dependency lock for FastAPI and the test tools.
 
 ```bash
-QUANTAEGIS_DEMO_LOCAL=1 python app.py
+rustup target add wasm32-unknown-unknown
+cargo build --locked -p quantaegis-wasm --target wasm32-unknown-unknown --release
+python -m venv target/demo-venv
+vpy="$PWD/target/demo-venv/bin/python"
+"$vpy" -m pip install maturin
+"$vpy" -m maturin build --locked --release --interpreter "$vpy" --out target/demo-wheels
+"$vpy" -m pip install --require-hashes --only-binary=:all: -r .github/requirements/requirements-demo-ci.txt
+"$vpy" -m pip install --no-deps target/demo-wheels/quantaegis-*.whl
+QUANTAEGIS_DEMO_LOCAL=1 "$vpy" examples/web-wasm-fastapi/app.py
 ```
+
+On Windows the interpreter is `target\demo-venv\Scripts\python.exe`. Pass the built wheel's full filename to pip and set `$env:QUANTAEGIS_DEMO_LOCAL = "1"` before running the server. This setting selects the checkout's JS and Wasm files. The interpreter determines which Python package is loaded.
 
 ---
 
@@ -82,7 +92,7 @@ All three signed payloads use unsigned 32-bit big-endian (`u32 BE`) length prefi
 | **Receipt** | `quantaegis-demo-receipt-v1` | `submission_id`, `challenge_id`, `kem_name`, `aead_name`, `active_policy`, `policy_epoch`, `sha3_256(envelope)` (32 B), `received_at`, `client_signed` |
 
 - **SPKI equivalence**: `ML-KEM-768` RFC 9935 SPKI PEM is derived directly from the verified signed raw `ML-KEM-768` encapsulation key and checked for exact equality with `/api/v1/bootstrap`.
-- **Hybrid key formats**: `X-Wing` public keys are exchanged as raw bytes inside the signed key bundle frame, while the server's composite `MLDSA65-Ed25519-SHA512` verifying key (`server_sig_pk`, OID `1.3.6.1.5.5.7.6.48` finalized in RFC 10073; SPKI/PKCS#8 codecs not implemented in QuantAegis `v0.1.1`) is delivered as Base64url-encoded raw bytes in the top-level `/api/v1/bootstrap` field `server_sig_pk_b64u` outside the signed key bundle frame.
+- **Hybrid key formats**: `X-Wing` public keys are exchanged as raw bytes inside the signed key bundle frame, while the server's composite `MLDSA65-Ed25519-SHA512` verifying key (`server_sig_pk`, OID `1.3.6.1.5.5.7.6.48`, RFC 10073) is delivered as Base64url-encoded raw bytes in the top-level `/api/v1/bootstrap` field `server_sig_pk_b64u` outside the signed key bundle frame.
 - **Receipt verification**: The browser verifies the receipt signature against `server_sig_pk` **and** strictly matches `submission_id`, `challenge_id`, `kem_name`, `aead_name`, `sha3_256(envelope)`, and `client_signed` against what it sent.
 
 ### `QAEN` v1 Wire Format & Submission Pipeline
@@ -110,11 +120,9 @@ All three signed payloads use unsigned 32-bit big-endian (`u32 BE`) length prefi
 ## Memory Hygiene (Honest Scope)
 
 - **WASM KEM & signature exports**: `@quantaegis/wasm` wipes secret allocations with `quantaegis_wasm_zeroize_free` and scrubs 128 KiB of the WASM shadow stack via `quantaegis_wasm_scrub_stack`. Isolated tests (`wasm/test/quantaegis.test.mjs` and the UI's isolated direct-export probe without monkey-patching `WebAssembly.instantiate`) confirm **0 matches for selected 32-byte secret patterns** — this is a targeted verification check, not a blanket guarantee of zero residue across all browser/OS memory.
-- **`qa.shake256` / `qa.sha3_256` behavior (published `0.1.1` vs current `main` checkout)**:
-  - **Published npm `@quantaegis/wasm@0.1.1` (default mode)**: `qa.shake256` and `qa.sha3_256` release WASM buffers via `freePublic` without calling `scrubStack()`. Therefore, ephemeral KDF intermediates passed through `qa.shake256` in `static/qaen.mjs` are not explicitly zeroized inside WASM linear memory in published `0.1.1` (nor does instantiating a short-lived `WebAssembly.Instance` provide deterministic explicit zeroization). Long-term secret keys (`dk`, `sk`) are never passed to `qa.shake256`.
-  - **Current `main` / unreleased checkout (`QUANTAEGIS_DEMO_LOCAL=1`)**: `wasm/quantaegis.mjs` wipes SHA-3 and SHAKE WASM input/output buffers via `freeSecret` (`quantaegis_wasm_zeroize_free`) and invokes `scrubStack()` on exit.
-- **JS-owned buffers**: All JS-owned secret `Uint8Array` buffers (`sharedSecret`, `kdfInput`, `derived`, `key`, `nonce`, `plaintextBytes`, ephemeral `clientSk`) are cleared via `finally { buf.fill(0); }` and `pagehide`.
-- **Out of scope**: DOM `<textarea>` strings, immutable JS strings, WebCrypto internal `CryptoKey` backing storage, and Python immutable `bytes` (`dk`, `sk`, decrypted plaintext) cannot be zeroized by application code.
+- **Native Envelope**: The KEM shared secret and derived AEAD key and nonce stay inside Wasm. The Wasm implementation clears secret buffers and scrubs its shadow stack.
+- **JS-owned buffers**: The browser wipes the plaintext byte buffer in a `finally` block and wipes the ephemeral signing key on rotation and `pagehide`.
+- **Out of scope**: DOM `<textarea>` strings, immutable JS strings, and Python immutable `bytes` (`dk`, `sk`, decrypted plaintext) cannot be zeroized by application code.
 
 ---
 
@@ -126,9 +134,11 @@ From `examples/web-wasm-fastapi/`:
 # Python FastAPI unit & security boundary tests
 .venv/bin/python -m pytest -v tests/test_api.py
 
-# Node.js 20+ WebCrypto + @quantaegis/wasm <-> real FastAPI E2E interop tests
-node --test tests/e2e_interop.test.mjs
+# Native Wasm <-> FastAPI end-to-end interoperability
+npm test
 ```
+
+For checkout testing, set `QUANTAEGIS_DEMO_LOCAL=1` for both suites and `DEMO_PYTHON` to the checkout virtual environment's absolute Python path for `npm test`. The suites cover the archived QAEN v1 fixture, both KEMs, wrong AAD, replay and policy cutover. The Node suite also checks that FastAPI serves the selected mode's exact JS and Wasm bytes.
 
 ---
 

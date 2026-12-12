@@ -14,7 +14,7 @@
         <h1>QuantAegis PQC Secure Drop &amp; Policy Cutover</h1>
         <p class="subtitle">
           End-to-end <code>QAEN</code> v1 hybrid encryption (<code>X-Wing</code> / <code>ML-KEM-768</code> +
-          WebCrypto <code>AES-256-GCM</code>), RFC 10073 <code>MLDSA65-Ed25519-SHA512</code> binary-framed
+          <code>AES-256-GCM</code> in Wasm), RFC 10073 <code>MLDSA65-Ed25519-SHA512</code> binary-framed
           signatures, live <code>SecurityPolicy</code> cutover, and honest memory-hygiene boundaries.
         </p>
         <div class="trust-banner" role="note">
@@ -38,7 +38,7 @@
             <h2>0. Wasm Loader &amp; Signed Key Bundle</h2>
             <span class="badge badge-pending" id="bundle-badge">Loading&hellip;</span>
           </div>
-          <p class="muted" id="bootstrap-summary">Initializing @quantaegis/wasm (published npm <code>@quantaegis/wasm@0.1.1</code> binary: ~372 KiB / 381,144 B) and checking key bundle&hellip;</p>
+          <p class="muted" id="bootstrap-summary">Initializing native Wasm Envelope and checking the key bundle&hellip;</p>
           <dl class="kv-grid" id="bundle-meta">
             <div><dt>Wasm ABI / SDK</dt><dd id="meta-versions">&mdash;</dd></div>
             <div><dt>Bundle ID</dt><dd id="meta-bundle-id" class="mono">&mdash;</dd></div>
@@ -50,8 +50,7 @@
             <p class="small-note">
               X-Wing public keys are exchanged as raw bytes inside the length-prefixed signed key bundle frame,
               while the server's composite <code>MLDSA65-Ed25519-SHA512</code> verifying key
-              (OID <code>1.3.6.1.5.5.7.6.48</code> finalized in RFC 10073, SPKI/PKCS#8 codec not implemented in
-              <code>v0.1.1</code>) is delivered as Base64url-encoded raw bytes in the top-level
+              (OID <code>1.3.6.1.5.5.7.6.48</code>, RFC 10073) is delivered as Base64url-encoded raw bytes in the top-level
               <code>/api/v1/bootstrap</code> field <code>server_sig_pk_b64u</code> outside the signed frame.
             </p>
             <pre class="code-box" id="spki-pem-pre">&mdash;</pre>
@@ -205,9 +204,9 @@
           <pre class="code-box" id="hygiene-output">Click the button above to scan an isolated WASM instance for selected 32-byte secret patterns.</pre>
           <ul class="boundary-list">
             <li><strong>Checked in isolated test / CI:</strong> 0 matches for selected 32-byte secret slices (not a blanket zero-residue guarantee across all runtime memory).</li>
-            <li><strong><code>qa.shake256</code> / <code>qa.sha3_256</code> (published <code>0.1.1</code> vs <code>main</code> checkout):</strong> published npm <code>@quantaegis/wasm@0.1.1</code> releases hash/XOF WASM buffers via <code>freePublic</code> without <code>scrubStack()</code> (short-lived Instances also do not provide deterministic explicit zeroization), whereas the current <code>main</code> checkout (<code>QUANTAEGIS_DEMO_LOCAL=1</code>) wipes SHA-3/SHAKE WASM buffers via <code>freeSecret</code> and calls <code>scrubStack()</code>.</li>
+            <li><strong>Native Envelope:</strong> the KEM shared secret and derived AEAD key and nonce stay inside Wasm. The Wasm code clears secret buffers and scrubs the shadow stack.</li>
             <li><strong>JS-owned <code>Uint8Array</code> buffers:</strong> cleared via <code>finally &#123; buf.fill(0); &#125;</code> and <code>pagehide</code>.</li>
-            <li><strong>Out of scope:</strong> DOM textarea strings, JS strings, WebCrypto internal <code>CryptoKey</code> storage, and Python immutable <code>bytes</code>.</li>
+            <li><strong>Out of scope:</strong> DOM textarea strings, JS strings, and Python immutable <code>bytes</code>.</li>
           </ul>
         </article>
 
