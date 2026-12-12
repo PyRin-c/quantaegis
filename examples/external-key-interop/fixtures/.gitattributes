@@ -1,0 +1,3 @@
+*.bin binary
+*.der binary
+*.pem text eol=lf

@@ -1,0 +1,14 @@
+{
+  "schema": "quantaegis-usage-v1",
+  "observations": [
+    {"profile":"current","role":"kem","algorithm":"ML-KEM-768","evidence":"verified","decision":"allow","count":7},
+    {"profile":"current","role":"kem","algorithm":"ML-KEM-768","evidence":"verified","decision":"reject","count":1},
+    {"profile":"candidate","role":"kem","algorithm":"ML-KEM-768","evidence":"verified","decision":"allow","count":2},
+    {"profile":"candidate","role":"kem","algorithm":"X-Wing","evidence":"verified","decision":"allow","count":5},
+    {"profile":"candidate","role":"kem","algorithm":"ML-KEM-1024","evidence":"unverified","decision":"unknown","count":3},
+    {"profile":"current","role":"aead","algorithm":"AES-256-GCM","evidence":"declared","decision":"unknown","count":4},
+    {"profile":"candidate","role":"aead","algorithm":"ChaCha20-Poly1305","evidence":"failed","decision":"reject","count":1},
+    {"profile":"current","role":"signature","algorithm":"unknown","evidence":"absent","decision":"unknown","count":3},
+    {"profile":"candidate","role":"signature","algorithm":"ML-DSA-65","evidence":"verified","decision":"allow","count":2}
+  ]
+}

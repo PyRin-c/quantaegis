@@ -1,0 +1,47 @@
+name: External key interoperability
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "examples/external-key-interop/**"
+      - ".github/workflows/external-key-interop.yml"
+      - ".github/requirements/requirements-maturin.txt"
+      - ".github/requirements/requirements-ci-test.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - "crates/**"
+      - "python/quantaegis/**"
+
+permissions:
+  contents: read
+
+jobs:
+  public-keys:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: "1"
+      QUANTAEGIS_OPENSSL: /usr/bin/openssl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install the checkout wheel and pinned test tools
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r .github/requirements/requirements-maturin.txt -r .github/requirements/requirements-ci-test.txt
+          .venv/bin/maturin build --locked --out dist -i .venv/bin/python
+          .venv/bin/python -m pip install --no-index --no-deps dist/quantaegis-*-cp310-abi3-*.whl
+      - name: Check the offline verifier and both OpenSSL directions
+        run: |
+          .venv/bin/python -m mypy --strict examples/external-key-interop
+          .venv/bin/python -I -m unittest discover -s examples/external-key-interop -v
