@@ -30,6 +30,10 @@ Supply the **expected immutable logical record ID** from trusted external state,
 - `migrate` alone accepts QAEN v1 with ML-KEM-768 and the same signed frame as input. It restricts `CryptrecCategory3Plus` to this source, verifies under `HybridRequired` and seals the **original verified bytes** for the new X-Wing recipient. No re-signing or unsigned fallback is available. The source remains intact.
 - `inspect` prints **unauthenticated** version, KEM, AEAD and `kem_ct_len` for inventory. Even a corrupted ciphertext can yield a plausible report. Never select trust, policy or migration from this output.
 
+With their respective required KEMs, `open` and `migrate` accept both AEADs supported by SDK 0.2.0 (AES-256-GCM and ChaCha20-Poly1305). `seal` and `migrate` always produce AES-256-GCM envelopes.
+
+The inner signature authenticates the version, ID and plaintext. It does **not** establish the signer's intended recipient. A recipient can decrypt the record and re-encrypt the same signed frame for someone else under the same ID. The original signature will still verify.
+
 ## Encoding and limits
 
 Each `field(x)` is a four-byte unsigned big-endian byte length followed by exactly `x`. The signature uses the SDK's RFC 10073 composite algorithm with the context above.
@@ -67,4 +71,12 @@ python .github/scripts/verify-rust-vault.py
 cargo deny --manifest-path examples/rust-vault-cli/Cargo.toml --all-features --locked --config ./deny.toml check
 ```
 
-The script checks the registry SDK and `Cargo.lock`, then copies the sources and tests into a temporary workspace with an absolute checkout SDK path and the separate [CI lock](ci/Cargo.lock). It verifies `cargo metadata --locked` before formatting checks, Clippy, tests and the demo in both workspaces. After reviewing a dependency change, use `--refresh-lock` on the script to update the CI lock and review its diff. The example has its own dependency monitoring and stays outside the root workspace, SBOM, third-party notices and Python sdist.
+The script checks the registry SDK and `Cargo.lock`, then copies the sources and tests into a temporary workspace with an absolute checkout SDK path and the separate [CI lock](ci/Cargo.lock). It verifies `cargo metadata --locked` before formatting checks, Clippy, tests and the demo in both workspaces. The example has its own dependency monitoring and stays outside the root workspace, SBOM, third-party notices and Python sdist.
+
+Dependabot updates the example's `Cargo.lock` but leaves `ci/Cargo.lock` unchanged. After reviewing any dependency update, including a lockfile-only Dependabot PR, regenerate the CI lock from the public lock, review the diff and rerun the script without `--refresh-lock` to verify both locks. Include any CI lock changes in the same PR.
+
+```sh
+python .github/scripts/verify-rust-vault.py --refresh-lock
+git diff -- examples/rust-vault-cli/ci/Cargo.lock
+python .github/scripts/verify-rust-vault.py
+```

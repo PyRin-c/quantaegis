@@ -30,6 +30,10 @@ ID 以降はファイルパスです。鍵は SDK のバイナリ形式（公開
 - `migrate` だけが、同じ署名済みフレームを ML-KEM-768 で封入した QAEN v1 を移行元として受け付けます。`CryptrecCategory3Plus` の使用はこの移行元に限定し、署名を `HybridRequired` で検証した後、**元の署名済みバイト列をそのまま**新しい X-Wing 受信者向けに再封入します。再署名や署名なしの移行は行いません。元ファイルは残ります。
 - `inspect` が表示する版・KEM・AEAD・`kem_ct_len` は棚卸し用の**未認証の申告値**です。破損した暗号文でも表示できるため、信頼する鍵やポリシー、移行の判断には使えません。
 
+`open` と `migrate` は、それぞれの必須 KEM と組み合わせて、SDK 0.2.0 が対応する 2 種類の AEAD（AES-256-GCM と ChaCha20-Poly1305）を受け付けます。`seal` と `migrate` が出力する暗号文には常に AES-256-GCM を使います。
+
+内側の署名は版・ID・平文を認証します。**署名者が意図した受信者までは保証しません。** 受信者が復号した署名済みフレームを同じ ID のまま別の受信者向けに再封入しても、元の署名は検証を通ります。
+
 ## フレームと上限
 
 `field(x)` は符号なし 4 バイトのビッグエンディアンで表すバイト長と、その長さの `x` です。署名は SDK の RFC 10073 複合署名で、上記のコンテキストを使います。
@@ -67,4 +71,12 @@ python .github/scripts/verify-rust-vault.py
 cargo deny --manifest-path examples/rust-vault-cli/Cargo.toml --all-features --locked --config ./deny.toml check
 ```
 
-公開 SDK と `Cargo.lock` の確認後、一時ワークスペースにソースとテストをコピーし、チェックアウトした SDK の絶対パスと[専用の CI ロック](ci/Cargo.lock)を使います。両方で `cargo metadata --locked` の解決先を照合し、書式・Clippy・テスト・デモを検証します。依存変更を確認したらスクリプトに `--refresh-lock` を付けて CI ロックを更新し、差分を確認します。この例の依存関係は個別に監視し、ルートのワークスペース・SBOM・第三者ライセンス表示・Python sdist の対象から外しています。
+公開 SDK と `Cargo.lock` の確認後、一時ワークスペースにソースとテストをコピーし、チェックアウトした SDK の絶対パスと[専用の CI ロック](ci/Cargo.lock)を使います。両方で `cargo metadata --locked` の解決先を照合し、書式・Clippy・テスト・デモを検証します。この例の依存関係は個別に監視し、ルートのワークスペース・SBOM・第三者ライセンス表示・Python sdist の対象から外しています。
+
+Dependabot はこの例の `Cargo.lock` を更新しますが、`ci/Cargo.lock` は更新しません。ロックファイルだけを変更する Dependabot PR も含め、依存関係の更新内容を確認したら、公開版のロックから CI ロックを再生成します。差分を確認し、`--refresh-lock` を付けずに再実行して両方のロックを検証します。CI ロックの変更も同じ PR に含めてください。
+
+```sh
+python .github/scripts/verify-rust-vault.py --refresh-lock
+git diff -- examples/rust-vault-cli/ci/Cargo.lock
+python .github/scripts/verify-rust-vault.py
+```

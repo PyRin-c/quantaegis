@@ -8,7 +8,10 @@ use quantaegis_sdk::{
     SecurityPolicy::{self, CryptrecCategory3Plus as LEGACY, HybridRequired as HYBRID},
     SignatureAlgorithm::MlDsa65Ed25519,
 };
-use std::{fs, process::Command};
+use std::{
+    fs,
+    process::{Command, Output},
+};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -68,7 +71,7 @@ impl Fixture {
         Ok(fs::read(self.dir.path().join(name))?)
     }
 
-    fn cli(&self, args: &[&str], success: bool) -> Result<String> {
+    fn cli(&self, args: &[&str], success: bool) -> Result<Output> {
         let result = Command::new(env!("CARGO_BIN_EXE_rust-vault-cli"))
             .current_dir(self.dir.path())
             .args(args)
@@ -86,11 +89,11 @@ impl Fixture {
         for entry in self.dir.path().read_dir()? {
             assert!(!entry?.file_name().to_string_lossy().starts_with(".vault-"));
         }
-        Ok(String::from_utf8(result.stdout)?)
+        Ok(result)
     }
 
-    fn reject(&self, args: &[&str]) -> Result {
-        self.cli(args, false)?;
+    fn reject(&self, args: &[&str]) -> Result<String> {
+        let result = self.cli(args, false)?;
         assert!(
             !self
                 .dir
@@ -98,7 +101,7 @@ impl Fixture {
                 .join(args.last().ok_or("missing output")?)
                 .try_exists()?
         );
-        Ok(())
+        Ok(String::from_utf8(result.stderr)?)
     }
 
     // Seal independently as someone with the public key could do. Prove
@@ -166,14 +169,15 @@ fn seal_signs_the_canonical_message_and_inspect_cannot_detect_damage() -> Result
     f.signer.verifying.verify(HYBRID, signed, CTX, &sig)?;
     *ct.last_mut().ok_or("no tag")? ^= 1;
     f.write("sealed", &ct)?;
-    let report = f.cli(&["inspect", "sealed"], true)?;
+    let report = String::from_utf8(f.cli(&["inspect", "sealed"], true)?.stdout)?;
     assert_eq!(
         report.trim(),
         "UNAUTHENTICATED version=1 kem=X-Wing aead=AES-256-GCM kem_ct_len=1120"
     );
     f.reject(OPEN)?;
     f.write("sealed", &ct[..9])?;
-    f.reject(OPEN)
+    f.reject(OPEN)?;
+    Ok(())
 }
 
 #[test]
@@ -279,7 +283,8 @@ fn wrong_keys_aad_and_whole_file_substitution_produce_no_output() -> Result {
     )?;
     f.write("trusted", &f.signer.verifying.to_wire_bytes())?;
     f.cli(SEAL, true)?;
-    f.reject(OPEN)
+    f.reject(OPEN)?;
+    Ok(())
 }
 
 #[test]
@@ -300,6 +305,22 @@ fn retries_and_aliases_never_overwrite_inputs_or_outputs() -> Result {
     }
     assert_eq!(f.read("data")?, DATA);
     assert_eq!(f.read("sealed")?, sealed);
+    Ok(())
+}
+
+#[test]
+fn open_and_migrate_enforce_their_read_limits_before_parsing() -> Result {
+    for (command, input, kem_ct_len) in [(OPEN, "sealed", 1120), (MIGRATE, "legacy", 1088)] {
+        let f = Fixture::new()?;
+        // Invalid QAEN magic reaches the SDK only when the entire input fits.
+        let mut invalid = vec![0; 10 + kem_ct_len + MAX_FRAME + 16];
+        f.write(input, &invalid)?;
+        assert_eq!(f.reject(command)?.trim_end(), "vault: invalid ciphertext");
+
+        invalid.push(0);
+        f.write(input, &invalid)?;
+        assert_eq!(f.reject(command)?.trim_end(), "vault: input too large");
+    }
     Ok(())
 }
 
