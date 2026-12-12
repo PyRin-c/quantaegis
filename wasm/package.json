@@ -1,6 +1,6 @@
 {
   "name": "@quantaegis/wasm",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "QuantAegis standalone WebAssembly bindings (FIPS 202/203/204/205 + X-Wing + MLDSA65-Ed25519-SHA512) for Browsers, Node.js, Deno, Bun, and Cloudflare Workers.",
   "repository": {
     "type": "git",

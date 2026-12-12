@@ -23,9 +23,9 @@ default = []
 dev-os-getrandom = []
 
 [dependencies]
-quantaegis-core = { version = "0.2.0", path = "../quantaegis-core", default-features = false, features = ["std"] }
-quantaegis-drbg = { version = "0.2.0", path = "../quantaegis-drbg", default-features = false, features = ["std"] }
-quantaegis-fips = { version = "0.2.0", path = "../quantaegis-fips", default-features = false, features = ["std"] }
+quantaegis-core = { version = "0.3.0", path = "../quantaegis-core", default-features = false, features = ["std"] }
+quantaegis-drbg = { version = "0.3.0", path = "../quantaegis-drbg", default-features = false, features = ["std"] }
+quantaegis-fips = { version = "0.3.0", path = "../quantaegis-fips", default-features = false, features = ["std"] }
 
 # Cryptographic module C/OS boundary: `unsafe` is strictly scoped to validated Linux syscall /
 # glibc loader FFI and C ABI pointer conversions, while Layer 1 core crates remain `#![forbid(unsafe_code)]`.

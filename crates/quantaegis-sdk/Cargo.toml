@@ -24,12 +24,12 @@ os-rng = ["dep:getrandom"]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = { version = "0.4", optional = true }
-quantaegis-core = { version = "0.2.0", path = "../quantaegis-core", features = ["std"] }
-quantaegis-hybrid = { version = "0.2.0", path = "../quantaegis-hybrid", features = ["std"] }
-quantaegis-ml-dsa = { version = "0.2.0", path = "../quantaegis-ml-dsa", features = ["std"] }
-quantaegis-ml-kem = { version = "0.2.0", path = "../quantaegis-ml-kem", features = ["std", "hazmat"] }
-quantaegis-sha3 = { version = "0.2.0", path = "../quantaegis-sha3", features = ["std"] }
-quantaegis-slh-dsa = { version = "0.2.0", path = "../quantaegis-slh-dsa", features = ["std"] }
+quantaegis-core = { version = "0.3.0", path = "../quantaegis-core", features = ["std"] }
+quantaegis-hybrid = { version = "0.3.0", path = "../quantaegis-hybrid", features = ["std"] }
+quantaegis-ml-dsa = { version = "0.3.0", path = "../quantaegis-ml-dsa", features = ["std"] }
+quantaegis-ml-kem = { version = "0.3.0", path = "../quantaegis-ml-kem", features = ["std", "hazmat"] }
+quantaegis-sha3 = { version = "0.3.0", path = "../quantaegis-sha3", features = ["std"] }
+quantaegis-slh-dsa = { version = "0.3.0", path = "../quantaegis-slh-dsa", features = ["std"] }
 
 [lints]
 workspace = true
