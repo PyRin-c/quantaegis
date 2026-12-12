@@ -4,6 +4,7 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 
 | やりたいこと（ユースケース） | 構成 | サンプル |
 | --- | --- | --- |
+| 既存の出力を上書きせず、小さなファイルの署名・暗号化・移行を試す | Rust（`quantaegis-sdk = "=0.2.0"`） | [Rust ファイル保管 CLI](https://github.com/PyRin-c/quantaegis/tree/main/examples/rust-vault-cli) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.ja.md) |
 | 既存の X.509 PKI（CA / CSR / leaf 証明書検証）と QuantAegis の ML-DSA-65 アプリ署名を連携する | Python + OpenSSL 3.5 LTS（`default` provider） | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md) |
 | RFC 9964 純 `ML-DSA-65` バックチャネル JWT の厳格検証・3 段階無停止鍵ローテ・BFF 4 KB Cookie 境界を試す | Python（`quantaegis` + 標準ライブラリ、任意で Node `>= 24.6` 相互運用） | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.ja.md) |
 | C11 バイナリと Python 間でリリース manifest 検証（`MLDSA65-Ed25519-SHA512`＋`SHA3-256`）と `X-Wing` 鍵交換を行う | C11（`quantaegis-ffi` アーカイブ）+ Python（`quantaegis`） | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md) |
@@ -11,6 +12,12 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 | RSA などで保護した保存データを X-Wing へ段階移行する | Python（`cryptography` + `quantaegis`） | [従来の暗号からポスト量子暗号へ移行する](legacy-migration.md) |
 | 既存の QuantAegis エンベロープ移行・署名鍵ローテーション・SPKI 公開鍵の取り込みを行う | Python / Rust SDK | [SDK を使う](sdk.md) |
 | C11 共有ライブラリから主要アルゴリズムを一通り呼び出す | C11（`libquantaegis_ffi`） | [C ABI ガイド](c.md) · [`smoke.c`](../reference/smoke.c) |
+
+## Rust ファイル保管 CLI で小さなファイルに署名する
+
+受信者の公開鍵を知る人は誰でも暗号文を作れます。[Rust ファイル保管 CLI](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.ja.md) は版・外部レコード ID・平文に `MLDSA65-Ed25519-SHA512` で署名します。通常は X-Wing を必須とし、別途信頼した鍵で内側の署名を検証してからファイルを出力します。`migrate` のみが署名済みの ML-KEM-768 レコードを読み、検証済みのバイト列をそのまま再暗号化します。データの鮮度は利用者側で別途管理します。
+
+リポジトリのルートで `cargo run --locked --manifest-path examples/rust-vault-cli/Cargo.toml -- demo` を実行すると、一時鍵で暗号化から復号まで試せます。
 
 ## OpenSSL 3.5 LTS との X.509 PKI 連携（`examples/openssl-x509-interop/`）
 

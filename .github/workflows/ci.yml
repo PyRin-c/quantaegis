@@ -169,13 +169,32 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ubuntu-test
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Determine whether to test the Rust vault CLI
+        id: vault
+        env:
+          FULL_NATIVE_KATS: ${{ inputs.full_native_kats }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: python3 .github/scripts/verify-rust-vault.py --gate
+      - name: Test Rust vault CLI (crates.io and checkout SDK)
+        if: steps.vault.outputs.run == 'true'
+        run: python3 .github/scripts/verify-rust-vault.py
+      - name: Enforce deny.toml on the standalone Rust vault CLI
+        if: steps.vault.outputs.run == 'true'
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ./examples/rust-vault-cli/Cargo.toml
+          arguments: --all-features --locked --config ./deny.toml
       - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets
@@ -557,9 +576,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - id: py314t
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -576,6 +598,16 @@ jobs:
         with:
           prefix-key: windows
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Determine whether to test the Rust vault CLI
+        id: vault
+        env:
+          FULL_NATIVE_KATS: ${{ inputs.full_native_kats }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: python .github/scripts/verify-rust-vault.py --gate
+      - name: Test Rust vault CLI (crates.io and checkout SDK)
+        if: steps.vault.outputs.run == 'true'
+        run: python .github/scripts/verify-rust-vault.py
       - name: Run Rust workspace, doctest, and xtask tests
         shell: pwsh
         run: |

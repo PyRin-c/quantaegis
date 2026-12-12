@@ -8,7 +8,7 @@ QuantAegis は、耐量子の鍵確立とデジタル署名を扱う Rust 製ツ
 | アプリに暗号化・署名を組み込み、方式や鍵を段階的に更新する | [SDK を使う](sdk.md) |
 | 受信者の公開鍵で本文を暗号化し、秘密鍵で開く | [受信者にメッセージを送る](encrypt.md) |
 | 配布したファイルの作成元と内容を確かめる | [配布ファイルに署名する](sign.md) |
-| OpenSSL 3.5 X.509 連携、RFC 9964 ML-DSA-65 JWT、C11 FFI、WebAssembly + FastAPI など独立サンプルを試す | [ユースケース別サンプル一覧](examples.md) |
+| Rust ファイル保管 CLI、OpenSSL 3.5 X.509 連携、RFC 9964 ML-DSA-65 JWT、C11 FFI、WebAssembly + FastAPI など独立サンプルを試す | [ユースケース別サンプル一覧](examples.md) |
 | 鍵共有・署名・ハッシュの違いをつかむ | [鍵・暗号化・署名の役割](basics.md) |
 | 手元の言語で使える方式、型、エラーを調べる | [言語別の対応表](api.md) |
 | 実装の境界や検証の範囲を調べる | [構成とエンベロープ形式](architecture.md) · [テストと監査状況](verification.md) |

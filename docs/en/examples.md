@@ -4,6 +4,7 @@ QuantAegis includes runnable examples under the repository's `examples/` directo
 
 | Use case | Stack | Example |
 | --- | --- | --- |
+| Sign, seal and migrate small files without overwriting existing output | Rust (`quantaegis-sdk = "=0.2.0"`) | [Rust vault CLI](https://github.com/PyRin-c/quantaegis/tree/main/examples/rust-vault-cli) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.md) |
 | Bridge existing X.509 PKI (CA / CSR / leaf verification) with QuantAegis ML-DSA-65 application signatures | Python + OpenSSL 3.5 LTS (`default` provider) | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md) |
 | Issue and strictly verify RFC 9964 pure `ML-DSA-65` backchannel JWTs with 3-stage key rotation and a BFF 4 KB cookie boundary | Python (`quantaegis` + stdlib; optional Node `>= 24.6` interop peer) | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.md) |
 | Verify signed release manifests (`MLDSA65-Ed25519-SHA512` + `SHA3-256`) and run `X-Wing` hybrid key exchange across C11 and Python | C11 (`quantaegis-ffi` archive) + Python (`quantaegis`) | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.md) |
@@ -11,6 +12,12 @@ QuantAegis includes runnable examples under the repository's `examples/` directo
 | Migrate RSA-protected stored records to X-Wing | Python (`cryptography` + `quantaegis`) | [Migrate from classical cryptography](legacy-migration.md) |
 | Migrate existing QuantAegis envelopes, rotate signing keys, or import SPKI keys | Python / Rust SDK | [Use the SDK](sdk.md) |
 | Call the C11 shared library across all core and hybrid primitives | C11 (`libquantaegis_ffi`) | [C ABI guide](c.md) · [`smoke.c`](../reference/smoke.c) |
+
+## Signed small files with the Rust vault CLI
+
+Anyone with the recipient's public key can create an envelope. The [Rust vault CLI](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.md) signs the version, external record ID and plaintext with `MLDSA65-Ed25519-SHA512`. It requires X-Wing for normal use and checks the inner signature with a separately trusted key before writing a file. Only `migrate` reads signed ML-KEM-768 records and re-encrypts the exact verified bytes. The caller tracks freshness separately.
+
+Run `cargo run --locked --manifest-path examples/rust-vault-cli/Cargo.toml -- demo` from the repository root to try a round trip with disposable keys.
 
 ## X.509 PKI interop with OpenSSL 3.5 LTS (`examples/openssl-x509-interop/`)
 
