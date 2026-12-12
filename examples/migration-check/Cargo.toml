@@ -1,0 +1,22 @@
+[package]
+name = "migration-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+quantaegis-core = { path = "../../crates/quantaegis-core" }
+quantaegis-sdk = { path = "../../crates/quantaegis-sdk" }
+zeroize = "1.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
