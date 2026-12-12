@@ -20,6 +20,8 @@ SDK が crates.io に公開されているバージョンでは、アプリケ�
 
 X-Wing への移行とポリシーの切り替えは[Rust の SDK 使用例](sdk.md#rust-で同じ移行を試す)を参照してください。
 
+ファイルの作成元も確認するには、[Rust ファイル保管 CLI](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.ja.md) を試してください。レコード ID と本文に対する署名を検証してから、平文または移行後の暗号文を書き出します。
+
 個別のプリミティブで乱数を必要とする操作には `CryptoRng` 実装を渡します。上の SDK 例では鍵生成とカプセル化の乱数を SDK が OS から取得します。
 
 `Envelope::open` は本文の認証前に、ヘッダの KEM とポリシー・受信鍵を照合します。この段階で `Error::PolicyViolation` または `Error::InvalidDecapsulationKey` が返ることがあります。
