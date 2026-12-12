@@ -24,7 +24,7 @@ import {
   encodeSubmitFrame,
   hexToBytes,
 } from "/static/framing.mjs";
-import { sealQaenV1 } from "/static/qaen.mjs";
+import { requireNativeEnvelope, sealQaenV1 } from "/static/qaen.mjs";
 
 const textEncoder = new TextEncoder();
 
@@ -80,7 +80,7 @@ function updateChecklist() {
   setBadge($("checklist-badge"), `${count} / 4`, count === 4 ? "ok" : "muted");
 
   const abi = state.qa ? state.qa.abiVersion : "unknown";
-  const sdkVer = state.bootstrap?.quantaegis_version ?? "0.1.1";
+  const sdkVer = state.bootstrap?.quantaegis_version ?? "unknown";
   const envSummary = `Wasm ABI v${abi}, quantaegis ${sdkVer}, checklist ${count}/4`;
   const url = new URL("https://github.com/PyRin-c/quantaegis/issues/new");
   url.searchParams.set("template", "demo_feedback.yml");
@@ -296,7 +296,7 @@ async function buildAndSubmitDrop({ kemName, plaintextStr, signClient, corruptAa
   let clientSig = null;
 
   try {
-    sealed = await sealQaenV1(state.qa, kemName, recipientEk, plaintextBytes, callerAad);
+    sealed = sealQaenV1(state.qa, kemName, recipientEk, plaintextBytes, callerAad);
     envelopeSha3 = state.qa.sha3_256(sealed.envelope);
     if (signClient) {
       const submitFrame = encodeSubmitFrame({
@@ -658,6 +658,7 @@ async function init() {
   try {
     const wasmModule = await fetchAndCompileWasm("/vendor/quantaegis/quantaegis_wasm.wasm");
     const qa = await initQuantAegisWasm(wasmModule);
+    requireNativeEnvelope(qa);
     state.wasmModule = wasmModule;
     state.qa = qa;
 

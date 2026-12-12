@@ -1,8 +1,8 @@
 /**
- * Node.js 20+ WebCrypto + @quantaegis/wasm <-> Real FastAPI E2E Interop Suite.
+ * Node.js 20+ native @quantaegis/wasm <-> FastAPI E2E interoperability.
  *
  * Dual-mode asset loading:
- *   - Default: uses `node_modules/@quantaegis/wasm/` (published npm 0.1.1).
+ *   - Default: uses `node_modules/@quantaegis/wasm/` (published npm 0.2.0).
  *   - `QUANTAEGIS_DEMO_LOCAL=1`: uses checked-out `wasm/quantaegis.mjs` +
  *     `target/wasm32-unknown-unknown/release/quantaegis_wasm.wasm` (or `QUANTAEGIS_WASM_PATH`).
  */
@@ -30,33 +30,25 @@ import {
   encodeSubmitFrame,
   hexToBytes,
 } from "../static/framing.mjs";
-import {
-  FIXED_HEADER_LEN,
-  inspectQaenV1,
-  openQaenV1,
-  sealQaenV1,
-  sealQaenV1WithKemOutput,
-} from "../static/qaen.mjs";
+import { openQaenV1, requireNativeEnvelope, sealQaenV1 } from "../static/qaen.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(DEMO_DIR, "..", "..");
 const LOCAL_MODE = process.env.QUANTAEGIS_DEMO_LOCAL === "1";
+const NPM_PACKAGE = path.join(DEMO_DIR, "node_modules", "@quantaegis", "wasm");
+const MJS_PATH = path.join(LOCAL_MODE ? path.join(REPO_ROOT, "wasm") : NPM_PACKAGE, "quantaegis.mjs");
+const WASM_PATH = LOCAL_MODE
+  ? process.env.QUANTAEGIS_WASM_PATH ||
+    path.join(REPO_ROOT, "target", "wasm32-unknown-unknown", "release", "quantaegis_wasm.wasm")
+  : path.join(NPM_PACKAGE, "quantaegis_wasm.wasm");
 
 async function loadWasmArtifacts() {
-  const mjsPath = LOCAL_MODE
-    ? path.join(REPO_ROOT, "wasm", "quantaegis.mjs")
-    : path.join(DEMO_DIR, "node_modules", "@quantaegis", "wasm", "quantaegis.mjs");
-  const wasmPath = LOCAL_MODE
-    ? process.env.QUANTAEGIS_WASM_PATH ||
-      path.join(REPO_ROOT, "target", "wasm32-unknown-unknown", "release", "quantaegis_wasm.wasm")
-    : path.join(DEMO_DIR, "node_modules", "@quantaegis", "wasm", "quantaegis_wasm.wasm");
-
-  const mod = await import(pathToFileURL(mjsPath).href);
-  const wasmBytes = await readFile(wasmPath);
+  const mod = await import(pathToFileURL(MJS_PATH).href);
+  const wasmBytes = await readFile(WASM_PATH);
   const wasmModule = await WebAssembly.compile(wasmBytes);
   const qa = await mod.initQuantAegisWasm(wasmModule);
-  return { qa, wasmModule, QuantAegisWasmError: mod.QuantAegisWasmError, wasmBytes };
+  return { qa, wasmModule, QuantAegisWasmError: mod.QuantAegisWasmError };
 }
 
 function resolvePythonExecutable() {
@@ -120,11 +112,13 @@ async function startFastApiServer({ allowPolicyToggle }) {
     const m = /QUANTAEGIS_DEMO_ADMIN_TOKEN=([A-Za-z0-9_-]+)/.exec(stderrBuf);
     if (m) adminToken = m[1];
   });
+  const safeStderr = () =>
+    stderrBuf.replace(/QUANTAEGIS_DEMO_ADMIN_TOKEN=[^\r\n]*/g, "QUANTAEGIS_DEMO_ADMIN_TOKEN=[redacted]");
 
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
-      throw new Error(`FastAPI exited early (${child.exitCode}): ${stderrBuf}`);
+      throw new Error(`FastAPI exited early (${child.exitCode}): ${safeStderr()}`);
     }
     try {
       const resp = await fetch(`${baseUrl}/api/v1/bootstrap`);
@@ -156,7 +150,7 @@ async function startFastApiServer({ allowPolicyToggle }) {
   }
 
   child.kill("SIGKILL");
-  throw new Error(`Timed out waiting for FastAPI on ${baseUrl}. stderr:\n${stderrBuf}`);
+  throw new Error(`Timed out waiting for FastAPI on ${baseUrl}. stderr:\n${safeStderr()}`);
 }
 
 const textEncoder = new TextEncoder();
@@ -217,39 +211,45 @@ test("Python and JS binary framing vectors match byte-for-byte (keybundle, submi
   assert.equal(deriveMlKem768SpkiPem(rawEk768), vectors.spki_pem_768.expected_pem);
 });
 
-test("qaen.mjs matches archived QAEN v1 fixture (1,166 B) on both open and deterministic seal", async () => {
+test("The demo requires native Wasm Envelope and AgileKem", async () => {
   const { qa } = await loadWasmArtifacts();
+  assert.equal(qa.abiVersion, 2);
+  requireNativeEnvelope(qa);
+  if (!LOCAL_MODE) {
+    const pkg = JSON.parse(await readFile(path.join(NPM_PACKAGE, "package.json"), "utf8"));
+    assert.equal(pkg.version, "0.2.0");
+  }
+
+  for (const incomplete of [{ ...qa, Envelope: undefined }, { ...qa, AgileKem: undefined }]) {
+    const missingApis = /requires native Wasm Envelope and AgileKem/;
+    assert.throws(() => requireNativeEnvelope(incomplete), missingApis);
+    assert.throws(() => sealQaenV1(incomplete), missingApis);
+    assert.throws(() => openQaenV1(incomplete), missingApis);
+  }
+});
+
+test("Native Wasm opens the archived QAEN v1 fixture and rejects altered AAD or tag", async () => {
+  const { qa, QuantAegisWasmError } = await loadWasmArtifacts();
   const fixtureDir = path.join(REPO_ROOT, "crates", "quantaegis-sdk", "tests", "fixtures", "envelope_v1");
   const fixtureEnv = new Uint8Array(await readFile(path.join(fixtureDir, "corpus", "aes-256-gcm.bin")));
   const recipientDk = new Uint8Array(await readFile(path.join(fixtureDir, "recipient.bin")));
 
   assert.equal(fixtureEnv.length, 1166);
-  const info = inspectQaenV1(fixtureEnv);
-  assert.equal(info.kemName, "X-Wing");
-  assert.equal(info.aeadName, "AES-256-GCM");
-  assert.equal(info.kemCtLen, 1120);
-
   const aad = textEncoder.encode("quantaegis-fuzz-aad");
-  const recoveredPt = await openQaenV1(qa, "X-Wing", recipientDk, fixtureEnv, aad);
-  assert.equal(textDecoder.decode(recoveredPt), "archived envelope v1");
-
-  // Re-seal using the exact KEM ciphertext and decapsulated shared secret from the fixture
-  // and verify byte-for-byte identity with the 1,166-byte archived Rust SDK fixture.
-  const kemCt = fixtureEnv.subarray(FIXED_HEADER_LEN, info.headerLen);
-  const sharedSecret = qa.XWing.decaps(recipientDk, kemCt);
+  const badTag = fixtureEnv.slice();
+  badTag[badTag.length - 1] ^= 1;
+  const authenticationFailed = (err) => err instanceof QuantAegisWasmError && err.code === -14;
+  let recoveredPt;
   try {
-    const resealed = await sealQaenV1WithKemOutput(
-      qa,
-      "X-Wing",
-      kemCt,
-      sharedSecret,
-      recoveredPt,
-      aad,
+    recoveredPt = openQaenV1(qa, "X-Wing", recipientDk, fixtureEnv, aad);
+    assert.equal(textDecoder.decode(recoveredPt), "archived envelope v1");
+    assert.throws(
+      () => openQaenV1(qa, "X-Wing", recipientDk, fixtureEnv, textEncoder.encode("wrong-aad")),
+      authenticationFailed,
     );
-    assert.equal(resealed.envelope.length, 1166);
-    assert.deepEqual(resealed.envelope, fixtureEnv);
+    assert.throws(() => openQaenV1(qa, "X-Wing", recipientDk, badTag, aad), authenticationFailed);
   } finally {
-    sharedSecret.fill(0);
+    recoveredPt?.fill(0);
     recipientDk.fill(0);
   }
 });
@@ -271,6 +271,10 @@ test("Default FastAPI server enforces CSP, application/wasm MIME, whitelist stat
     const wasmResp = await fetch(`${server.baseUrl}/vendor/quantaegis/quantaegis_wasm.wasm`);
     assert.equal(wasmResp.status, 200);
     assert.ok(wasmResp.headers.get("content-type")?.startsWith("application/wasm"));
+    assert.deepEqual(Buffer.from(await wasmResp.arrayBuffer()), await readFile(WASM_PATH));
+    const mjsResp = await fetch(`${server.baseUrl}/vendor/quantaegis/quantaegis.mjs`);
+    assert.equal(mjsResp.status, 200);
+    assert.deepEqual(Buffer.from(await mjsResp.arrayBuffer()), await readFile(MJS_PATH));
 
     const forbiddenStatic = await fetch(`${server.baseUrl}/vendor/quantaegis/package.json`);
     assert.equal(forbiddenStatic.status, 404);
@@ -291,6 +295,7 @@ test("Default FastAPI server enforces CSP, application/wasm MIME, whitelist stat
 
 test("Full E2E: Wasm <-> FastAPI (both KEMs, wrong AAD, cutover with fresh challenge, concurrent replay, receipt AND-gate, admin guards)", async () => {
   const { qa, QuantAegisWasmError } = await loadWasmArtifacts();
+  const envelopeQa = { Envelope: qa.Envelope, AgileKem: qa.AgileKem };
   const server = await startFastApiServer({ allowPolicyToggle: true });
 
   const clientKp = qa.MlDsa65Ed25519.keygen();
@@ -307,6 +312,7 @@ test("Full E2E: Wasm <-> FastAPI (both KEMs, wrong AAD, cutover with fresh chall
     const bootResp = await fetch(`${server.baseUrl}/api/v1/bootstrap`);
     assert.equal(bootResp.status, 200);
     const boot = await bootResp.json();
+    if (!LOCAL_MODE) assert.equal(boot.quantaegis_version, "0.2.0");
     assert.equal(boot.policy_toggle_enabled, true);
     assert.equal(boot.active_policy, "cryptrec_category3_plus");
     assert.equal(boot.policy_epoch, 1);
@@ -348,8 +354,7 @@ test("Full E2E: Wasm <-> FastAPI (both KEMs, wrong AAD, cutover with fresh chall
       const ptBytes = textEncoder.encode(plaintext);
       let sealed;
       try {
-        sealed = await sealQaenV1(qa, kemName, ek, ptBytes, aad);
-        assert.equal(sealed.backend, LOCAL_MODE ? "native-wasm" : "webcrypto-bridge");
+        sealed = sealQaenV1(envelopeQa, kemName, ek, ptBytes, aad);
       } finally {
         ptBytes.fill(0);
       }
