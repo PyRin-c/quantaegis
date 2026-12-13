@@ -25,15 +25,18 @@ from quantaegis import (
     QuantAegisError,
     SecurityPolicy,
     SlhDsaShake128f,
+    UnsupportedAlgorithmError,
     VerificationError,
     XWing,
     ml_dsa_private_from_pkcs8_der,
     ml_dsa_private_from_pkcs8_pem,
     ml_dsa_public_to_spki_der,
+    ml_dsa_public_to_spki_pem,
     ml_dsa_seed_to_pkcs8_der,
     ml_dsa_seed_to_pkcs8_pem,
     ml_kem_private_from_pkcs8_der,
     ml_kem_private_from_pkcs8_pem,
+    ml_kem_public_to_spki_der,
     ml_kem_public_to_spki_pem,
     ml_kem_seed_to_pkcs8_der,
     ml_kem_seed_to_pkcs8_pem,
@@ -43,6 +46,8 @@ from quantaegis import (
     slh_dsa_private_from_pkcs8_pem,
     slh_dsa_private_to_pkcs8_der,
     slh_dsa_private_to_pkcs8_pem,
+    slh_dsa_public_to_spki_der,
+    slh_dsa_public_to_spki_pem,
 )
 
 HYBRID = SecurityPolicy.HYBRID_REQUIRED
@@ -381,7 +386,15 @@ def test_codec_wrong_length_keys_and_seeds() -> None:
     with pytest.raises(InvalidKeyError):
         ml_kem_public_to_spki_pem("ml-kem-768", b"\x00" * 10)
     with pytest.raises(InvalidKeyError):
+        ml_kem_public_to_spki_der("ml-kem-768", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
+        ml_dsa_public_to_spki_pem("ml-dsa-65", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
         ml_dsa_public_to_spki_der("ml-dsa-65", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
+        slh_dsa_public_to_spki_pem("slh-dsa-shake-128f", b"\x00" * 10)
+    with pytest.raises(InvalidKeyError):
+        slh_dsa_public_to_spki_der("slh-dsa-shake-128f", b"\x00" * 10)
     with pytest.raises(InvalidKeyError):
         slh_dsa_private_to_pkcs8_pem("slh-dsa-shake-128f", b"\x00" * 10)
     with pytest.raises(InvalidKeyError):
@@ -399,6 +412,73 @@ def test_codec_wrong_length_keys_and_seeds() -> None:
         "SLH-DSA-SHAKE-128f",
         slh_sk,
     )
+
+
+def test_codec_unsupported_family_raises_before_length_check() -> None:
+    xwing_ek, xwing_dk = XWing.keygen()
+    mldsa_pk, mldsa_sk = MlDsa65.keygen()
+    slh_pk, slh_sk = SlhDsaShake128f.keygen()
+    comp_pk, comp_sk = MlDsa65Ed25519.keygen()
+
+    # Every RFC 9935 / 9881 / 9909 encoder must validate that the algorithm belongs to the
+    # RFC's supported family before checking raw key or seed lengths, raising
+    # `UnsupportedAlgorithmError` (never `InvalidKeyError`) regardless of payload length.
+    cases = [
+        # RFC 9935 (ML-KEM-512 / 768 / 1024 only)
+        (ml_kem_public_to_spki_pem, ("x-wing", "xwing", "rsa-2048"), (xwing_ek, b"bad", b"")),
+        (ml_kem_public_to_spki_der, ("x-wing", "xwing", "rsa-2048"), (xwing_ek, b"bad", b"")),
+        (ml_kem_seed_to_pkcs8_pem, ("x-wing", "xwing", "rsa-2048"), (xwing_dk, b"A" * 32, b"bad", b"")),
+        (ml_kem_seed_to_pkcs8_der, ("x-wing", "xwing", "rsa-2048"), (xwing_dk, b"A" * 32, b"bad", b"")),
+        # RFC 9881 (ML-DSA-44 / 65 / 87 only)
+        (
+            ml_dsa_public_to_spki_pem,
+            ("slh-dsa-shake-128f", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (slh_pk, comp_pk, b"bad", b""),
+        ),
+        (
+            ml_dsa_public_to_spki_der,
+            ("slh-dsa-shake-128f", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (slh_pk, comp_pk, b"bad", b""),
+        ),
+        (
+            ml_dsa_seed_to_pkcs8_pem,
+            ("slh-dsa-shake-128f", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (slh_sk, comp_sk, b"A" * 32, b"bad", b""),
+        ),
+        (
+            ml_dsa_seed_to_pkcs8_der,
+            ("slh-dsa-shake-128f", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (slh_sk, comp_sk, b"A" * 32, b"bad", b""),
+        ),
+        # RFC 9909 (SLH-DSA-SHAKE-* only)
+        (
+            slh_dsa_public_to_spki_pem,
+            ("ml-dsa-65", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (mldsa_pk, comp_pk, b"bad", b""),
+        ),
+        (
+            slh_dsa_public_to_spki_der,
+            ("ml-dsa-65", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (mldsa_pk, comp_pk, b"bad", b""),
+        ),
+        (
+            slh_dsa_private_to_pkcs8_pem,
+            ("ml-dsa-65", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (mldsa_sk, comp_sk, b"bad", b""),
+        ),
+        (
+            slh_dsa_private_to_pkcs8_der,
+            ("ml-dsa-65", "mldsa65-ed25519-sha512", "ecdsa-p256"),
+            (mldsa_sk, comp_sk, b"bad", b""),
+        ),
+    ]
+
+    for fn, algorithms, payloads in cases:
+        for alg in algorithms:
+            for payload in payloads:
+                with pytest.raises(UnsupportedAlgorithmError) as excinfo:
+                    fn(alg, payload)
+                assert excinfo.type is UnsupportedAlgorithmError
 
 
 # --- RFC 5958 version 1 private keys that carry the public key ---------------------------
