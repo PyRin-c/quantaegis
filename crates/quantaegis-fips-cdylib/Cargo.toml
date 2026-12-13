@@ -14,6 +14,10 @@ name = "quantaegis_fips"
 crate-type = ["cdylib"]
 doc = false
 
+[[test]]
+name = "c_api_non_operational_state"
+harness = false
+
 [features]
 # Default profile: Production FIPS 140-3 IG D.U Case 4 Linux AF_ALG parent RBGC (`drbg_nopr_hmac_sha256`).
 default = []

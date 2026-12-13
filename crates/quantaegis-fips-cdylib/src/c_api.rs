@@ -1517,106 +1517,742 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "exercises raw Linux SYS_getpid/SYS_mmap syscalls; covered by native Linux CI"
-    )]
-    fn c_api_shake_non_operational_states_reject_huge_out_len_before_alloc() {
-        let mut buf = [0xAAu8; 64];
-        buf[..3].copy_from_slice(b"abc");
-        // SAFETY: `buf` has 64 bytes; offset 32 is strictly past `buf[..3]` so `out_span` cannot
-        // overlap `msg_span` even for `isize::MAX`.
-        let out_ptr = unsafe { buf.as_mut_ptr().add(32) };
-        let huge_len = max_slice_len().min(usize::MAX - out_ptr.addr());
-        assert!(huge_len >= (1usize << 30));
-
-        // 1. Uninitialized: MUST return SELF_TEST_FAILED (-7), NOT ALLOC_FAILED (-12).
-        // SAFETY: Non-operational module fails before touching `out_ptr`.
-        unsafe {
-            assert_eq!(
-                quantaegis_fips_shake128(ptr::null(), 0, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
-            );
-            assert_eq!(
-                quantaegis_fips_shake256(ptr::null(), 0, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
-            );
-            assert_eq!(
-                quantaegis_fips_shake128(buf.as_ptr(), 3, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
-            );
-            assert_eq!(
-                quantaegis_fips_shake256(buf.as_ptr(), 3, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
-            );
-        }
-        assert_eq!(buf[32], 0xAA);
-
-        // 2. Zeroized: MUST return SELF_TEST_FAILED (-7), NOT ALLOC_FAILED (-12).
-        assert_eq!(quantaegis_fips_zeroize_all(), QUANTAEGIS_FIPS_OK);
-        let mut st = QuantaegisFipsStatus {
-            state: 99,
-            approved_mode: 99,
-            reserved: [0; 3],
-            active_handles: 99,
+    #[allow(clippy::too_many_lines)]
+    fn c_api_ml_kem_argument_guards_work_without_mutating_global_state() {
+        let mut handle_out = QuantaegisFipsHandle {
+            table_id: 0x1111_2222,
+            slot: 0x3333_4444,
+            generation: 0x5555_6666_7777_8888,
+            algorithm: 0,
+            usage: 0,
+            reserved: [0; 6],
         };
-        assert_eq!(
-            // SAFETY: `st` is a valid aligned stack struct.
-            unsafe { quantaegis_fips_show_status(&raw mut st) },
-            QUANTAEGIS_FIPS_OK
-        );
-        assert_eq!(st.state, QUANTAEGIS_FIPS_STATE_ZEROIZED);
+        let handle_sentinel = handle_out;
+        let dummy_kem_handle = QuantaegisFipsHandle {
+            table_id: 1,
+            slot: 0,
+            generation: 1,
+            algorithm: KeyAlgorithm::MlKem768.to_u8(),
+            usage: quantaegis_fips::KeyUsage::MlKemStatic.to_u8(),
+            reserved: [0; 6],
+        };
 
-        // SAFETY: Zeroized module fails before touching `out_ptr`.
+        let mut buf = vec![0xAAu8; MlKemParam::MlKem1024.ek_len() + 64];
+        let ek_in = vec![0x55u8; MlKemParam::MlKem1024.ek_len()];
+        let mut ss_out = [0xBBu8; 64];
+
+        // 1. ml_kem_keygen: invalid param (0, 99), invalid usage (0, 99), NULL outputs,
+        //    misaligned handle_out, overlap(ek_out, handle_out), and ek_len == exact ± 1.
+        let mut raw_h = [0u8; size_of::<QuantaegisFipsHandle>() + 8];
+        #[allow(clippy::cast_ptr_alignment)]
+        let misaligned_h = raw_h
+            .as_mut_ptr()
+            .wrapping_add(1)
+            .cast::<QuantaegisFipsHandle>();
+
+        // SAFETY: All calls fail argument validation before accessing or writing memory.
         unsafe {
+            for bad_param in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_ml_kem_keygen(
+                        bad_param,
+                        QUANTAEGIS_FIPS_KEM_USAGE_STATIC,
+                        buf.as_mut_ptr(),
+                        MlKemParam::MlKem768.ek_len(),
+                        &raw mut handle_out,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
+            for bad_usage in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_ml_kem_keygen(
+                        QUANTAEGIS_FIPS_ML_KEM_768,
+                        bad_usage,
+                        buf.as_mut_ptr(),
+                        MlKemParam::MlKem768.ek_len(),
+                        &raw mut handle_out,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
             assert_eq!(
-                quantaegis_fips_shake128(ptr::null(), 0, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+                quantaegis_fips_ml_kem_keygen(
+                    QUANTAEGIS_FIPS_ML_KEM_768,
+                    QUANTAEGIS_FIPS_KEM_USAGE_STATIC,
+                    ptr::null_mut(),
+                    MlKemParam::MlKem768.ek_len(),
+                    &raw mut handle_out,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
             );
             assert_eq!(
-                quantaegis_fips_shake256(ptr::null(), 0, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+                quantaegis_fips_ml_kem_keygen(
+                    QUANTAEGIS_FIPS_ML_KEM_768,
+                    QUANTAEGIS_FIPS_KEM_USAGE_STATIC,
+                    buf.as_mut_ptr(),
+                    MlKemParam::MlKem768.ek_len(),
+                    ptr::null_mut(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
             );
             assert_eq!(
-                quantaegis_fips_shake128(buf.as_ptr(), 3, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+                quantaegis_fips_ml_kem_keygen(
+                    QUANTAEGIS_FIPS_ML_KEM_768,
+                    QUANTAEGIS_FIPS_KEM_USAGE_STATIC,
+                    buf.as_mut_ptr(),
+                    MlKemParam::MlKem768.ek_len(),
+                    misaligned_h,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            // Overlapping ek_out and handle_out (both inside aligned handle_out storage).
+            let h_bytes = (&raw mut handle_out).cast::<u8>();
+            assert_eq!(
+                quantaegis_fips_ml_kem_keygen(
+                    QUANTAEGIS_FIPS_ML_KEM_512,
+                    QUANTAEGIS_FIPS_KEM_USAGE_STATIC,
+                    h_bytes,
+                    size_of::<QuantaegisFipsHandle>(),
+                    &raw mut handle_out,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+
+            for (wire, param) in [
+                (QUANTAEGIS_FIPS_ML_KEM_512, MlKemParam::MlKem512),
+                (QUANTAEGIS_FIPS_ML_KEM_768, MlKemParam::MlKem768),
+                (QUANTAEGIS_FIPS_ML_KEM_1024, MlKemParam::MlKem1024),
+            ] {
+                for bad_len in [param.ek_len() - 1, param.ek_len() + 1] {
+                    assert_eq!(
+                        quantaegis_fips_ml_kem_keygen(
+                            wire,
+                            QUANTAEGIS_FIPS_KEM_USAGE_EPHEMERAL,
+                            buf.as_mut_ptr(),
+                            bad_len,
+                            &raw mut handle_out,
+                        ),
+                        QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                    );
+                }
+            }
+
+            // 2. ml_kem_encaps: invalid param (0, 99), NULL pointers, overlaps, ct_len ± 1, ss_len ± 1.
+            for bad_param in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_ml_kem_encaps(
+                        bad_param,
+                        ek_in.as_ptr(),
+                        MlKemParam::MlKem768.ek_len(),
+                        buf.as_mut_ptr(),
+                        MlKemParam::MlKem768.ct_len(),
+                        ss_out.as_mut_ptr(),
+                        32,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                quantaegis_fips_ml_kem_encaps(
+                    QUANTAEGIS_FIPS_ML_KEM_768,
+                    ptr::null(),
+                    MlKemParam::MlKem768.ek_len(),
+                    buf.as_mut_ptr(),
+                    MlKemParam::MlKem768.ct_len(),
+                    ss_out.as_mut_ptr(),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
             );
             assert_eq!(
-                quantaegis_fips_shake256(buf.as_ptr(), 3, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+                quantaegis_fips_ml_kem_encaps(
+                    QUANTAEGIS_FIPS_ML_KEM_768,
+                    ek_in.as_ptr(),
+                    MlKemParam::MlKem768.ek_len(),
+                    ptr::null_mut(),
+                    MlKemParam::MlKem768.ct_len(),
+                    ss_out.as_mut_ptr(),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_kem_encaps(
+                    QUANTAEGIS_FIPS_ML_KEM_768,
+                    ek_in.as_ptr(),
+                    MlKemParam::MlKem768.ek_len(),
+                    buf.as_mut_ptr(),
+                    MlKemParam::MlKem768.ct_len(),
+                    ptr::null_mut(),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            // Overlaps: (ek, ct_out), (ek, ss_out), (ct_out, ss_out).
+            assert_eq!(
+                quantaegis_fips_ml_kem_encaps(
+                    QUANTAEGIS_FIPS_ML_KEM_512,
+                    buf.as_ptr(),
+                    MlKemParam::MlKem512.ek_len(),
+                    buf.as_mut_ptr().add(16),
+                    MlKemParam::MlKem512.ct_len(),
+                    ss_out.as_mut_ptr(),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_kem_encaps(
+                    QUANTAEGIS_FIPS_ML_KEM_512,
+                    buf.as_ptr(),
+                    MlKemParam::MlKem512.ek_len(),
+                    buf.as_mut_ptr().add(MlKemParam::MlKem512.ek_len()),
+                    MlKemParam::MlKem512.ct_len(),
+                    buf.as_mut_ptr().add(8),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_kem_encaps(
+                    QUANTAEGIS_FIPS_ML_KEM_512,
+                    ek_in.as_ptr(),
+                    MlKemParam::MlKem512.ek_len(),
+                    buf.as_mut_ptr(),
+                    MlKemParam::MlKem512.ct_len(),
+                    buf.as_mut_ptr().add(16),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            for bad_ss_len in [31usize, 33usize] {
+                assert_eq!(
+                    quantaegis_fips_ml_kem_encaps(
+                        QUANTAEGIS_FIPS_ML_KEM_768,
+                        ek_in.as_ptr(),
+                        MlKemParam::MlKem768.ek_len(),
+                        buf.as_mut_ptr(),
+                        MlKemParam::MlKem768.ct_len(),
+                        ss_out.as_mut_ptr(),
+                        bad_ss_len,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                );
+            }
+            for (wire, param) in [
+                (QUANTAEGIS_FIPS_ML_KEM_512, MlKemParam::MlKem512),
+                (QUANTAEGIS_FIPS_ML_KEM_768, MlKemParam::MlKem768),
+                (QUANTAEGIS_FIPS_ML_KEM_1024, MlKemParam::MlKem1024),
+            ] {
+                for bad_len in [param.ct_len() - 1, param.ct_len() + 1] {
+                    assert_eq!(
+                        quantaegis_fips_ml_kem_encaps(
+                            wire,
+                            ek_in.as_ptr(),
+                            param.ek_len(),
+                            buf.as_mut_ptr(),
+                            bad_len,
+                            ss_out.as_mut_ptr(),
+                            32,
+                        ),
+                        QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                    );
+                }
+            }
+
+            // 3. ml_kem_decaps: NULL ss_out, NULL ct with len > 0, overlap(ct, ss_out), ss_len ± 1.
+            assert_eq!(
+                quantaegis_fips_ml_kem_decaps(
+                    dummy_kem_handle,
+                    ek_in.as_ptr(),
+                    MlKemParam::MlKem768.ct_len(),
+                    ptr::null_mut(),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_kem_decaps(
+                    dummy_kem_handle,
+                    ptr::null(),
+                    MlKemParam::MlKem768.ct_len(),
+                    ss_out.as_mut_ptr(),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_kem_decaps(
+                    dummy_kem_handle,
+                    buf.as_ptr(),
+                    MlKemParam::MlKem768.ct_len(),
+                    buf.as_mut_ptr().add(32),
+                    32,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            for bad_ss_len in [31usize, 33usize] {
+                assert_eq!(
+                    quantaegis_fips_ml_kem_decaps(
+                        dummy_kem_handle,
+                        ek_in.as_ptr(),
+                        MlKemParam::MlKem768.ct_len(),
+                        ss_out.as_mut_ptr(),
+                        bad_ss_len,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                );
+            }
+        }
+
+        assert_eq!(handle_out, handle_sentinel);
+        assert!(buf.iter().all(|&b| b == 0xAA));
+        assert_eq!(ss_out, [0xBBu8; 64]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn c_api_ml_dsa_and_slh_dsa_argument_guards_work_without_mutating_global_state() {
+        let mut handle_out = QuantaegisFipsHandle {
+            table_id: 7,
+            slot: 8,
+            generation: 9,
+            algorithm: 0,
+            usage: 0,
+            reserved: [0; 6],
+        };
+        let handle_sentinel = handle_out;
+        let mut buf = vec![0xCCu8; SlhDsaParam::Shake256f.sig_len() + 64];
+        let msg = b"pqc-c-api-guard-msg";
+        let ctx = b"ctx";
+
+        let hmac_handle = QuantaegisFipsHandle {
+            table_id: 1,
+            slot: 0,
+            generation: 1,
+            algorithm: KeyAlgorithm::HmacSha256.to_u8(),
+            usage: quantaegis_fips::KeyUsage::HmacSha256.to_u8(),
+            reserved: [0; 6],
+        };
+
+        // SAFETY: All calls fail argument validation before accessing or writing memory.
+        unsafe {
+            // 1. ml_dsa_keygen: invalid param (0, 99), NULL outputs, overlap, vk_len == exact ± 1.
+            for bad_param in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_ml_dsa_keygen(
+                        bad_param,
+                        buf.as_mut_ptr(),
+                        MlDsaParam::MlDsa65.pk_len(),
+                        &raw mut handle_out,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                quantaegis_fips_ml_dsa_keygen(
+                    QUANTAEGIS_FIPS_ML_DSA_65,
+                    ptr::null_mut(),
+                    MlDsaParam::MlDsa65.pk_len(),
+                    &raw mut handle_out,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_keygen(
+                    QUANTAEGIS_FIPS_ML_DSA_65,
+                    buf.as_mut_ptr(),
+                    MlDsaParam::MlDsa65.pk_len(),
+                    ptr::null_mut(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_keygen(
+                    QUANTAEGIS_FIPS_ML_DSA_44,
+                    (&raw mut handle_out).cast::<u8>(),
+                    size_of::<QuantaegisFipsHandle>(),
+                    &raw mut handle_out,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            for (wire, param) in [
+                (QUANTAEGIS_FIPS_ML_DSA_44, MlDsaParam::MlDsa44),
+                (QUANTAEGIS_FIPS_ML_DSA_65, MlDsaParam::MlDsa65),
+                (QUANTAEGIS_FIPS_ML_DSA_87, MlDsaParam::MlDsa87),
+            ] {
+                for bad_len in [param.pk_len() - 1, param.pk_len() + 1] {
+                    assert_eq!(
+                        quantaegis_fips_ml_dsa_keygen(
+                            wire,
+                            buf.as_mut_ptr(),
+                            bad_len,
+                            &raw mut handle_out,
+                        ),
+                        QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                    );
+                }
+            }
+
+            // 2. ml_dsa_sign: NULL sig_out, overlap(msg, sig), overlap(ctx, sig), wrong handle
+            //    algorithm, and sig_len == exact ± 1 across all 3 parameter sets.
+            let dsa65_handle = QuantaegisFipsHandle {
+                table_id: 1,
+                slot: 0,
+                generation: 1,
+                algorithm: KeyAlgorithm::MlDsa65.to_u8(),
+                usage: quantaegis_fips::KeyUsage::MlDsaSigning.to_u8(),
+                reserved: [0; 6],
+            };
+            assert_eq!(
+                quantaegis_fips_ml_dsa_sign(
+                    dsa65_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    ptr::null_mut(),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_sign(
+                    dsa65_handle,
+                    buf.as_ptr(),
+                    16,
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_mut_ptr().add(8),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_sign(
+                    dsa65_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    buf.as_ptr(),
+                    16,
+                    buf.as_mut_ptr().add(8),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_sign(
+                    hmac_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_mut_ptr(),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION
+            );
+            for param in [
+                MlDsaParam::MlDsa44,
+                MlDsaParam::MlDsa65,
+                MlDsaParam::MlDsa87,
+            ] {
+                let h = QuantaegisFipsHandle {
+                    table_id: 1,
+                    slot: 0,
+                    generation: 1,
+                    algorithm: param.algorithm().to_u8(),
+                    usage: quantaegis_fips::KeyUsage::MlDsaSigning.to_u8(),
+                    reserved: [0; 6],
+                };
+                for bad_len in [param.sig_len() - 1, param.sig_len() + 1] {
+                    assert_eq!(
+                        quantaegis_fips_ml_dsa_sign(
+                            h,
+                            msg.as_ptr(),
+                            msg.len(),
+                            ctx.as_ptr(),
+                            ctx.len(),
+                            buf.as_mut_ptr(),
+                            bad_len,
+                        ),
+                        QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                    );
+                }
+            }
+
+            // 3. ml_dsa_verify: invalid param (0, 99), NULL vk/sig, NULL msg/ctx with len > 0.
+            for bad_param in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_ml_dsa_verify(
+                        bad_param,
+                        buf.as_ptr(),
+                        MlDsaParam::MlDsa65.pk_len(),
+                        msg.as_ptr(),
+                        msg.len(),
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        buf.as_ptr(),
+                        MlDsaParam::MlDsa65.sig_len(),
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                quantaegis_fips_ml_dsa_verify(
+                    QUANTAEGIS_FIPS_ML_DSA_65,
+                    ptr::null(),
+                    MlDsaParam::MlDsa65.pk_len(),
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_ptr(),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_verify(
+                    QUANTAEGIS_FIPS_ML_DSA_65,
+                    buf.as_ptr(),
+                    MlDsaParam::MlDsa65.pk_len(),
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    ptr::null(),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_ml_dsa_verify(
+                    QUANTAEGIS_FIPS_ML_DSA_65,
+                    buf.as_ptr(),
+                    MlDsaParam::MlDsa65.pk_len(),
+                    ptr::null(),
+                    1,
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_ptr(),
+                    MlDsaParam::MlDsa65.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+
+            // 4. slh_dsa_keygen: invalid param (0, 99), NULL outputs, overlap, vk_len == exact ± 1.
+            for bad_param in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_slh_dsa_keygen(
+                        bad_param,
+                        buf.as_mut_ptr(),
+                        SlhDsaParam::Shake128f.pk_len(),
+                        &raw mut handle_out,
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                quantaegis_fips_slh_dsa_keygen(
+                    QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F,
+                    ptr::null_mut(),
+                    SlhDsaParam::Shake128f.pk_len(),
+                    &raw mut handle_out,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_keygen(
+                    QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F,
+                    buf.as_mut_ptr(),
+                    SlhDsaParam::Shake128f.pk_len(),
+                    ptr::null_mut(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_keygen(
+                    QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F,
+                    (&raw mut handle_out).cast::<u8>(),
+                    size_of::<QuantaegisFipsHandle>(),
+                    &raw mut handle_out,
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            for (wire, param) in [
+                (QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128S, SlhDsaParam::Shake128s),
+                (QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F, SlhDsaParam::Shake128f),
+                (QUANTAEGIS_FIPS_SLH_DSA_SHAKE_192S, SlhDsaParam::Shake192s),
+                (QUANTAEGIS_FIPS_SLH_DSA_SHAKE_192F, SlhDsaParam::Shake192f),
+                (QUANTAEGIS_FIPS_SLH_DSA_SHAKE_256S, SlhDsaParam::Shake256s),
+                (QUANTAEGIS_FIPS_SLH_DSA_SHAKE_256F, SlhDsaParam::Shake256f),
+            ] {
+                for bad_len in [param.pk_len() - 1, param.pk_len() + 1] {
+                    assert_eq!(
+                        quantaegis_fips_slh_dsa_keygen(
+                            wire,
+                            buf.as_mut_ptr(),
+                            bad_len,
+                            &raw mut handle_out,
+                        ),
+                        QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                    );
+                }
+            }
+
+            // 5. slh_dsa_sign: NULL sig_out, overlaps, wrong handle algorithm, sig_len == exact ± 1.
+            let slh128f_handle = QuantaegisFipsHandle {
+                table_id: 1,
+                slot: 0,
+                generation: 1,
+                algorithm: KeyAlgorithm::SlhDsaShake128f.to_u8(),
+                usage: quantaegis_fips::KeyUsage::SlhDsaSigning.to_u8(),
+                reserved: [0; 6],
+            };
+            assert_eq!(
+                quantaegis_fips_slh_dsa_sign(
+                    slh128f_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    ptr::null_mut(),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_sign(
+                    slh128f_handle,
+                    buf.as_ptr(),
+                    16,
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_mut_ptr().add(8),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_sign(
+                    slh128f_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    buf.as_ptr(),
+                    16,
+                    buf.as_mut_ptr().add(8),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_sign(
+                    hmac_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_mut_ptr(),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION
+            );
+            for param in [
+                SlhDsaParam::Shake128s,
+                SlhDsaParam::Shake128f,
+                SlhDsaParam::Shake192s,
+                SlhDsaParam::Shake192f,
+                SlhDsaParam::Shake256s,
+                SlhDsaParam::Shake256f,
+            ] {
+                let h = QuantaegisFipsHandle {
+                    table_id: 1,
+                    slot: 0,
+                    generation: 1,
+                    algorithm: param.algorithm().to_u8(),
+                    usage: quantaegis_fips::KeyUsage::SlhDsaSigning.to_u8(),
+                    reserved: [0; 6],
+                };
+                for bad_len in [param.sig_len() - 1, param.sig_len() + 1] {
+                    assert_eq!(
+                        quantaegis_fips_slh_dsa_sign(
+                            h,
+                            msg.as_ptr(),
+                            msg.len(),
+                            ctx.as_ptr(),
+                            ctx.len(),
+                            buf.as_mut_ptr(),
+                            bad_len,
+                        ),
+                        QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+                    );
+                }
+            }
+
+            // 6. slh_dsa_verify: invalid param (0, 99), NULL vk/sig, NULL msg/ctx with len > 0.
+            for bad_param in [0u32, 99u32] {
+                assert_eq!(
+                    quantaegis_fips_slh_dsa_verify(
+                        bad_param,
+                        buf.as_ptr(),
+                        SlhDsaParam::Shake128f.pk_len(),
+                        msg.as_ptr(),
+                        msg.len(),
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        buf.as_ptr(),
+                        SlhDsaParam::Shake128f.sig_len(),
+                    ),
+                    QUANTAEGIS_FIPS_ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                quantaegis_fips_slh_dsa_verify(
+                    QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F,
+                    ptr::null(),
+                    SlhDsaParam::Shake128f.pk_len(),
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    buf.as_ptr(),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_verify(
+                    QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F,
+                    buf.as_ptr(),
+                    SlhDsaParam::Shake128f.pk_len(),
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    ptr::null(),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_slh_dsa_verify(
+                    QUANTAEGIS_FIPS_SLH_DSA_SHAKE_128F,
+                    buf.as_ptr(),
+                    SlhDsaParam::Shake128f.pk_len(),
+                    msg.as_ptr(),
+                    msg.len(),
+                    ptr::null(),
+                    1,
+                    buf.as_ptr(),
+                    SlhDsaParam::Shake128f.sig_len(),
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
             );
         }
-        assert_eq!(buf[32], 0xAA);
 
-        // 3. ErrorState (unsealed unit-test binary or non-Linux stub fails integrity and latches
-        //    permanent ErrorState): MUST return MODULE_IN_ERROR_STATE (-8), NOT ALLOC_FAILED (-12).
-        assert_eq!(quantaegis_fips_init(), QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED);
-        assert_eq!(
-            // SAFETY: `st` is a valid aligned stack struct.
-            unsafe { quantaegis_fips_show_status(&raw mut st) },
-            QUANTAEGIS_FIPS_OK
-        );
-        assert_eq!(st.state, QUANTAEGIS_FIPS_STATE_ERROR);
-
-        // SAFETY: ErrorState module fails before touching `out_ptr`.
-        unsafe {
-            assert_eq!(
-                quantaegis_fips_shake128(ptr::null(), 0, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
-            );
-            assert_eq!(
-                quantaegis_fips_shake256(ptr::null(), 0, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
-            );
-            assert_eq!(
-                quantaegis_fips_shake128(buf.as_ptr(), 3, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
-            );
-            assert_eq!(
-                quantaegis_fips_shake256(buf.as_ptr(), 3, out_ptr, huge_len),
-                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
-            );
-        }
-        assert_eq!(buf[32], 0xAA);
+        assert_eq!(handle_out, handle_sentinel);
+        assert!(buf.iter().all(|&b| b == 0xCC));
     }
 }

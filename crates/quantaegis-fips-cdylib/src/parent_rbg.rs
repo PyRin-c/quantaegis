@@ -259,11 +259,32 @@ mod tests {
 
     #[test]
     fn seed_request_validation_enforces_256_bit_strength_and_128_byte_cap() {
+        let buf1 = [0u8; 1];
         let buf48 = [0u8; 48];
+        let buf128 = [0u8; 128];
         let buf129 = [0u8; 129];
-        assert!(validate_seed_request(&buf48, 256).is_ok());
-        assert!(validate_seed_request(&buf48, 128).is_err());
-        assert!(validate_seed_request(&[], 256).is_err());
-        assert!(validate_seed_request(&buf129, 256).is_err());
+        assert_eq!(validate_seed_request(&buf1, 256), Ok(()));
+        assert_eq!(validate_seed_request(&buf48, 256), Ok(()));
+        assert_eq!(validate_seed_request(&buf128, 256), Ok(()));
+        assert_eq!(
+            validate_seed_request(&buf48, 128),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert_eq!(
+            validate_seed_request(&buf48, 255),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert_eq!(
+            validate_seed_request(&buf48, 257),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert_eq!(
+            validate_seed_request(&[], 256),
+            Err(Error::DrbgInvalidRequest)
+        );
+        assert_eq!(
+            validate_seed_request(&buf129, 256),
+            Err(Error::DrbgInvalidRequest)
+        );
     }
 }

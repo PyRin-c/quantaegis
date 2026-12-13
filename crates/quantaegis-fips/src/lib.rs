@@ -1452,4 +1452,390 @@ mod internal_fault_and_unit_tests {
             assert_eq!(m.show_status().active_handles, 0);
         }
     }
+
+    #[test]
+    fn perform_full_self_test_re_marking_and_idempotent_init_preserve_handles_and_state() {
+        let cfg = FipsConfig {
+            max_handles: 8,
+            periodic_self_test_interval: 5,
+        };
+        let mut m = FipsModule::new(MockIntegrity::ok(), MockParentRbg::ok(), cfg).expect("cfg");
+        m.init().expect("initial init");
+        assert_eq!(m.integrity.calls, 1);
+        assert_eq!(m.parent_rbg.calls, 1);
+        assert_eq!(m.ops_since_periodic, 0);
+
+        // Create live HMAC and static ML-KEM handles and advance ops_since_periodic.
+        let (h_hmac, _) = m.hmac_sha256_keygen().expect("op 1: hmac keygen");
+        let mut tag_before = [0u8; 32];
+        m.hmac_sha256_mac(h_hmac, b"full-st-msg", &mut tag_before)
+            .expect("op 2: hmac mac");
+        let mut ek = alloc::vec![0u8; MlKemParam::MlKem512.ek_len()];
+        let (h_kem, _) = m
+            .ml_kem_keygen(MlKemParam::MlKem512, KemKeyUsage::Static, &mut ek)
+            .expect("op 3: ml-kem keygen");
+        let mut ct = alloc::vec![0u8; MlKemParam::MlKem512.ct_len()];
+        let mut ss_expected = [0u8; 32];
+        m.ml_kem_encaps(MlKemParam::MlKem512, &ek, &mut ct, &mut ss_expected)
+            .expect("op 4: ml-kem encaps");
+        assert_eq!(m.ops_since_periodic, 4);
+        assert_eq!(m.show_status().active_handles, 2);
+        assert!(m.cast_tracker.is_passed(PqcCastSlot::MlKem512));
+        assert!(!m.cast_tracker.is_passed(PqcCastSlot::MlDsa44));
+
+        // 1. Idempotent init() while OperationalApproved is a pure no-op: does not re-run
+        //    integrity/parent RBG, preserves ops_since_periodic, CAST tracker, and live handles.
+        assert_eq!(m.init(), Ok(()));
+        assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
+        assert!(m.show_status().approved_mode);
+        assert_eq!(m.integrity.calls, 1);
+        assert_eq!(m.parent_rbg.calls, 1);
+        assert_eq!(m.ops_since_periodic, 4);
+        assert_eq!(m.show_status().active_handles, 2);
+        assert!(m.cast_tracker.is_passed(PqcCastSlot::MlKem512));
+        assert!(!m.cast_tracker.is_passed(PqcCastSlot::MlDsa44));
+
+        // 2. perform_self_test() re-executes and re-marks previously passed PQC CASTs (MlKem512),
+        //    leaves un-activated slots unmarked, resets ops_since_periodic, and preserves handles.
+        assert_eq!(m.perform_self_test(), Ok(()));
+        assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
+        assert_eq!(m.integrity.calls, 2);
+        assert_eq!(m.ops_since_periodic, 0);
+        assert_eq!(m.show_status().active_handles, 2);
+        assert!(m.drbg.is_initialized());
+        assert!(m.cast_tracker.is_passed(PqcCastSlot::MlKem512));
+        assert!(!m.cast_tracker.is_passed(PqcCastSlot::MlDsa44));
+
+        // Advance ops_since_periodic again before running exhaustive perform_full_self_test().
+        let mut digest = [0u8; 32];
+        m.sha256(b"tick-1", &mut digest).expect("tick 1");
+        m.sha256(b"tick-2", &mut digest).expect("tick 2");
+        m.sha256(b"tick-3", &mut digest).expect("tick 3");
+        assert_eq!(m.ops_since_periodic, 3);
+        assert_eq!(m.integrity.calls, 2);
+
+        // 3. perform_full_self_test() completes normally while holding live handles:
+        //    keeps OperationalApproved (FailClosedGuard disarmed), marks all 12 PQC CAST slots,
+        //    resets ops_since_periodic to 0, preserves DRBG and live handles.
+        assert_eq!(m.perform_full_self_test(), Ok(()));
+        assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
+        assert!(m.show_status().approved_mode);
+        assert_eq!(m.integrity.calls, 3);
+        assert_eq!(m.ops_since_periodic, 0);
+        assert_eq!(m.show_status().active_handles, 2);
+        assert!(m.drbg.is_initialized());
+        for slot in PqcCastSlot::ALL {
+            assert!(m.cast_tracker.is_passed(slot), "slot={slot:?}");
+        }
+
+        // Existing handles remain fully usable after perform_full_self_test(), and periodic
+        // counter restarts cleanly from 0 (5 ops pass before the 6th triggers periodic self-test).
+        m.hmac_sha256_verify(h_hmac, b"full-st-msg", &tag_before)
+            .expect("hmac handle intact (op 1)");
+        let mut ss_after = [0u8; 32];
+        m.ml_kem_decaps(h_kem, &ct, &mut ss_after)
+            .expect("ml-kem handle intact (op 2)");
+        assert_eq!(ss_after, ss_expected);
+        m.sha256(b"p3", &mut digest).expect("op 3");
+        m.sha256(b"p4", &mut digest).expect("op 4");
+        m.sha256(b"p5", &mut digest).expect("op 5");
+        assert_eq!(m.ops_since_periodic, 5);
+        assert_eq!(m.integrity.calls, 3);
+
+        // Op 6 triggers periodic self-test cleanly, re-marking all 12 previously passed PQC slots.
+        m.sha256(b"p6", &mut digest)
+            .expect("op 6 triggers periodic self-test");
+        assert_eq!(m.integrity.calls, 4);
+        assert_eq!(m.ops_since_periodic, 1);
+        for slot in PqcCastSlot::ALL {
+            assert!(m.cast_tracker.is_passed(slot), "re-marked slot={slot:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ephemeral_ml_kem_bad_ct_len_disarms_guard_and_kem_error_paths_preserve_state() {
+        let cfg = FipsConfig {
+            max_handles: 3,
+            periodic_self_test_interval: 10_000,
+        };
+        let mut m = FipsModule::new(MockIntegrity::ok(), MockParentRbg::ok(), cfg).expect("cfg");
+        m.init().expect("init");
+
+        // Keep an unrelated live handle across every error path to prove FailClosedGuard never fires.
+        let (h_hmac, _) = m.hmac_sha256_keygen().expect("live hmac handle");
+        let mut tag_ref = [0u8; 32];
+        m.hmac_sha256_mac(h_hmac, b"alive", &mut tag_ref)
+            .expect("hmac mac");
+
+        // 1. Ephemeral ML-KEM wrong-length ciphertext across all 3 parameter sets:
+        //    returns InvalidLength, preserves ss_out sentinel, disarms FailClosedGuard
+        //    (module stays OperationalApproved & live handles survive), and unconditionally
+        //    consumes/destroys the ephemeral handle per SP 800-227 §4.2.
+        for param in [
+            MlKemParam::MlKem512,
+            MlKemParam::MlKem768,
+            MlKemParam::MlKem1024,
+        ] {
+            let mut ek = alloc::vec![0u8; param.ek_len()];
+            for bad_len in [0usize, param.ct_len() - 1, param.ct_len() + 1] {
+                let (h_eph, _) = m
+                    .ml_kem_keygen(param, KemKeyUsage::Ephemeral, &mut ek)
+                    .expect("ephemeral keygen");
+                assert_eq!(m.show_status().active_handles, 2);
+
+                let bad_ct = alloc::vec![0x42u8; bad_len];
+                let mut ss_out = [0xEEu8; 32];
+                assert_eq!(
+                    m.ml_kem_decaps_ephemeral(h_eph, &bad_ct, &mut ss_out),
+                    Err(Error::InvalidLength {
+                        expected: param.ct_len(),
+                        actual: bad_len,
+                    })
+                );
+                assert_eq!(ss_out, [0xEEu8; 32]);
+                assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
+                assert!(m.show_status().approved_mode);
+                assert_eq!(m.show_status().active_handles, 1);
+
+                // Consumed ephemeral handle is permanently destroyed.
+                let valid_len_ct = alloc::vec![0u8; param.ct_len()];
+                assert_eq!(
+                    m.ml_kem_decaps_ephemeral(h_eph, &valid_len_ct, &mut ss_out),
+                    Err(Error::PolicyViolation)
+                );
+                assert_eq!(m.destroy_handle(h_eph), Err(Error::PolicyViolation));
+            }
+        }
+        m.hmac_sha256_verify(h_hmac, b"alive", &tag_ref)
+            .expect("module & existing handles remain operational after ephemeral bad-ct errors");
+
+        // 2. services_kem.rs output buffer length mismatches and PolicyViolation paths.
+        let mut short_ek = alloc::vec![0xA5u8; MlKemParam::MlKem768.ek_len() - 1];
+        assert_eq!(
+            m.ml_kem_keygen(MlKemParam::MlKem768, KemKeyUsage::Static, &mut short_ek),
+            Err(Error::InvalidLength {
+                expected: MlKemParam::MlKem768.ek_len(),
+                actual: MlKemParam::MlKem768.ek_len() - 1,
+            })
+        );
+        assert!(short_ek.iter().all(|&b| b == 0xA5));
+
+        let mut long_ek = alloc::vec![0xA5u8; MlKemParam::MlKem768.ek_len() + 1];
+        assert_eq!(
+            m.ml_kem_keygen(MlKemParam::MlKem768, KemKeyUsage::Static, &mut long_ek),
+            Err(Error::InvalidLength {
+                expected: MlKemParam::MlKem768.ek_len(),
+                actual: MlKemParam::MlKem768.ek_len() + 1,
+            })
+        );
+
+        let mut ek768 = alloc::vec![0u8; MlKemParam::MlKem768.ek_len()];
+        let (h_kem_static, _) = m
+            .ml_kem_keygen(MlKemParam::MlKem768, KemKeyUsage::Static, &mut ek768)
+            .expect("kem static keygen");
+        let mut bad_ct_out = alloc::vec![0x5Au8; MlKemParam::MlKem768.ct_len() - 1];
+        let mut ss_sentinel = [0xC3u8; 32];
+        assert_eq!(
+            m.ml_kem_encaps(
+                MlKemParam::MlKem768,
+                &ek768,
+                &mut bad_ct_out,
+                &mut ss_sentinel
+            ),
+            Err(Error::InvalidLength {
+                expected: MlKemParam::MlKem768.ct_len(),
+                actual: MlKemParam::MlKem768.ct_len() - 1,
+            })
+        );
+        assert!(bad_ct_out.iter().all(|&b| b == 0x5A));
+        assert_eq!(ss_sentinel, [0xC3u8; 32]);
+
+        // Wrong-usage/wrong-algorithm handles and full handle table return PolicyViolation.
+        let dummy_ct = alloc::vec![0u8; MlKemParam::MlKem768.ct_len()];
+        assert_eq!(
+            m.ml_kem_decaps(h_hmac, &dummy_ct, &mut ss_sentinel),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            m.ml_kem_decaps_ephemeral(h_hmac, &dummy_ct, &mut ss_sentinel),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            m.ml_kem_decaps_ephemeral(h_kem_static, &dummy_ct, &mut ss_sentinel),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(ss_sentinel, [0xC3u8; 32]);
+
+        let (_h_fill, _) = m.hmac_sha256_keygen().expect("fill slot 3/3");
+        assert_eq!(
+            m.ml_kem_keygen(MlKemParam::MlKem768, KemKeyUsage::Static, &mut ek768),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
+        assert_eq!(m.show_status().active_handles, 3);
+        m.hmac_sha256_verify(h_hmac, b"alive", &tag_ref)
+            .expect("hmac handle still valid after KEM error paths");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sig_service_error_paths_return_length_context_and_policy_errors_preserving_state() {
+        let cfg = FipsConfig {
+            max_handles: 3,
+            periodic_self_test_interval: 10_000,
+        };
+        let mut m = FipsModule::new(MockIntegrity::ok(), MockParentRbg::ok(), cfg).expect("cfg");
+        m.init().expect("init");
+
+        let (h_hmac, _) = m.hmac_sha256_keygen().expect("live hmac handle");
+        let mut tag_ref = [0u8; 32];
+        m.hmac_sha256_mac(h_hmac, b"sig-alive", &mut tag_ref)
+            .expect("hmac mac");
+
+        let long_ctx = [0x41u8; 256];
+        let max_ctx = [0x42u8; 255];
+
+        // 1. ML-DSA error paths: buffer length mismatch, PolicyViolation, ContextTooLong (>255 B).
+        let mut bad_dsa_vk = alloc::vec![0x77u8; MlDsaParam::MlDsa44.pk_len() - 1];
+        assert_eq!(
+            m.ml_dsa_keygen(MlDsaParam::MlDsa44, &mut bad_dsa_vk),
+            Err(Error::InvalidLength {
+                expected: MlDsaParam::MlDsa44.pk_len(),
+                actual: MlDsaParam::MlDsa44.pk_len() - 1,
+            })
+        );
+        assert!(bad_dsa_vk.iter().all(|&b| b == 0x77));
+
+        let mut dsa_vk = alloc::vec![0u8; MlDsaParam::MlDsa44.pk_len()];
+        let (h_dsa, _) = m
+            .ml_dsa_keygen(MlDsaParam::MlDsa44, &mut dsa_vk)
+            .expect("ml-dsa-44 keygen");
+        let mut bad_dsa_sig = alloc::vec![0x88u8; MlDsaParam::MlDsa44.sig_len() - 1];
+        assert_eq!(
+            m.ml_dsa_sign(h_dsa, b"msg", &[], &mut bad_dsa_sig),
+            Err(Error::InvalidLength {
+                expected: MlDsaParam::MlDsa44.sig_len(),
+                actual: MlDsaParam::MlDsa44.sig_len() - 1,
+            })
+        );
+        assert!(bad_dsa_sig.iter().all(|&b| b == 0x88));
+
+        let mut dsa_sig = alloc::vec![0x99u8; MlDsaParam::MlDsa44.sig_len()];
+        assert_eq!(
+            m.ml_dsa_sign(h_hmac, b"msg", &[], &mut dsa_sig),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            m.ml_dsa_sign(h_dsa, b"msg", &long_ctx, &mut dsa_sig),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+        assert!(dsa_sig.iter().all(|&b| b == 0x99));
+        // Exact 255-byte context succeeds on sign & verify; 256-byte context rejected on verify.
+        m.ml_dsa_sign(h_dsa, b"msg", &max_ctx, &mut dsa_sig)
+            .expect("255B ctx ml-dsa sign");
+        m.ml_dsa_verify(MlDsaParam::MlDsa44, &dsa_vk, b"msg", &max_ctx, &dsa_sig)
+            .expect("255B ctx ml-dsa verify");
+        assert_eq!(
+            m.ml_dsa_verify(MlDsaParam::MlDsa44, &dsa_vk, b"msg", &long_ctx, &dsa_sig),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+        assert_eq!(
+            m.ml_dsa_verify(MlDsaParam::MlDsa44, &dsa_vk[..10], b"msg", &[], &dsa_sig),
+            Err(Error::InvalidLength {
+                expected: MlDsaParam::MlDsa44.pk_len(),
+                actual: 10,
+            })
+        );
+        assert_eq!(
+            m.ml_dsa_verify(MlDsaParam::MlDsa44, &dsa_vk, b"msg", &[], &dsa_sig[..10]),
+            Err(Error::InvalidLength {
+                expected: MlDsaParam::MlDsa44.sig_len(),
+                actual: 10,
+            })
+        );
+
+        // 2. SLH-DSA error paths: buffer length mismatch, PolicyViolation (wrong handle & full
+        //    table), and ContextTooLong (>255 B) on both sign & verify.
+        let mut bad_slh_vk = alloc::vec![0x66u8; SlhDsaParam::Shake128f.pk_len() + 1];
+        assert_eq!(
+            m.slh_dsa_keygen(SlhDsaParam::Shake128f, &mut bad_slh_vk),
+            Err(Error::InvalidLength {
+                expected: SlhDsaParam::Shake128f.pk_len(),
+                actual: SlhDsaParam::Shake128f.pk_len() + 1,
+            })
+        );
+        assert!(bad_slh_vk.iter().all(|&b| b == 0x66));
+
+        let mut slh_vk = alloc::vec![0u8; SlhDsaParam::Shake128f.pk_len()];
+        let (h_slh, _) = m
+            .slh_dsa_keygen(SlhDsaParam::Shake128f, &mut slh_vk)
+            .expect("slh-dsa-128f keygen");
+        // Handle table is now full (3/3: h_hmac, h_dsa, h_slh).
+        assert_eq!(m.show_status().active_handles, 3);
+        assert_eq!(
+            m.ml_dsa_keygen(MlDsaParam::MlDsa44, &mut dsa_vk),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            m.slh_dsa_keygen(SlhDsaParam::Shake128f, &mut slh_vk),
+            Err(Error::PolicyViolation)
+        );
+
+        let mut bad_slh_sig = alloc::vec![0x55u8; SlhDsaParam::Shake128f.sig_len() - 1];
+        assert_eq!(
+            m.slh_dsa_sign(h_slh, b"msg", &[], &mut bad_slh_sig),
+            Err(Error::InvalidLength {
+                expected: SlhDsaParam::Shake128f.sig_len(),
+                actual: SlhDsaParam::Shake128f.sig_len() - 1,
+            })
+        );
+        assert!(bad_slh_sig.iter().all(|&b| b == 0x55));
+
+        let mut slh_sig = alloc::vec![0x44u8; SlhDsaParam::Shake128f.sig_len()];
+        assert_eq!(
+            m.slh_dsa_sign(h_dsa, b"msg", &[], &mut slh_sig),
+            Err(Error::PolicyViolation)
+        );
+        assert_eq!(
+            m.slh_dsa_sign(h_slh, b"msg", &long_ctx, &mut slh_sig),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+        assert!(slh_sig.iter().all(|&b| b == 0x44));
+        assert_eq!(
+            m.slh_dsa_verify(SlhDsaParam::Shake128f, &slh_vk, b"msg", &long_ctx, &slh_sig),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+        assert_eq!(
+            m.slh_dsa_verify(SlhDsaParam::Shake128f, &slh_vk[..8], b"msg", &[], &slh_sig),
+            Err(Error::InvalidLength {
+                expected: SlhDsaParam::Shake128f.pk_len(),
+                actual: 8,
+            })
+        );
+        assert_eq!(
+            m.slh_dsa_verify(SlhDsaParam::Shake128f, &slh_vk, b"msg", &[], &slh_sig[..16]),
+            Err(Error::InvalidLength {
+                expected: SlhDsaParam::Shake128f.sig_len(),
+                actual: 16,
+            })
+        );
+
+        assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
+        assert_eq!(m.show_status().active_handles, 3);
+        m.hmac_sha256_verify(h_hmac, b"sig-alive", &tag_ref)
+            .expect("hmac handle still valid after signature service error paths");
+    }
 }

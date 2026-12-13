@@ -534,6 +534,13 @@ mod tests {
         let mut observed = None;
         let status = show_status_with(|st| observed = Some(st));
         assert!(status.is_ok());
-        assert!(observed.is_some_and(|st| !st.approved_mode));
+        assert_eq!(
+            observed,
+            Some(ModuleStatus {
+                state: FipsModuleState::Uninitialized,
+                approved_mode: false,
+                active_handles: 0,
+            })
+        );
     }
 }
