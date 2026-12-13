@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
-use quantaegis_core::{Kem as _, Signature as _};
+use quantaegis_core::{Error, Kem as _, Signature as _};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
@@ -175,8 +175,14 @@ fn official_rfc10073_composite_mldsa65_ed25519_sha512_test_vectors() {
     );
 
     // 3. Cross-context confusion MUST fail.
-    assert!(MlDsa65Ed25519::verify(&pk, &msg, &ctx, &sig_noctx).is_err());
-    assert!(MlDsa65Ed25519::verify(&pk, &msg, b"", &sig_ctx).is_err());
+    assert_eq!(
+        MlDsa65Ed25519::verify(&pk, &msg, &ctx, &sig_noctx),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(
+        MlDsa65Ed25519::verify(&pk, &msg, b"", &sig_ctx),
+        Err(Error::InvalidSignature)
+    );
 
     // 4. Deterministic signing produces valid signatures (and matches Ed25519 tail bit-for-bit).
     let our_noctx = MlDsa65Ed25519::sign_deterministic(&sk, &msg, b"").expect("sign det noctx");

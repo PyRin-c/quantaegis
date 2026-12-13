@@ -423,6 +423,83 @@ mod tests {
     }
 
     #[test]
+    fn xwing_from_bytes_rejects_zero_and_off_by_one_lengths() {
+        let sk = [0x42u8; 32];
+        let (ek, _dk) = keygen_derand_raw(&sk);
+
+        // EncapsulationKey::from_bytes: 0, EK_LEN - 1, EK_LEN + 1
+        assert_eq!(
+            EncapsulationKey::from_bytes(&[]),
+            Err(Error::InvalidLength {
+                expected: EK_LEN,
+                actual: 0,
+            })
+        );
+        assert_eq!(
+            EncapsulationKey::from_bytes(&ek.as_bytes()[..EK_LEN - 1]),
+            Err(Error::InvalidLength {
+                expected: EK_LEN,
+                actual: EK_LEN - 1,
+            })
+        );
+        let mut ek_plus_one = [0u8; EK_LEN + 1];
+        ek_plus_one[..EK_LEN].copy_from_slice(ek.as_bytes());
+        assert_eq!(
+            EncapsulationKey::from_bytes(&ek_plus_one),
+            Err(Error::InvalidLength {
+                expected: EK_LEN,
+                actual: EK_LEN + 1,
+            })
+        );
+
+        // DecapsulationKey::from_bytes: 0, DK_LEN - 1, DK_LEN + 1
+        assert_eq!(
+            DecapsulationKey::from_bytes(&[]).err(),
+            Some(Error::InvalidLength {
+                expected: DK_LEN,
+                actual: 0,
+            })
+        );
+        assert_eq!(
+            DecapsulationKey::from_bytes(&[0x42u8; DK_LEN - 1]).err(),
+            Some(Error::InvalidLength {
+                expected: DK_LEN,
+                actual: DK_LEN - 1,
+            })
+        );
+        assert_eq!(
+            DecapsulationKey::from_bytes(&[0x42u8; DK_LEN + 1]).err(),
+            Some(Error::InvalidLength {
+                expected: DK_LEN,
+                actual: DK_LEN + 1,
+            })
+        );
+
+        // Ciphertext::from_bytes: 0, CT_LEN - 1, CT_LEN + 1
+        assert_eq!(
+            Ciphertext::from_bytes(&[]),
+            Err(Error::InvalidLength {
+                expected: CT_LEN,
+                actual: 0,
+            })
+        );
+        assert_eq!(
+            Ciphertext::from_bytes(&[0u8; CT_LEN - 1]),
+            Err(Error::InvalidLength {
+                expected: CT_LEN,
+                actual: CT_LEN - 1,
+            })
+        );
+        assert_eq!(
+            Ciphertext::from_bytes(&[0u8; CT_LEN + 1]),
+            Err(Error::InvalidLength {
+                expected: CT_LEN,
+                actual: CT_LEN + 1,
+            })
+        );
+    }
+
+    #[test]
     fn xwing_matches_independent_go_stdlib_cfrg_reference_kat() {
         // Cross-verified bit-for-bit against Go 1.27.4 stdlib (crypto/mlkem + crypto/ecdh X25519 + crypto/sha3)
         let sk = [0x7fu8; 32];

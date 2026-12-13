@@ -56,6 +56,16 @@ fn workspace_validation_leaves_buffers_and_rng_untouched() {
             actual: SIG_LEN - 1
         })
     );
+    let mut oversize_output = [0x5au8; SIG_LEN + 1];
+    assert_eq!(
+        sk.sign_into_with_workspace(b"data", b"", &mut rng, &mut oversize_output, &mut words),
+        Err(Error::InvalidLength {
+            expected: SIG_LEN,
+            actual: SIG_LEN + 1
+        })
+    );
+    assert!(oversize_output.iter().all(|&byte| byte == 0x5a));
+    assert!(words.iter().all(|&word| word == u32::MAX));
     assert_eq!(
         sk.sign_into_with_workspace(b"data", &[0; 256], &mut rng, &mut output, &mut words),
         Err(Error::ContextTooLong {
@@ -97,4 +107,33 @@ fn workspace_can_be_reused_for_different_keys() {
             .expect("verify signature");
         assert_eq!(&words[SIGNING_WORKSPACE_WORDS..], &[u32::MAX; 3]);
     }
+}
+
+#[test]
+fn exact_workspace_len_succeeds() {
+    let (vk, sk) = hazmat::keygen_internal(&[0x33; 32]);
+    let mut rng = TestRng {
+        calls: 0,
+        fail: false,
+    };
+    let mut exact_words = vec![u32::MAX; SIGNING_WORKSPACE_WORDS];
+    let mut output = [0u8; SIG_LEN];
+
+    let expected = sk
+        .sign(b"exact-boundary", b"ctx", &mut rng)
+        .expect("standard signature");
+    sk.sign_into_with_workspace(
+        b"exact-boundary",
+        b"ctx",
+        &mut rng,
+        &mut output,
+        &mut exact_words,
+    )
+    .expect("exact-size workspace must succeed");
+
+    assert_eq!(rng.calls, 2);
+    assert_eq!(&output, expected.as_bytes());
+    let sig = Signature::from_bytes(&output).expect("signature decoding");
+    vk.verify(b"exact-boundary", b"ctx", &sig)
+        .expect("verify signature");
 }

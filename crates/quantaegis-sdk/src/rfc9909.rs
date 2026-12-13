@@ -317,4 +317,221 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn rfc9909_slh_dsa_small_variants_spki_pkcs8_roundtrip_and_oids() {
+        use crate::codec::pkcs8::test_util::{public_key_field, rebuild, v2_with_public_key};
+
+        let policy = SecurityPolicy::Permissive;
+        let cases: [(SignatureAlgorithm, usize, &[u8]); 3] = [
+            (SignatureAlgorithm::SlhDsaShake128s, 16, OID_SLH_SHAKE_128S),
+            (SignatureAlgorithm::SlhDsaShake192s, 24, OID_SLH_SHAKE_192S),
+            (SignatureAlgorithm::SlhDsaShake256s, 32, OID_SLH_SHAKE_256S),
+        ];
+
+        for (alg, n, expected_oid) in cases {
+            let signing_bytes: Vec<u8> = (0..(4 * n))
+                .map(|i| u8::try_from((i * 19 + 7) & 0xFF).unwrap_or(0))
+                .collect();
+            let verifying_bytes = &signing_bytes[(2 * n)..];
+            let mut other_verifying = verifying_bytes.to_vec();
+            other_verifying[0] ^= 0x01;
+
+            let vk = AgileVerifyingKey::from_raw(policy, alg, verifying_bytes)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let sk = AgileSigningKey::from_raw(policy, alg, &signing_bytes)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+
+            // SPKI DER & PEM contain the expected OID and roundtrip to the exact `-s` variant.
+            let spki_der = encode_spki_der(&vk).ok().unwrap_or_else(|| unreachable!());
+            assert!(
+                spki_der
+                    .windows(expected_oid.len())
+                    .any(|w| w == expected_oid),
+                "SPKI DER must embed RFC 9909 OID for {}",
+                alg.name()
+            );
+            let decoded_verifying = decode_spki_der(policy, &spki_der)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_verifying.algorithm(), alg);
+            assert_eq!(decoded_verifying, vk);
+
+            let spki_pem = encode_spki_pem(&vk).ok().unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                decode_spki_pem(policy, &spki_pem)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!()),
+                vk
+            );
+
+            // PKCS#8 v1 DER & PEM + v2 with `[1] publicKey` roundtrip.
+            let pkcs8_v1 = encode_pkcs8_der(&sk).ok().unwrap_or_else(|| unreachable!());
+            assert!(
+                pkcs8_v1
+                    .windows(expected_oid.len())
+                    .any(|w| w == expected_oid),
+                "PKCS#8 DER must embed RFC 9909 OID for {}",
+                alg.name()
+            );
+            let decoded_signing = decode_pkcs8_der(policy, &pkcs8_v1)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_signing.algorithm(), alg);
+            assert_eq!(decoded_signing.expose_raw_bytes(), signing_bytes.as_slice());
+
+            let pkcs8_pem = encode_pkcs8_pem(&sk).ok().unwrap_or_else(|| unreachable!());
+            let decoded_pem_signing = decode_pkcs8_pem(policy, &pkcs8_pem)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_pem_signing.algorithm(), alg);
+            assert_eq!(
+                decoded_pem_signing.expose_raw_bytes(),
+                signing_bytes.as_slice()
+            );
+
+            let pkcs8_v2 = v2_with_public_key(&pkcs8_v1, verifying_bytes);
+            let decoded_v2_signing = decode_pkcs8_der(policy, &pkcs8_v2)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_v2_signing.algorithm(), alg);
+            assert_eq!(
+                decoded_v2_signing.expose_raw_bytes(),
+                signing_bytes.as_slice()
+            );
+
+            assert_eq!(
+                decode_pkcs8_der(policy, &v2_with_public_key(&pkcs8_v1, &other_verifying)).err(),
+                Some(Error::InvalidSigningKey)
+            );
+            assert_eq!(
+                decode_pkcs8_der(
+                    policy,
+                    &rebuild(&pkcs8_v1, &[0x00], &public_key_field(verifying_bytes))
+                )
+                .err(),
+                Some(Error::InvalidSigningKey)
+            );
+
+            // CRYPTREC Category 3+ rejects 128s and accepts 192s / 256s.
+            let expected_cryptrec = if alg == SignatureAlgorithm::SlhDsaShake128s {
+                Err(Error::PolicyViolation)
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                decode_spki_der(SecurityPolicy::CryptrecCategory3Plus, &spki_der).map(|_| ()),
+                expected_cryptrec
+            );
+            assert_eq!(
+                decode_pkcs8_der(SecurityPolicy::CryptrecCategory3Plus, &pkcs8_v1).map(|_| ()),
+                expected_cryptrec
+            );
+        }
+    }
+
+    #[test]
+    fn rfc9909_rejects_wrong_family_oids_from_ml_dsa_and_ml_kem() {
+        use crate::agility::AgileKeyPair;
+        use crate::{rfc9881, rfc9935};
+
+        let policy = SecurityPolicy::Permissive;
+
+        // ML-DSA-65 SPKI & PKCS#8 (seed + expanded) -> UnsupportedAlgorithm
+        let mldsa =
+            AgileSigningKeyPair::from_seed(policy, SignatureAlgorithm::MlDsa65, &[0x33; 32])
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let mldsa_spki_der = rfc9881::encode_spki_der(&mldsa.verifying)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mldsa_spki_pem = rfc9881::encode_spki_pem(&mldsa.verifying)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mldsa_pkcs8_seed_der =
+            rfc9881::encode_pkcs8_seed_der(SignatureAlgorithm::MlDsa65, &[0x33; 32])
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let mldsa_pkcs8_seed_pem =
+            rfc9881::encode_pkcs8_seed_pem(SignatureAlgorithm::MlDsa65, &[0x33; 32])
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let mldsa_pkcs8_exp_der = rfc9881::encode_pkcs8_expanded_der(&mldsa.signing)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        assert_eq!(
+            decode_spki_der(policy, &mldsa_spki_der),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_spki_pem(policy, &mldsa_spki_pem),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_pkcs8_der(policy, &mldsa_pkcs8_seed_der).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_pkcs8_pem(policy, &mldsa_pkcs8_seed_pem).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_pkcs8_der(policy, &mldsa_pkcs8_exp_der).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            encode_spki_der(&mldsa.verifying),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            encode_pkcs8_der(&mldsa.signing),
+            Err(Error::UnsupportedAlgorithm)
+        );
+
+        // ML-KEM-768 SPKI & PKCS#8 (seed + expanded) -> UnsupportedAlgorithm
+        let mlkem = AgileKeyPair::generate(policy, crate::KemAlgorithm::MlKem768)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mlkem_spki_der = rfc9935::encode_spki_der(&mlkem.public)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mlkem_spki_pem = rfc9935::encode_spki_pem(&mlkem.public)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mlkem_pkcs8_seed_der =
+            rfc9935::encode_pkcs8_seed_der(crate::KemAlgorithm::MlKem768, &[0x44; 64])
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let mlkem_pkcs8_seed_pem =
+            rfc9935::encode_pkcs8_seed_pem(crate::KemAlgorithm::MlKem768, &[0x44; 64])
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let mlkem_pkcs8_exp_der = rfc9935::encode_pkcs8_expanded_der(&mlkem.secret)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        assert_eq!(
+            decode_spki_der(policy, &mlkem_spki_der),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_spki_pem(policy, &mlkem_spki_pem),
+            Err(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_pkcs8_der(policy, &mlkem_pkcs8_seed_der).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_pkcs8_pem(policy, &mlkem_pkcs8_seed_pem).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            decode_pkcs8_der(policy, &mlkem_pkcs8_exp_der).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+    }
 }

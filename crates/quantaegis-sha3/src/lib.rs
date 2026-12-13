@@ -738,4 +738,133 @@ mod tests {
             assert_eq!(got256, exp256);
         }
     }
+
+    #[test]
+    fn xof_reader_from_chunks_multiblock_over_200_bytes_matches_oneshot_and_kat() {
+        // Multi-rate-block input (> 200 bytes) crosses both SHAKE128 (168B) and SHAKE256 (136B) rates.
+        let mut msg = [0u8; 400];
+        for (i, b) in msg.iter_mut().enumerate() {
+            *b = u8::try_from((i * 41 + 13) & 0xFF).unwrap_or(0);
+        }
+
+        let splits: &[&[usize]] = &[
+            &[200, 200],
+            &[135, 1, 136, 128],
+            &[167, 1, 168, 64],
+            &[33, 71, 105, 191],
+            &[1, 17, 168, 136, 78],
+        ];
+
+        let mut expected128 = [0u8; 512];
+        Shake128::xof(&msg, &mut expected128);
+        let mut expected256 = [0u8; 512];
+        Shake256::xof(&msg, &mut expected256);
+
+        for &lens in splits {
+            let mut chunks: [&[u8]; 5] = [&[]; 5];
+            let mut off = 0usize;
+            for (idx, &l) in lens.iter().enumerate() {
+                chunks[idx] = &msg[off..off + l];
+                off += l;
+            }
+            assert_eq!(off, msg.len());
+            let slice_chunks = &chunks[..lens.len()];
+
+            let mut r128 = Shake128::xof_reader_from_chunks(slice_chunks);
+            let mut got128 = [0u8; 512];
+            for out_chunk in got128.chunks_mut(19) {
+                r128.squeeze(out_chunk);
+            }
+            assert_eq!(got128, expected128);
+
+            let mut r256 = Shake256::xof_reader_from_chunks(slice_chunks);
+            let mut got256 = [0u8; 512];
+            for out_chunk in got256.chunks_mut(17) {
+                r256.squeeze(out_chunk);
+            }
+            assert_eq!(got256, expected256);
+        }
+
+        // Also cross-check against the NIST 200-byte 0xA3 multi-block KAT split across chunks.
+        let a3_200 = [0xA3u8; 200];
+        let a3_chunks: &[&[u8]] = &[&a3_200[..73], &a3_200[73..169], &a3_200[169..]];
+        let mut kat128 = [0u8; 200];
+        let mut kat128_ref = [0u8; 200];
+        Shake128::xof(&a3_200, &mut kat128_ref);
+        Shake128::xof_reader_from_chunks(a3_chunks).squeeze(&mut kat128);
+        assert_eq!(kat128, kat128_ref);
+
+        let mut kat256 = [0u8; 200];
+        let mut kat256_ref = [0u8; 200];
+        Shake256::xof(&a3_200, &mut kat256_ref);
+        Shake256::xof_reader_from_chunks(a3_chunks).squeeze(&mut kat256);
+        assert_eq!(kat256, kat256_ref);
+    }
+
+    #[test]
+    fn shake128_and_shake256_finalize_xof_into_matches_nist_kats() {
+        // Empty input "" (32 bytes)
+        let mut s128_empty = Shake128::new();
+        let mut out32 = [0u8; 32];
+        s128_empty.finalize_xof_into(&mut out32);
+        assert_eq!(
+            out32,
+            hex_to_bytes::<32>("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26")
+        );
+
+        // "abc" (32 bytes)
+        let mut s128_abc = Shake128::new();
+        s128_abc.update(b"a");
+        s128_abc.update(b"bc");
+        s128_abc.finalize_xof_into(&mut out32);
+        assert_eq!(
+            out32,
+            hex_to_bytes::<32>("5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8")
+        );
+
+        // 200-byte 0xA3 multi-block KAT (200-byte squeeze crosses 168B rate)
+        let msg = [0xA3u8; 200];
+        let mut s128_200 = Shake128::new();
+        s128_200.update(&msg[..100]);
+        s128_200.update(&msg[100..]);
+        let mut out200 = [0u8; 200];
+        s128_200.finalize_xof_into(&mut out200);
+        assert_eq!(
+            out200,
+            hex_to_bytes::<200>(
+                "131ab8d2b594946b9c81333f9bb6e0ce75c3b93104fa3469d3917457385da037\
+                 cf232ef7164a6d1eb448c8908186ad852d3f85a5cf28da1ab6fe343817197846\
+                 7f1c05d58c7ef38c284c41f6c2221a76f12ab1c04082660250802294fb871802\
+                 13fdef5b0ecb7df50ca1f8555be14d32e10f6edcde892c09424b29f597afc270\
+                 c904556bfcb47a7d40778d390923642b3cbd0579e60908d5a000c1d08b98ef93\
+                 3f806445bf87f8b009ba9e94f7266122ed7ac24e5e266c42a82fa1bbefb7b8db\
+                 0066e16a85e0493f"
+            )
+        );
+
+        // SHAKE256 finalize_xof_into KATs ("abc" + 200-byte 0xA3)
+        let mut s256_abc = Shake256::new();
+        s256_abc.update(b"abc");
+        s256_abc.finalize_xof_into(&mut out32);
+        assert_eq!(
+            out32,
+            hex_to_bytes::<32>("483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739")
+        );
+
+        let mut s256_200 = Shake256::new();
+        s256_200.update(&msg);
+        s256_200.finalize_xof_into(&mut out200);
+        assert_eq!(
+            out200,
+            hex_to_bytes::<200>(
+                "cd8a920ed141aa0407a22d59288652e9d9f1a7ee0c1e7c1ca699424da84a904d\
+                 2d700caae7396ece96604440577da4f3aa22aeb8857f961c4cd8e06f0ae6610b\
+                 1048a7f64e1074cd629e85ad7566048efc4fb500b486a3309a8f26724c0ed628\
+                 001a1099422468de726f1061d99eb9e93604d5aa7467d4b1bd6484582a384317\
+                 d7f47d750b8f5499512bb85a226c4243556e696f6bd072c5aa2d9b69730244b5\
+                 6853d16970ad817e213e470618178001c9fb56c54fefa5fee67d2da524bb3b0b\
+                 61ef0e9114a92cdb"
+            )
+        );
+    }
 }

@@ -179,5 +179,53 @@ mod tests {
         let mut coeffs = [3328i16; 256];
         coeffs.zeroize();
         assert_eq!(coeffs, [0i16; 256]);
+
+        let mut u16_buf = [0xCAFEu16; 32];
+        zeroize_u16s(&mut u16_buf);
+        assert_eq!(u16_buf, [0u16; 32]);
+        let mut u16_arr = [0xBEEFu16; 16];
+        u16_arr.zeroize();
+        assert_eq!(u16_arr, [0u16; 16]);
+
+        let mut u32_buf = [0xDEAD_BEEFu32; 32];
+        zeroize_u32s(&mut u32_buf);
+        assert_eq!(u32_buf, [0u32; 32]);
+        let mut u32_arr = [0x1234_5678u32; 16];
+        u32_arr.zeroize();
+        assert_eq!(u32_arr, [0u32; 16]);
+
+        let mut i32_buf = [i32::MIN; 32];
+        zeroize_i32s(&mut i32_buf);
+        assert_eq!(i32_buf, [0i32; 32]);
+        let mut i32_arr = [i32::MAX; 16];
+        i32_arr.zeroize();
+        assert_eq!(i32_arr, [0i32; 16]);
+    }
+
+    #[test]
+    fn zeroizes_empty_slices_without_error() {
+        let bytes: &mut [u8] = &mut [];
+        zeroize_bytes(bytes);
+        bytes.zeroize();
+
+        let unsigned16: &mut [u16] = &mut [];
+        zeroize_u16s(unsigned16);
+        unsigned16.zeroize();
+
+        let signed16: &mut [i16] = &mut [];
+        zeroize_i16s(signed16);
+        signed16.zeroize();
+
+        let unsigned32: &mut [u32] = &mut [];
+        zeroize_u32s(unsigned32);
+        unsigned32.zeroize();
+
+        let signed32: &mut [i32] = &mut [];
+        zeroize_i32s(signed32);
+        signed32.zeroize();
+
+        let words64: &mut [u64] = &mut [];
+        zeroize_u64s(words64);
+        words64.zeroize();
     }
 }

@@ -1075,4 +1075,250 @@ mod tests {
             Some(Error::UnsupportedAlgorithm)
         );
     }
+
+    #[test]
+    fn agile_dispatch_ml_dsa_44_and_87_roundtrip_and_tamper() {
+        let policy = SecurityPolicy::Permissive;
+        let msg = b"agile signature dispatch verification payload";
+        let ctx = b"sdk-dispatch-v1";
+
+        for alg in [SignatureAlgorithm::MlDsa44, SignatureAlgorithm::MlDsa87] {
+            let seed = [0x6Bu8; 32];
+            let kp_seed = AgileSigningKeyPair::from_seed(policy, alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let kp_rand = AgileSigningKeyPair::generate(policy, alg)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(kp_seed.verifying.algorithm(), alg);
+            assert_eq!(kp_seed.signing.algorithm(), alg);
+            assert_eq!(kp_rand.verifying.algorithm(), alg);
+
+            let vk_wire = kp_seed.verifying.to_wire_bytes();
+            assert_eq!(AgileVerifyingKey::wire_algorithm(&vk_wire), Ok(alg));
+            let vk_rt = AgileVerifyingKey::from_wire_bytes(policy, &vk_wire)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(vk_rt, kp_seed.verifying);
+
+            let mut sk_wire = kp_seed.signing.expose_wire_bytes();
+            let sk_rt = AgileSigningKey::from_wire_bytes(policy, &sk_wire)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(sk_rt.algorithm(), alg);
+            assert_eq!(sk_rt.expose_raw_bytes(), kp_seed.signing.expose_raw_bytes());
+            sk_wire.zeroize();
+
+            let sig_det = sk_rt
+                .sign_deterministic(policy, msg, ctx)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let sig_hedged = kp_seed
+                .signing
+                .sign(policy, msg, ctx)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            for sig in [&sig_det, &sig_hedged] {
+                let sig_wire = sig.to_wire_bytes();
+                assert_eq!(AgileSignature::wire_algorithm(&sig_wire), Ok(alg));
+                let sig_rt = AgileSignature::from_wire_bytes(&sig_wire)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(vk_rt.verify(policy, msg, ctx, &sig_rt), Ok(()));
+                assert_eq!(
+                    AgileVerifyingKey::verify_with_keyring(
+                        policy,
+                        &[&kp_rand.verifying, &vk_rt],
+                        msg,
+                        ctx,
+                        &sig_rt
+                    ),
+                    Ok(alg)
+                );
+
+                let mut raw = sig_rt.raw_bytes().to_vec();
+                raw[0] ^= 0x01;
+                let bad_sig = AgileSignature::from_raw(alg, &raw)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(
+                    vk_rt.verify(policy, msg, ctx, &bad_sig),
+                    Err(Error::InvalidSignature)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agile_dispatch_all_six_slh_dsa_from_raw_and_wire_roundtrip() {
+        let policy = SecurityPolicy::Permissive;
+        let msg = b"agile signature dispatch verification payload";
+        let ctx = b"sdk-dispatch-v1";
+        let slh_specs: [(SignatureAlgorithm, usize, usize, usize); 6] = [
+            (
+                SignatureAlgorithm::SlhDsaShake128s,
+                slh_dsa_shake_128s::PK_LEN,
+                slh_dsa_shake_128s::SK_LEN,
+                slh_dsa_shake_128s::SIG_LEN,
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake128f,
+                slh_dsa_shake_128f::PK_LEN,
+                slh_dsa_shake_128f::SK_LEN,
+                slh_dsa_shake_128f::SIG_LEN,
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake192s,
+                slh_dsa_shake_192s::PK_LEN,
+                slh_dsa_shake_192s::SK_LEN,
+                slh_dsa_shake_192s::SIG_LEN,
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake192f,
+                slh_dsa_shake_192f::PK_LEN,
+                slh_dsa_shake_192f::SK_LEN,
+                slh_dsa_shake_192f::SIG_LEN,
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake256s,
+                slh_dsa_shake_256s::PK_LEN,
+                slh_dsa_shake_256s::SK_LEN,
+                slh_dsa_shake_256s::SIG_LEN,
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake256f,
+                slh_dsa_shake_256f::PK_LEN,
+                slh_dsa_shake_256f::SK_LEN,
+                slh_dsa_shake_256f::SIG_LEN,
+            ),
+        ];
+
+        for (alg, pk_len, sk_len, sig_len) in slh_specs {
+            let signing_bytes = vec![0xA5u8; sk_len];
+            let verifying_bytes = &signing_bytes[pk_len..];
+            let bogus_sig_bytes = vec![0x5Au8; sig_len];
+
+            let vk = AgileVerifyingKey::from_raw(policy, alg, verifying_bytes)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let sk = AgileSigningKey::from_raw(policy, alg, &signing_bytes)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let sig = AgileSignature::from_raw(alg, &bogus_sig_bytes)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+
+            assert_eq!(vk.algorithm(), alg);
+            assert_eq!(vk.raw_bytes(), verifying_bytes);
+            assert_eq!(sk.algorithm(), alg);
+            assert_eq!(sk.expose_raw_bytes(), signing_bytes.as_slice());
+            assert_eq!(sig.algorithm(), alg);
+            assert_eq!(sig.raw_bytes(), bogus_sig_bytes.as_slice());
+
+            let vk_wire = vk.to_wire_bytes();
+            assert_eq!(AgileVerifyingKey::wire_algorithm(&vk_wire), Ok(alg));
+            assert_eq!(
+                AgileVerifyingKey::from_wire_bytes(policy, &vk_wire)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!()),
+                vk
+            );
+
+            let mut sk_wire = sk.expose_wire_bytes();
+            let sk_rt = AgileSigningKey::from_wire_bytes(policy, &sk_wire)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(sk_rt.algorithm(), alg);
+            assert_eq!(sk_rt.expose_raw_bytes(), signing_bytes.as_slice());
+            sk_wire.zeroize();
+
+            let sig_wire = sig.to_wire_bytes();
+            assert_eq!(AgileSignature::wire_algorithm(&sig_wire), Ok(alg));
+            assert_eq!(
+                AgileSignature::from_wire_bytes(&sig_wire)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!()),
+                sig
+            );
+
+            assert_eq!(
+                AgileSignature::from_raw(alg, &bogus_sig_bytes[..sig_len - 1]),
+                Err(Error::InvalidLength {
+                    expected: sig_len,
+                    actual: sig_len - 1,
+                })
+            );
+            assert_eq!(
+                vk.verify(policy, msg, ctx, &sig),
+                Err(Error::InvalidSignature)
+            );
+            assert_eq!(
+                AgileSigningKeyPair::from_seed(policy, alg, &[0x11; 32]).err(),
+                Some(Error::UnsupportedAlgorithm)
+            );
+        }
+    }
+
+    #[test]
+    fn agile_dispatch_slh_dsa_128f_and_256f_sign_verify_and_tamper() {
+        let policy = SecurityPolicy::Permissive;
+        let msg = b"agile signature dispatch verification payload";
+        let ctx = b"sdk-dispatch-v1";
+
+        for alg in [
+            SignatureAlgorithm::SlhDsaShake128f,
+            SignatureAlgorithm::SlhDsaShake256f,
+        ] {
+            let kp = AgileSigningKeyPair::generate(policy, alg)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let sig = kp
+                .signing
+                .sign_deterministic(policy, msg, ctx)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(kp.verifying.verify(policy, msg, ctx, &sig), Ok(()));
+
+            let mut tampered = sig.raw_bytes().to_vec();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            let bad = AgileSignature::from_raw(alg, &tampered)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                kp.verifying.verify(policy, msg, ctx, &bad),
+                Err(Error::InvalidSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn verify_with_keyring_enforces_default_attempt_limit_64_vs_65() {
+        let policy = SecurityPolicy::Permissive;
+        let wrong = AgileSigningKeyPair::generate(policy, SignatureAlgorithm::MlDsa44)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let valid = AgileSigningKeyPair::generate(policy, SignatureAlgorithm::MlDsa44)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let sig = valid
+            .signing
+            .sign(policy, b"limit", b"ctx")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let mut ring64 = vec![&wrong.verifying; DEFAULT_MAX_KEYRING_ATTEMPTS - 1];
+        ring64.push(&valid.verifying);
+        assert_eq!(
+            AgileVerifyingKey::verify_with_keyring(policy, &ring64, b"limit", b"ctx", &sig),
+            Ok(SignatureAlgorithm::MlDsa44)
+        );
+
+        let mut ring65 = vec![&wrong.verifying; DEFAULT_MAX_KEYRING_ATTEMPTS];
+        ring65.push(&valid.verifying);
+        assert_eq!(
+            AgileVerifyingKey::verify_with_keyring(policy, &ring65, b"limit", b"ctx", &sig),
+            Err(Error::InvalidSignature)
+        );
+    }
 }

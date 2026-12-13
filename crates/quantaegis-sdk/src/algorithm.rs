@@ -272,3 +272,238 @@ impl SignatureAlgorithm {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::SecurityPolicy;
+
+    #[test]
+    fn kem_algorithm_metadata_and_wire_id_consistency() {
+        let cases = [
+            (
+                KemAlgorithm::MlKem512,
+                0x0101u16,
+                quantaegis_ml_kem::ml_kem_512::EK_LEN,
+                quantaegis_ml_kem::ml_kem_512::DK_LEN,
+                quantaegis_ml_kem::ml_kem_512::CT_LEN,
+                32usize,
+                "ML-KEM-512",
+                1u8,
+                false,
+                Some("2.16.840.1.101.3.4.4.1"),
+            ),
+            (
+                KemAlgorithm::MlKem768,
+                0x0102,
+                quantaegis_ml_kem::ml_kem_768::EK_LEN,
+                quantaegis_ml_kem::ml_kem_768::DK_LEN,
+                quantaegis_ml_kem::ml_kem_768::CT_LEN,
+                32,
+                "ML-KEM-768",
+                3,
+                false,
+                Some("2.16.840.1.101.3.4.4.2"),
+            ),
+            (
+                KemAlgorithm::MlKem1024,
+                0x0103,
+                quantaegis_ml_kem::ml_kem_1024::EK_LEN,
+                quantaegis_ml_kem::ml_kem_1024::DK_LEN,
+                quantaegis_ml_kem::ml_kem_1024::CT_LEN,
+                32,
+                "ML-KEM-1024",
+                5,
+                false,
+                Some("2.16.840.1.101.3.4.4.3"),
+            ),
+            (
+                KemAlgorithm::XWing,
+                0x0201,
+                quantaegis_hybrid::xwing::EK_LEN,
+                quantaegis_hybrid::xwing::DK_LEN,
+                quantaegis_hybrid::xwing::CT_LEN,
+                32,
+                "X-Wing",
+                3,
+                true,
+                None,
+            ),
+        ];
+
+        for (alg, wire_id, ek_len, dk_len, ct_len, ss_len, name, cat, hybrid, oid) in cases {
+            assert_eq!(alg.wire_id(), wire_id);
+            assert_eq!(KemAlgorithm::from_wire_id(wire_id), Ok(alg));
+            assert_eq!(alg.encapsulation_key_len(), ek_len);
+            assert_eq!(alg.decapsulation_key_len(), dk_len);
+            assert_eq!(alg.ciphertext_len(), ct_len);
+            assert_eq!(alg.shared_secret_len(), ss_len);
+            assert_eq!(alg.name(), name);
+            assert_eq!(alg.nist_category(), cat);
+            assert_eq!(alg.is_hybrid(), hybrid);
+            assert_eq!(alg.oid(), oid);
+            assert_eq!(
+                SecurityPolicy::CryptrecCategory3Plus
+                    .validate_kem(alg)
+                    .is_ok(),
+                cat >= 3
+            );
+            assert_eq!(
+                SecurityPolicy::HybridRequired.validate_kem(alg).is_ok(),
+                hybrid
+            );
+        }
+
+        for unknown in [0x0000u16, 0x0100, 0x0104, 0x0200, 0x0202, 0xFFFF] {
+            assert_eq!(
+                KemAlgorithm::from_wire_id(unknown),
+                Err(Error::UnsupportedAlgorithm)
+            );
+        }
+    }
+
+    #[test]
+    fn aead_algorithm_metadata_and_wire_id_consistency() {
+        assert_eq!(AeadAlgorithm::default(), AeadAlgorithm::Aes256Gcm);
+        for (alg, wire_id, name) in [
+            (AeadAlgorithm::Aes256Gcm, 0x01u8, "AES-256-GCM"),
+            (AeadAlgorithm::ChaCha20Poly1305, 0x02, "ChaCha20-Poly1305"),
+        ] {
+            assert_eq!(alg.wire_id(), wire_id);
+            assert_eq!(AeadAlgorithm::from_wire_id(wire_id), Ok(alg));
+            assert_eq!(alg.tag_len(), 16);
+            assert_eq!(alg.name(), name);
+        }
+        for unknown in [0x00u8, 0x03, 0xFF] {
+            assert_eq!(
+                AeadAlgorithm::from_wire_id(unknown),
+                Err(Error::UnsupportedAlgorithm)
+            );
+        }
+    }
+
+    type SigMeta = (
+        SignatureAlgorithm,
+        u16,
+        &'static str,
+        u8,
+        bool,
+        Option<&'static str>,
+    );
+
+    const SIGNATURE_METADATA_CASES: [SigMeta; 10] = [
+        (
+            SignatureAlgorithm::MlDsa44,
+            0x0301,
+            "ML-DSA-44",
+            2,
+            false,
+            Some("2.16.840.1.101.3.4.3.17"),
+        ),
+        (
+            SignatureAlgorithm::MlDsa65,
+            0x0302,
+            "ML-DSA-65",
+            3,
+            false,
+            Some("2.16.840.1.101.3.4.3.18"),
+        ),
+        (
+            SignatureAlgorithm::MlDsa87,
+            0x0303,
+            "ML-DSA-87",
+            5,
+            false,
+            Some("2.16.840.1.101.3.4.3.19"),
+        ),
+        (
+            SignatureAlgorithm::SlhDsaShake128s,
+            0x0401,
+            "SLH-DSA-SHAKE-128s",
+            1,
+            false,
+            Some("2.16.840.1.101.3.4.3.26"),
+        ),
+        (
+            SignatureAlgorithm::SlhDsaShake128f,
+            0x0402,
+            "SLH-DSA-SHAKE-128f",
+            1,
+            false,
+            Some("2.16.840.1.101.3.4.3.27"),
+        ),
+        (
+            SignatureAlgorithm::SlhDsaShake192s,
+            0x0403,
+            "SLH-DSA-SHAKE-192s",
+            3,
+            false,
+            Some("2.16.840.1.101.3.4.3.28"),
+        ),
+        (
+            SignatureAlgorithm::SlhDsaShake192f,
+            0x0404,
+            "SLH-DSA-SHAKE-192f",
+            3,
+            false,
+            Some("2.16.840.1.101.3.4.3.29"),
+        ),
+        (
+            SignatureAlgorithm::SlhDsaShake256s,
+            0x0405,
+            "SLH-DSA-SHAKE-256s",
+            5,
+            false,
+            Some("2.16.840.1.101.3.4.3.30"),
+        ),
+        (
+            SignatureAlgorithm::SlhDsaShake256f,
+            0x0406,
+            "SLH-DSA-SHAKE-256f",
+            5,
+            false,
+            Some("2.16.840.1.101.3.4.3.31"),
+        ),
+        (
+            SignatureAlgorithm::MlDsa65Ed25519,
+            0x0501,
+            "MLDSA65-Ed25519-SHA512",
+            3,
+            true,
+            None,
+        ),
+    ];
+
+    #[test]
+    fn signature_algorithm_metadata_and_wire_id_consistency() {
+        for (alg, wire_id, name, cat, hybrid, oid) in SIGNATURE_METADATA_CASES {
+            assert_eq!(alg.wire_id(), wire_id);
+            assert_eq!(SignatureAlgorithm::from_wire_id(wire_id), Ok(alg));
+            assert_eq!(alg.name(), name);
+            assert_eq!(alg.nist_category(), cat);
+            assert_eq!(alg.is_hybrid(), hybrid);
+            assert_eq!(alg.oid(), oid);
+            assert_eq!(
+                SecurityPolicy::CryptrecCategory3Plus
+                    .validate_signature(alg)
+                    .is_ok(),
+                cat >= 3
+            );
+            assert_eq!(
+                SecurityPolicy::HybridRequired
+                    .validate_signature(alg)
+                    .is_ok(),
+                hybrid
+            );
+        }
+
+        for unknown in [
+            0x0000u16, 0x0300, 0x0304, 0x0400, 0x0407, 0x0500, 0x0502, 0xFFFF,
+        ] {
+            assert_eq!(
+                SignatureAlgorithm::from_wire_id(unknown),
+                Err(Error::UnsupportedAlgorithm)
+            );
+        }
+    }
+}

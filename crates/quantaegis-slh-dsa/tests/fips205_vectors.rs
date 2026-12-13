@@ -205,6 +205,34 @@ fn hedged_signing_context_and_tamper_resistance() {
 }
 
 #[test]
+fn exact_max_context_len_255_roundtrip() {
+    let mut rng = ShakeDrbg::new(b"fips205-max-ctx-255");
+    let (vk, sk) = SlhDsaShake128f::keygen(&mut rng).expect("keygen");
+    let msg = b"FIPS 205 max-length context boundary payload";
+    let max_ctx: [u8; 255] = core::array::from_fn(|i| i as u8);
+    let mut wrong_ctx = max_ctx;
+    wrong_ctx[254] ^= 0x01;
+
+    let sig_det =
+        SlhDsaShake128f::sign_deterministic(&sk, msg, &max_ctx).expect("slh-dsa det ctx=255");
+    let sig_hedged =
+        SlhDsaShake128f::sign(&sk, msg, &max_ctx, &mut rng).expect("slh-dsa hedged ctx=255");
+
+    assert_eq!(
+        SlhDsaShake128f::verify(&vk, msg, &max_ctx, &sig_det),
+        Ok(())
+    );
+    assert_eq!(
+        SlhDsaShake128f::verify(&vk, msg, &max_ctx, &sig_hedged),
+        Ok(())
+    );
+    assert_eq!(
+        SlhDsaShake128f::verify(&vk, msg, &wrong_ctx, &sig_det),
+        Err(Error::InvalidSignature)
+    );
+}
+
+#[test]
 #[ignore = "small (-s) SLH-DSA signing is heavier; run in release mode: cargo test -p quantaegis-slh-dsa --release -- --ignored"]
 fn slh_dsa_small_variants_roundtrip_128s_192s_256s() {
     let mut rng = ShakeDrbg::new(b"phase4-slh-dsa-small");
