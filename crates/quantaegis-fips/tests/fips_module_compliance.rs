@@ -606,7 +606,7 @@ fn shake_streaming_matches_oneshot_across_chunk_and_rate_boundaries() {
             let mut streamed128 = Vec::with_capacity(len);
             let ind_stream = m
                 .shake128_stream(msg, len, |chunk| {
-                    assert!(!chunk.is_empty());
+                    assert_ne!(chunk, []);
                     streamed128.extend_from_slice(chunk);
                 })
                 .expect("shake128_stream");
@@ -630,7 +630,7 @@ fn shake_streaming_matches_oneshot_across_chunk_and_rate_boundaries() {
             let mut streamed256 = Vec::with_capacity(len);
             let ind_stream = m
                 .shake256_stream(msg, len, |chunk| {
-                    assert!(!chunk.is_empty());
+                    assert_ne!(chunk, []);
                     streamed256.extend_from_slice(chunk);
                 })
                 .expect("shake256_stream");
