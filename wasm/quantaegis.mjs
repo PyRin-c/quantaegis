@@ -213,7 +213,10 @@ export async function initQuantAegisWasm(wasmSource) {
 
   // Every exported operation below follows the same allocation discipline: all pointers start
   // at 0 and every allocation/copy happens inside `try`, so `finally` always releases whatever was
-  // allocated before a failure (secret regions via `freeSecret`; both helpers ignore pointer 0).
+  // allocated before a failure (secret regions via `freeSecret`; both helpers ignore pointer 0
+  // and the cached 1-byte empty-input sentinel).
+
+  let emptySentinelPtr = 0;
 
   function allocBytes(len) {
     if (len === 0) return 0;
@@ -224,12 +227,27 @@ export async function initQuantAegisWasm(wasmSource) {
   }
 
   /**
-   * Copies `data` into a new linear-memory allocation and returns its pointer (0 if empty).
+   * Returns a cached 1-byte non-null linear-memory address for zero-length required inputs so the
+   * raw Wasm ABI v2 can distinguish a valid empty `Uint8Array(0)` from a NULL pointer (`-1`).
+   * Allocated lazily once per instance and retained for its lifetime.
+   */
+  function getEmptySentinel() {
+    if (emptySentinelPtr === 0) {
+      emptySentinelPtr = allocBytes(1);
+    }
+    return emptySentinelPtr;
+  }
+
+  /**
+   * Copies required input `data` into a new linear-memory allocation and returns its pointer.
+   * For empty required inputs (`data.length === 0`), returns the cached 1-byte non-null sentinel
+   * so Wasm rejects empty keys, envelopes, ciphertexts, and signatures with their domain/length
+   * status code instead of `-1` ("null pointer argument").
    * If the copy fails, the allocation is released with `free` (`freePublic` / `freeSecret`)
    * before rethrowing, so the caller only owns the region once this returns.
    */
-  function writeBytes(data, free) {
-    if (data.length === 0) return 0;
+  function writeBytes(data, free, allowEmptyNull = false) {
+    if (data.length === 0) return allowEmptyNull ? 0 : getEmptySentinel();
     const ptr = allocBytes(data.length);
     try {
       new Uint8Array(memory.buffer, ptr, data.length).set(data);
@@ -238,6 +256,14 @@ export async function initQuantAegisWasm(wasmSource) {
       throw err;
     }
     return ptr;
+  }
+
+  /**
+   * Copies optional / empty-allowed input `data` (message, context, plaintext, AAD, hash input)
+   * into linear memory, returning pointer `0` when empty without allocating.
+   */
+  function writeOptionalBytes(data, free) {
+    return writeBytes(data, free, true);
   }
 
   function readCopy(ptr, len) {
@@ -250,11 +276,11 @@ export async function initQuantAegisWasm(wasmSource) {
   }
 
   function freePublic(ptr, len) {
-    if (ptr !== 0 && len > 0) exp.quantaegis_wasm_free(ptr, len);
+    if (ptr !== 0 && ptr !== emptySentinelPtr && len > 0) exp.quantaegis_wasm_free(ptr, len);
   }
 
   function freeSecret(ptr, len) {
-    if (ptr !== 0 && len > 0) exp.quantaegis_wasm_zeroize_free(ptr, len);
+    if (ptr !== 0 && ptr !== emptySentinelPtr && len > 0) exp.quantaegis_wasm_zeroize_free(ptr, len);
   }
 
   function scrubStack() {
@@ -383,8 +409,8 @@ export async function initQuantAegisWasm(wasmSource) {
         let sigPtr = 0;
         try {
           skPtr = writeBytes(skBytes, freeSecret);
-          msgPtr = writeBytes(msgBytes, freePublic);
-          ctxPtr = writeBytes(ctxBytes, freePublic);
+          msgPtr = writeOptionalBytes(msgBytes, freePublic);
+          ctxPtr = writeOptionalBytes(ctxBytes, freePublic);
           sigPtr = allocBytes(sigLen);
           checkStatus(
             exp[`${prefix}_sign`](
@@ -411,8 +437,8 @@ export async function initQuantAegisWasm(wasmSource) {
         let sigPtr = 0;
         try {
           skPtr = writeBytes(skBytes, freeSecret);
-          msgPtr = writeBytes(msgBytes, freePublic);
-          ctxPtr = writeBytes(ctxBytes, freePublic);
+          msgPtr = writeOptionalBytes(msgBytes, freePublic);
+          ctxPtr = writeOptionalBytes(ctxBytes, freePublic);
           sigPtr = allocBytes(sigLen);
           checkStatus(
             exp[`${prefix}_sign_deterministic`](
@@ -440,8 +466,8 @@ export async function initQuantAegisWasm(wasmSource) {
         let sigPtr = 0;
         try {
           pkPtr = writeBytes(pkBytes, freePublic);
-          msgPtr = writeBytes(msgBytes, freePublic);
-          ctxPtr = writeBytes(ctxBytes, freePublic);
+          msgPtr = writeOptionalBytes(msgBytes, freePublic);
+          ctxPtr = writeOptionalBytes(ctxBytes, freePublic);
           sigPtr = writeBytes(sigBytes, freePublic);
           checkStatus(
             exp[`${prefix}_verify`](
@@ -831,8 +857,8 @@ export async function initQuantAegisWasm(wasmSource) {
       let outLenPtr = 0;
       try {
         pkPtr = writeBytes(pkBytes, freePublic);
-        ptPtr = writeBytes(ptBytes, freeSecret);
-        aadPtr = writeBytes(aadBytes, freePublic);
+        ptPtr = writeOptionalBytes(ptBytes, freeSecret);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
         outPtr = allocBytes(outCap);
         outLenPtr = allocBytes(4);
         checkStatus(
@@ -879,7 +905,7 @@ export async function initQuantAegisWasm(wasmSource) {
       try {
         skPtr = writeBytes(skBytes, freeSecret);
         envPtr = writeBytes(envBytes, freePublic);
-        aadPtr = writeBytes(aadBytes, freePublic);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
         ptPtr = allocBytes(ptCap);
         ptLenPtr = allocBytes(4);
         checkStatus(
@@ -1034,7 +1060,7 @@ export async function initQuantAegisWasm(wasmSource) {
       let inPtr = 0;
       let outPtr = 0;
       try {
-        inPtr = writeBytes(inp, freeSecret);
+        inPtr = writeOptionalBytes(inp, freeSecret);
         outPtr = allocBytes(32);
         checkStatus(exp.quantaegis_wasm_sha3_256(inPtr, inp.length, outPtr, 32), "sha3_256");
         return readCopy(outPtr, 32);
@@ -1052,7 +1078,7 @@ export async function initQuantAegisWasm(wasmSource) {
       let inPtr = 0;
       let outPtr = 0;
       try {
-        inPtr = writeBytes(inp, freeSecret);
+        inPtr = writeOptionalBytes(inp, freeSecret);
         outPtr = allocBytes(outLen);
         checkStatus(exp.quantaegis_wasm_shake256(inPtr, inp.length, outPtr, outLen), "shake256");
         return readCopy(outPtr, outLen);

@@ -836,3 +836,246 @@ test("WASM native Envelope (QAEN v1), AgileKem, SecurityPolicy, and archived v1 
     (e) => e instanceof QuantAegisWasmError && e.code === -14,
   );
 });
+
+test("WASM empty Uint8Array(0) required inputs return documented error codes and preserve Envelope.open policy order", async () => {
+  const empty = new Uint8Array(0);
+  const assertCode = (fn, expectedCode, label) => {
+    assert.throws(
+      fn,
+      (err) => err instanceof QuantAegisWasmError && err.code === expectedCode,
+      `${label}: expected QuantAegisWasmError(${expectedCode})`,
+    );
+  };
+
+  // Prepare valid fixtures for cross-argument checks and policy-order checks.
+  const legacyKp = qa.Envelope.generateKeypair({
+    algorithm: "ml-kem-768",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const envMlKem768 = qa.Envelope.seal(legacyKp.publicKey, "legacy", {
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const hybridKp = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const envXWing = qa.Envelope.seal(hybridKp.publicKey, "hybrid", {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const agileEnc = qa.AgileKem.encaps(hybridKp.publicKey, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+
+  // Envelope: empty required inputs + unified policy validation order (-11 before sk parsing)
+  assertCode(() => qa.Envelope.inspect(empty), -5, "Envelope.inspect(empty)");
+  assertCode(() => qa.Envelope.seal(empty, "hi"), -3, "Envelope.seal(empty, pt)");
+  assertCode(() => qa.Envelope.open(hybridKp.secretKey, empty), -5, "Envelope.open(sk, empty)");
+  assertCode(() => qa.Envelope.open(empty, empty), -5, "Envelope.open(empty, empty)");
+  assertCode(
+    () => qa.Envelope.open(empty, envXWing, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -4,
+    "Envelope.open(empty, envXWing)",
+  );
+  assertCode(
+    () => qa.Envelope.open(empty, envMlKem768, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -11,
+    "Envelope.open(empty, envMlKem768, HYBRID_REQUIRED) must enforce policy before sk parsing",
+  );
+  assertCode(
+    () => qa.Envelope.openWithKeyring([empty], envXWing, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -4,
+    "Envelope.openWithKeyring([empty], envXWing)",
+  );
+  assertCode(
+    () =>
+      qa.Envelope.openWithKeyring([empty], envXWing, {
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        ignoreUnknownAlgorithms: true,
+      }),
+    -4,
+    "Envelope.openWithKeyring([empty], envXWing, ignoreUnknownAlgorithms)",
+  );
+  assertCode(
+    () => qa.Envelope.openWithKeyring([empty], envMlKem768, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -11,
+    "Envelope.openWithKeyring([empty], envMlKem768, HYBRID_REQUIRED)",
+  );
+  assertCode(
+    () => qa.Envelope.openWithKeyring([hybridKp.secretKey], empty, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -5,
+    "Envelope.openWithKeyring([sk], empty)",
+  );
+
+  // AgileKem: empty required inputs (and policy-before-length in fromRaw)
+  assertCode(() => qa.AgileKem.encaps(empty), -3, "AgileKem.encaps(empty)");
+  assertCode(() => qa.AgileKem.decaps(empty, agileEnc.ct), -4, "AgileKem.decaps(empty, ct)");
+  assertCode(
+    () => qa.AgileKem.decaps(hybridKp.secretKey, empty, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -2,
+    "AgileKem.decaps(sk, empty)",
+  );
+  assertCode(() => qa.AgileKem.inspectPublicKey(empty), -3, "AgileKem.inspectPublicKey(empty)");
+  assertCode(
+    () => qa.AgileKem.publicFromRaw("x-wing", empty, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -2,
+    "AgileKem.publicFromRaw(x-wing, empty)",
+  );
+  assertCode(
+    () => qa.AgileKem.publicFromRaw("ml-kem-768", empty, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -11,
+    "AgileKem.publicFromRaw(ml-kem-768, empty, HYBRID_REQUIRED)",
+  );
+  assertCode(
+    () => qa.AgileKem.secretFromRaw("x-wing", empty, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -2,
+    "AgileKem.secretFromRaw(x-wing, empty)",
+  );
+  assertCode(
+    () => qa.AgileKem.secretFromRaw("ml-kem-768", empty, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    -11,
+    "AgileKem.secretFromRaw(ml-kem-768, empty, HYBRID_REQUIRED)",
+  );
+  assertCode(() => qa.AgileKem.publicToRaw(empty), -3, "AgileKem.publicToRaw(empty)");
+  assertCode(() => qa.AgileKem.secretToRaw(empty), -4, "AgileKem.secretToRaw(empty)");
+
+  // Low-level KEMs (ML-KEM-512/768/1024 + X-Wing + hazmat.XWing)
+  for (const name of ["MlKem512", "MlKem768", "MlKem1024", "XWing"]) {
+    const kem = qa[name];
+    const { ek, dk } = kem.keygen();
+    const { ct } = kem.encaps(ek);
+    assertCode(() => kem.encaps(empty), -2, `${name}.encaps(empty)`);
+    assertCode(() => kem.decaps(empty, ct), -2, `${name}.decaps(empty, ct)`);
+    assertCode(() => kem.decaps(dk, empty), -2, `${name}.decaps(dk, empty)`);
+    assertCode(() => kem.validateEk(empty), -2, `${name}.validateEk(empty)`);
+    if (name !== "XWing") {
+      assertCode(() => kem.validateDk(empty), -2, `${name}.validateDk(empty)`);
+    }
+  }
+  const xw = qa.XWing.keygen();
+  const eseed = new Uint8Array(64).fill(0x2a);
+  assertCode(() => qa.hazmat.XWing.keygenDerand(empty), -2, "hazmat.XWing.keygenDerand(empty)");
+  assertCode(() => qa.hazmat.XWing.encapsDerand(empty, eseed), -2, "hazmat.XWing.encapsDerand(empty, eseed)");
+  assertCode(() => qa.hazmat.XWing.encapsDerand(xw.ek, empty), -2, "hazmat.XWing.encapsDerand(ek, empty)");
+
+  // Signatures (ML-DSA-44/65/87, Composite MLDSA65-Ed25519, SLH-DSA-SHAKE-128f/192f/256f)
+  for (const name of [
+    "MlDsa44",
+    "MlDsa65",
+    "MlDsa87",
+    "MlDsa65Ed25519",
+    "SlhDsaShake128f",
+    "SlhDsaShake192f",
+    "SlhDsaShake256f",
+  ]) {
+    const sigApi = qa[name];
+    const { pk, sk } = sigApi.keygen();
+    const sig = sigApi.signDeterministic(sk, "msg", "ctx");
+    if (sigApi.SEED_LEN !== undefined) {
+      assertCode(() => sigApi.fromSeed(empty), -2, `${name}.fromSeed(empty)`);
+    }
+    assertCode(() => sigApi.sign(empty, "msg"), -2, `${name}.sign(empty, msg)`);
+    assertCode(() => sigApi.signDeterministic(empty, "msg"), -2, `${name}.signDeterministic(empty, msg)`);
+    assertCode(() => sigApi.verify(empty, "msg", sig), -2, `${name}.verify(empty, msg, sig)`);
+    assertCode(() => sigApi.verify(pk, "msg", empty), -2, `${name}.verify(pk, msg, empty)`);
+  }
+
+  // Optional / empty-allowed arguments continue to work cleanly (omitted and explicit empty Uint8Array)
+  assert.equal(
+    toHex(qa.sha3_256(empty)),
+    "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+  );
+  assert.equal(qa.shake256(empty, 0).length, 0);
+  assert.equal(qa.shake256(empty, 32).length, 32);
+
+  const emptyPtEnv1 = qa.Envelope.seal(hybridKp.publicKey, empty, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  assert.deepEqual(
+    qa.Envelope.open(hybridKp.secretKey, emptyPtEnv1, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+    empty,
+  );
+  const emptyPtEnv2 = qa.Envelope.seal(hybridKp.publicKey, empty, {
+    aad: empty,
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  assert.deepEqual(
+    qa.Envelope.open(hybridKp.secretKey, emptyPtEnv2, {
+      aad: empty,
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+    }),
+    empty,
+  );
+
+  const dsa = qa.MlDsa65.keygen();
+  const emptyMsgSig = qa.MlDsa65.sign(dsa.sk, empty);
+  qa.MlDsa65.verify(dsa.pk, empty, emptyMsgSig);
+  qa.MlDsa65.verify(dsa.pk, empty, emptyMsgSig, empty);
+
+  // Raw Wasm ABI v2 still rejects actual NULL pointers (ptr = 0, len = 0) with -1 on required args.
+  const { instance: { exports: raw } } = await WebAssembly.instantiate(wasmBytes, {
+    env: { quantaegis_host_random_bytes: () => -6 },
+  });
+  const outPtr = raw.quantaegis_wasm_alloc(16);
+  try {
+    assert.equal(raw.quantaegis_wasm_ml_kem_768_validate_ek(0, 0), -1);
+    assert.equal(raw.quantaegis_wasm_envelope_inspect(0, 0, outPtr, outPtr + 4, outPtr + 8, outPtr + 12), -1);
+  } finally {
+    raw.quantaegis_wasm_free(outPtr, 16);
+  }
+});
+
+test("WASM empty-input sentinel is allocated lazily once, never freed, and skipped for optional empty inputs", async () => {
+  const empty = new Uint8Array(0);
+  const { glue, tracker } = await createTrackedInstance();
+
+  // Optional empty inputs do not allocate the sentinel.
+  tracker.reset();
+  assert.equal(glue.sha3_256(empty).length, 32);
+  assert.deepEqual(
+    tracker.allocs.map((a) => a.len),
+    [32],
+  );
+  assert.equal(tracker.frees.length, 1);
+
+  tracker.reset();
+  assert.equal(glue.shake256(empty, 0).length, 0);
+  assert.equal(tracker.allocs.length, 0);
+  assert.equal(tracker.frees.length, 0);
+
+  // First empty required input allocates a single 1-byte sentinel (never freed).
+  tracker.reset();
+  assert.throws(
+    () => glue.MlKem768.validateEk(empty),
+    (err) => err instanceof QuantAegisWasmError && err.code === -2,
+  );
+  assert.equal(tracker.allocs.length, 1);
+  assert.equal(tracker.allocs[0].len, 1);
+  assert.equal(tracker.frees.length, 0);
+  const sentinelPtr = tracker.allocs[0].ptr;
+
+  // Subsequent empty required inputs reuse the cached sentinel without allocating again,
+  // and still free all temporary non-sentinel allocations cleanly.
+  tracker.reset();
+  assert.throws(
+    () => glue.MlKem768.validateEk(empty),
+    (err) => err instanceof QuantAegisWasmError && err.code === -2,
+  );
+  assert.equal(tracker.allocs.length, 0);
+  assert.equal(tracker.frees.length, 0);
+
+  tracker.reset();
+  assert.throws(
+    () => glue.Envelope.inspect(empty),
+    (err) => err instanceof QuantAegisWasmError && err.code === -5,
+  );
+  assert.deepEqual(
+    tracker.allocs.map((a) => a.len),
+    [4, 4, 4, 4],
+  );
+  assert.equal(tracker.frees.length, 4);
+  assert.equal(
+    tracker.frees.some((f) => f.ptr === sentinelPtr),
+    false,
+    "sentinel must never be freed",
+  );
+});
