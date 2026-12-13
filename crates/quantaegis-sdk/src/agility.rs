@@ -416,4 +416,165 @@ mod tests {
         bad_alg.zeroize();
         wire.zeroize();
     }
+
+    #[test]
+    fn public_and_secret_wire_format_roundtrip_and_length_bounds() {
+        let policy = SecurityPolicy::Permissive;
+
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+            KemAlgorithm::XWing,
+        ] {
+            let kp = AgileKeyPair::generate(policy, alg)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+
+            let pk_wire = kp.public.to_wire_bytes();
+            let pk_rt = AgilePublicKey::from_wire_bytes(policy, &pk_wire)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(pk_rt, kp.public);
+
+            let mut sk_wire = kp.secret.expose_wire_bytes();
+            let sk_rt = AgileSecretKey::from_wire_bytes(policy, &sk_wire)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(sk_rt.algorithm(), alg);
+            assert_eq!(sk_rt.expose_raw_bytes(), kp.secret.expose_raw_bytes());
+
+            // Payload length - 1 and + 1 -> InvalidLength
+            assert_eq!(
+                AgilePublicKey::from_wire_bytes(policy, &pk_wire[..pk_wire.len() - 1]),
+                Err(Error::InvalidLength {
+                    expected: alg.encapsulation_key_len(),
+                    actual: alg.encapsulation_key_len() - 1,
+                })
+            );
+            let mut pk_extra = pk_wire.clone();
+            pk_extra.push(0x00);
+            assert_eq!(
+                AgilePublicKey::from_wire_bytes(policy, &pk_extra),
+                Err(Error::InvalidLength {
+                    expected: alg.encapsulation_key_len(),
+                    actual: alg.encapsulation_key_len() + 1,
+                })
+            );
+
+            assert_eq!(
+                AgileSecretKey::from_wire_bytes(policy, &sk_wire[..sk_wire.len() - 1]).err(),
+                Some(Error::InvalidLength {
+                    expected: alg.decapsulation_key_len(),
+                    actual: alg.decapsulation_key_len() - 1,
+                })
+            );
+            let mut sk_extra = sk_wire.clone();
+            sk_extra.push(0x00);
+            assert_eq!(
+                AgileSecretKey::from_wire_bytes(policy, &sk_extra).err(),
+                Some(Error::InvalidLength {
+                    expected: alg.decapsulation_key_len(),
+                    actual: alg.decapsulation_key_len() + 1,
+                })
+            );
+            sk_extra.zeroize();
+            sk_wire.zeroize();
+        }
+    }
+
+    #[test]
+    fn public_and_secret_wire_format_rejects_bad_magic_version_and_algorithm() {
+        let policy = SecurityPolicy::Permissive;
+
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+            KemAlgorithm::XWing,
+        ] {
+            let kp = AgileKeyPair::generate(policy, alg)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let pk_wire = kp.public.to_wire_bytes();
+            let mut sk_wire = kp.secret.expose_wire_bytes();
+
+            // Cross-magic confusion (QASK -> AgilePublicKey, QAPK -> AgileSecretKey)
+            assert_eq!(
+                AgilePublicKey::from_wire_bytes(policy, &sk_wire),
+                Err(Error::InvalidEncapsulationKey)
+            );
+            assert_eq!(
+                AgileSecretKey::from_wire_bytes(policy, &pk_wire).err(),
+                Some(Error::InvalidDecapsulationKey)
+            );
+
+            // Truncated headers (0 and 6 bytes)
+            for trunc in [0usize, 6] {
+                assert_eq!(
+                    AgilePublicKey::from_wire_bytes(policy, &pk_wire[..trunc]),
+                    Err(Error::InvalidEncapsulationKey)
+                );
+                assert_eq!(
+                    AgileSecretKey::from_wire_bytes(policy, &sk_wire[..trunc]).err(),
+                    Some(Error::InvalidDecapsulationKey)
+                );
+            }
+
+            // Flipping each magic byte -> InvalidEncapsulationKey / InvalidDecapsulationKey
+            for pos in 0..4 {
+                let mut corrupt_public = pk_wire.clone();
+                corrupt_public[pos] ^= 0x01;
+                assert_eq!(
+                    AgilePublicKey::from_wire_bytes(policy, &corrupt_public),
+                    Err(Error::InvalidEncapsulationKey)
+                );
+
+                let mut corrupt_secret = sk_wire.clone();
+                corrupt_secret[pos] ^= 0x01;
+                assert_eq!(
+                    AgileSecretKey::from_wire_bytes(policy, &corrupt_secret).err(),
+                    Some(Error::InvalidDecapsulationKey)
+                );
+                corrupt_secret.zeroize();
+            }
+
+            // Bad wire versions (0x00, 0x02, 0xFF) -> UnsupportedVersion
+            for bad_ver in [0x00u8, 0x02, 0xFF] {
+                let mut public_ver = pk_wire.clone();
+                public_ver[4] = bad_ver;
+                assert_eq!(
+                    AgilePublicKey::from_wire_bytes(policy, &public_ver),
+                    Err(Error::UnsupportedVersion)
+                );
+
+                let mut secret_ver = sk_wire.clone();
+                secret_ver[4] = bad_ver;
+                assert_eq!(
+                    AgileSecretKey::from_wire_bytes(policy, &secret_ver).err(),
+                    Some(Error::UnsupportedVersion)
+                );
+                secret_ver.zeroize();
+            }
+
+            // Unknown algorithm wire ID -> UnsupportedAlgorithm
+            let mut public_alg = pk_wire.clone();
+            public_alg[5] = 0xFF;
+            public_alg[6] = 0xFF;
+            assert_eq!(
+                AgilePublicKey::from_wire_bytes(policy, &public_alg),
+                Err(Error::UnsupportedAlgorithm)
+            );
+
+            let mut secret_alg = sk_wire.clone();
+            secret_alg[5] = 0xFF;
+            secret_alg[6] = 0xFF;
+            assert_eq!(
+                AgileSecretKey::from_wire_bytes(policy, &secret_alg).err(),
+                Some(Error::UnsupportedAlgorithm)
+            );
+            secret_alg.zeroize();
+            sk_wire.zeroize();
+        }
+    }
 }

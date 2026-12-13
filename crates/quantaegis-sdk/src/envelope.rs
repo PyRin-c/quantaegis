@@ -512,5 +512,181 @@ mod tests {
             ),
             Err(Error::InvalidDecapsulationKey)
         );
+
+        // Sealing with a non-hybrid key under HybridRequired MUST fail with PolicyViolation.
+        for aead in [AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305] {
+            assert_eq!(
+                Envelope::seal(
+                    SecurityPolicy::HybridRequired,
+                    &old_kp.public,
+                    aead,
+                    b"blocked-payload",
+                    b"ctx"
+                ),
+                Err(Error::PolicyViolation)
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_empty_plaintext_and_empty_aad_roundtrip() {
+        let policy = SecurityPolicy::Permissive;
+
+        for kem in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+            KemAlgorithm::XWing,
+        ] {
+            let kp = AgileKeyPair::generate(policy, kem)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            for aead in [AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305] {
+                for (pt, aad) in [
+                    (&b""[..], &b""[..]),
+                    (&b""[..], &b"non-empty-aad"[..]),
+                    (&b"non-empty-pt"[..], &b""[..]),
+                ] {
+                    let ct = Envelope::seal(policy, &kp.public, aead, pt, aad)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    assert_eq!(
+                        ct.len(),
+                        FIXED_HEADER_LEN + kem.ciphertext_len() + pt.len() + aead.tag_len()
+                    );
+                    let opened = Envelope::open(policy, &kp.secret, &ct, aad)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    assert_eq!(opened, pt);
+
+                    // Flipping the last tag byte must fail authentication even for empty plaintext.
+                    let mut tampered = ct.clone();
+                    let last = tampered.len() - 1;
+                    tampered[last] ^= 0x01;
+                    assert_eq!(
+                        Envelope::open(policy, &kp.secret, &tampered, aad),
+                        Err(Error::AuthenticationFailed)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn envelope_parse_header_boundary_lengths_bad_magic_and_kem_ct_len_mismatch() {
+        let policy = SecurityPolicy::Permissive;
+        let kp = AgileKeyPair::generate(policy, KemAlgorithm::MlKem768)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let valid_empty = Envelope::seal(policy, &kp.public, AeadAlgorithm::Aes256Gcm, b"", b"")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let expected_ct_len = KemAlgorithm::MlKem768.ciphertext_len();
+        let min_len = FIXED_HEADER_LEN + expected_ct_len + AeadAlgorithm::Aes256Gcm.tag_len();
+        assert_eq!(valid_empty.len(), min_len);
+
+        // Truncated lengths: 0, 1, 9, 25, 26, and min_len - 1 -> InvalidCiphertext.
+        for trunc in [0usize, 1, 9, 25, 26, min_len - 1] {
+            let slice = &valid_empty[..trunc];
+            assert_eq!(Envelope::inspect(slice), Err(Error::InvalidCiphertext));
+            assert_eq!(
+                Envelope::open(policy, &kp.secret, slice, b""),
+                Err(Error::InvalidCiphertext)
+            );
+            assert_eq!(
+                Envelope::open_with_keyring(policy, &[&kp.secret], slice, b""),
+                Err(Error::InvalidCiphertext)
+            );
+        }
+
+        // Exactly 26 bytes with bad magic -> InvalidCiphertext.
+        assert_eq!(
+            Envelope::inspect(&[0u8; FIXED_HEADER_LEN + 16]),
+            Err(Error::InvalidCiphertext)
+        );
+
+        // Corrupting any byte of the 4-byte "QAEN" magic -> InvalidCiphertext.
+        for pos in 0..4 {
+            let mut bad_magic = valid_empty.clone();
+            bad_magic[pos] ^= 0x01;
+            assert_eq!(Envelope::inspect(&bad_magic), Err(Error::InvalidCiphertext));
+            assert_eq!(
+                Envelope::open(policy, &kp.secret, &bad_magic, b""),
+                Err(Error::InvalidCiphertext)
+            );
+        }
+
+        // Declared kem_ct_len = expected - 1 and expected + 1 with sufficient total buffer length:
+        // inspect succeeds on framing, while open / open_with_keyring return InvalidLength.
+        for bad_ct_len in [expected_ct_len - 1, expected_ct_len + 1] {
+            let mut framed = Vec::with_capacity(FIXED_HEADER_LEN + bad_ct_len + 16);
+            framed.extend_from_slice(ENVELOPE_MAGIC);
+            framed.push(ENVELOPE_VERSION);
+            framed.extend_from_slice(&KemAlgorithm::MlKem768.wire_id().to_be_bytes());
+            framed.push(AeadAlgorithm::Aes256Gcm.wire_id());
+            let bad_len_u16 = u16::try_from(bad_ct_len)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            framed.extend_from_slice(&bad_len_u16.to_be_bytes());
+            framed.resize(FIXED_HEADER_LEN + bad_ct_len + 16, 0xAA);
+
+            let hdr = Envelope::inspect(&framed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(hdr.kem_ct_len(), bad_ct_len);
+
+            let expected_err = Err(Error::InvalidLength {
+                expected: expected_ct_len,
+                actual: bad_ct_len,
+            });
+            assert_eq!(
+                Envelope::open(policy, &kp.secret, &framed, b""),
+                expected_err
+            );
+            assert_eq!(
+                Envelope::open_with_keyring(policy, &[&kp.secret], &framed, b""),
+                expected_err
+            );
+            assert_eq!(
+                Envelope::open_with_keyring(policy, &[], &framed, b""),
+                expected_err
+            );
+        }
+    }
+
+    #[test]
+    fn open_with_keyring_enforces_default_attempt_limit_64_vs_65() {
+        let policy = SecurityPolicy::Permissive;
+        let wrong = AgileKeyPair::generate(policy, KemAlgorithm::MlKem512)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let valid = AgileKeyPair::generate(policy, KemAlgorithm::MlKem512)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let env = Envelope::seal(
+            policy,
+            &valid.public,
+            AeadAlgorithm::Aes256Gcm,
+            b"limit-check",
+            b"aad",
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        // 64th matching key (index 63) succeeds.
+        let mut ring64 = vec![&wrong.secret; DEFAULT_MAX_KEYRING_ATTEMPTS - 1];
+        ring64.push(&valid.secret);
+        assert_eq!(
+            Envelope::open_with_keyring(policy, &ring64, &env, b"aad"),
+            Ok(b"limit-check".to_vec())
+        );
+
+        // 65th matching key (index 64) is cut off at DEFAULT_MAX_KEYRING_ATTEMPTS.
+        let mut ring65 = vec![&wrong.secret; DEFAULT_MAX_KEYRING_ATTEMPTS];
+        ring65.push(&valid.secret);
+        assert_eq!(
+            Envelope::open_with_keyring(policy, &ring65, &env, b"aad"),
+            Err(Error::AuthenticationFailed)
+        );
     }
 }

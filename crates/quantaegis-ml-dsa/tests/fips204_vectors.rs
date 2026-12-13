@@ -217,3 +217,41 @@ fn hedged_signing_and_adversarial_tampering_checks() {
         Some(Error::InvalidSigningKey)
     );
 }
+
+#[test]
+fn exact_max_context_len_255_roundtrip() {
+    let mut rng = ShakeDrbg::new(b"fips204-max-ctx-255");
+    let msg = b"FIPS 204 max-length context boundary payload";
+    let max_ctx: [u8; 255] = core::array::from_fn(|i| i as u8);
+    let mut wrong_ctx = max_ctx;
+    wrong_ctx[254] ^= 0x01;
+
+    // ML-DSA-44 / 65 / 87 all accept exact 255-byte contexts in hedged & deterministic modes.
+    let (vk44, sk44) = MlDsa44::from_seed(&[0x11; 32]);
+    let sig44 = MlDsa44::sign_deterministic(&sk44, msg, &max_ctx).expect("ml-dsa-44 ctx=255");
+    assert_eq!(MlDsa44::verify(&vk44, msg, &max_ctx, &sig44), Ok(()));
+    assert_eq!(
+        MlDsa44::verify(&vk44, msg, &wrong_ctx, &sig44),
+        Err(Error::InvalidSignature)
+    );
+
+    let (vk65, sk65) = MlDsa65::from_seed(&[0x22; 32]);
+    let sig65_det =
+        MlDsa65::sign_deterministic(&sk65, msg, &max_ctx).expect("ml-dsa-65 det ctx=255");
+    let sig65_hedged =
+        MlDsa65::sign(&sk65, msg, &max_ctx, &mut rng).expect("ml-dsa-65 hedged ctx=255");
+    assert_eq!(MlDsa65::verify(&vk65, msg, &max_ctx, &sig65_det), Ok(()));
+    assert_eq!(MlDsa65::verify(&vk65, msg, &max_ctx, &sig65_hedged), Ok(()));
+    assert_eq!(
+        MlDsa65::verify(&vk65, msg, &wrong_ctx, &sig65_det),
+        Err(Error::InvalidSignature)
+    );
+
+    let (vk87, sk87) = MlDsa87::from_seed(&[0x33; 32]);
+    let sig87 = MlDsa87::sign_deterministic(&sk87, msg, &max_ctx).expect("ml-dsa-87 ctx=255");
+    assert_eq!(MlDsa87::verify(&vk87, msg, &max_ctx, &sig87), Ok(()));
+    assert_eq!(
+        MlDsa87::verify(&vk87, msg, &wrong_ctx, &sig87),
+        Err(Error::InvalidSignature)
+    );
+}

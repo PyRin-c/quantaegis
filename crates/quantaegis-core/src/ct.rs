@@ -205,6 +205,23 @@ mod tests {
         assert!(ct_eq_slice(&a, &b).into_bool());
         assert!(!ct_eq_slice(&a, &c).into_bool());
         assert!(!ct_eq_slice(&a, &short).into_bool());
+
+        // Empty slices are equal; empty vs non-empty are not.
+        assert_eq!(ct_eq_slice(&[], &[]).unwrap_u8(), Choice::TRUE.unwrap_u8());
+        assert!(ct_eq_slice(&[], &[]).into_bool());
+        assert!(!ct_eq_slice(&[], &[0]).into_bool());
+        assert!(!ct_eq_slice(&[0], &[]).into_bool());
+    }
+
+    #[test]
+    fn constant_time_u8_equality() {
+        for v in 0..=u8::MAX {
+            assert!(ct_eq_u8(v, v).into_bool());
+            assert!(!ct_eq_u8(v, v ^ 0x01).into_bool());
+            assert!(!ct_eq_u8(v, v ^ 0x80).into_bool());
+            assert!(!ct_eq_u8(v, v ^ 0xFF).into_bool());
+            assert!(!ct_eq_u8(v, v.wrapping_add(1)).into_bool());
+        }
     }
 
     #[test]
@@ -215,6 +232,12 @@ mod tests {
         assert_eq!(ct_select_u16(0x1234, 0xABCD, Choice::TRUE), 0xABCD);
         assert_eq!(ct_select_i16(-1234, 3328, Choice::FALSE), -1234);
         assert_eq!(ct_select_i16(-1234, 3328, Choice::TRUE), 3328);
+        assert_eq!(ct_select_i16(i16::MIN, i16::MAX, Choice::FALSE), i16::MIN);
+        assert_eq!(ct_select_i16(i16::MIN, i16::MAX, Choice::TRUE), i16::MAX);
+        assert_eq!(ct_select_i16(i16::MAX, i16::MIN, Choice::FALSE), i16::MAX);
+        assert_eq!(ct_select_i16(i16::MAX, i16::MIN, Choice::TRUE), i16::MIN);
+        assert_eq!(ct_select_i16(0, -1, Choice::FALSE), 0);
+        assert_eq!(ct_select_i16(0, -1, Choice::TRUE), -1);
 
         let k_bar = [0x11u8; 32];
         let k_prime = [0x99u8; 32];

@@ -190,4 +190,115 @@ mod tests {
             assert_eq!(SecurityPolicy::Permissive.validate_signature(alg), Ok(()));
         }
     }
+
+    #[test]
+    fn exhaustive_policy_matrix_and_default_self_consistency() {
+        assert_eq!(
+            SecurityPolicy::default(),
+            SecurityPolicy::CryptrecCategory3Plus
+        );
+
+        let all_policies = [
+            SecurityPolicy::Permissive,
+            SecurityPolicy::NistPost2030,
+            SecurityPolicy::CryptrecCategory3Plus,
+            SecurityPolicy::HybridRequired,
+        ];
+
+        // 4 policies x 4 KEMs complete matrix
+        let kem_matrix: [(KemAlgorithm, [bool; 4]); 4] = [
+            // (alg, [Permissive, NistPost2030, CryptrecCategory3Plus, HybridRequired])
+            (KemAlgorithm::MlKem512, [true, true, false, false]),
+            (KemAlgorithm::MlKem768, [true, true, true, false]),
+            (KemAlgorithm::MlKem1024, [true, true, true, false]),
+            (KemAlgorithm::XWing, [true, true, true, true]),
+        ];
+
+        for (alg, allowed) in kem_matrix {
+            for (policy, expected) in all_policies.into_iter().zip(allowed) {
+                let want = if expected {
+                    Ok(())
+                } else {
+                    Err(Error::PolicyViolation)
+                };
+                assert_eq!(
+                    policy.validate_kem(alg),
+                    want,
+                    "KEM matrix mismatch for ({policy:?}, {alg:?})"
+                );
+            }
+        }
+
+        // 4 policies x 10 signature algorithms complete matrix
+        let sig_matrix: [(SignatureAlgorithm, [bool; 4]); 10] = [
+            // (alg, [Permissive, NistPost2030, CryptrecCategory3Plus, HybridRequired])
+            (SignatureAlgorithm::MlDsa44, [true, true, false, false]),
+            (SignatureAlgorithm::MlDsa65, [true, true, true, false]),
+            (SignatureAlgorithm::MlDsa87, [true, true, true, false]),
+            (
+                SignatureAlgorithm::SlhDsaShake128s,
+                [true, true, false, false],
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake128f,
+                [true, true, false, false],
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake192s,
+                [true, true, true, false],
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake192f,
+                [true, true, true, false],
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake256s,
+                [true, true, true, false],
+            ),
+            (
+                SignatureAlgorithm::SlhDsaShake256f,
+                [true, true, true, false],
+            ),
+            (SignatureAlgorithm::MlDsa65Ed25519, [true, true, true, true]),
+        ];
+
+        for (alg, allowed) in sig_matrix {
+            for (policy, expected) in all_policies.into_iter().zip(allowed) {
+                let want = if expected {
+                    Ok(())
+                } else {
+                    Err(Error::PolicyViolation)
+                };
+                assert_eq!(
+                    policy.validate_signature(alg),
+                    want,
+                    "Signature matrix mismatch for ({policy:?}, {alg:?})"
+                );
+            }
+        }
+
+        // Every policy's default_kem() and default_signature() must satisfy itself.
+        for policy in all_policies {
+            let def_kem = policy.default_kem();
+            assert_eq!(def_kem, KemAlgorithm::XWing);
+            assert_eq!(
+                policy.validate_kem(def_kem),
+                Ok(()),
+                "default_kem() must satisfy {policy:?}"
+            );
+
+            let def_sig = policy.default_signature();
+            let expected_sig = if policy == SecurityPolicy::HybridRequired {
+                SignatureAlgorithm::MlDsa65Ed25519
+            } else {
+                SignatureAlgorithm::MlDsa65
+            };
+            assert_eq!(def_sig, expected_sig);
+            assert_eq!(
+                policy.validate_signature(def_sig),
+                Ok(()),
+                "default_signature() must satisfy {policy:?}"
+            );
+        }
+    }
 }

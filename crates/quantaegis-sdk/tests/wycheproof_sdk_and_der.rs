@@ -17,7 +17,11 @@ use aes_gcm::{
     aead::{Aead as _, Payload},
 };
 use chacha20poly1305::ChaCha20Poly1305;
-use quantaegis_sdk::{SecurityPolicy, SignatureAlgorithm, rfc9881};
+use quantaegis_core::Error;
+use quantaegis_sdk::{
+    AgileSignature, AgileVerifyingKey, SecurityPolicy, SignatureAlgorithm, SignatureKeyring,
+    rfc9881,
+};
 use quantaegis_sha3::Sha3_256;
 
 fn b64_decode(input: &str) -> Vec<u8> {
@@ -265,4 +269,140 @@ fn wycheproof_v1_aead_aes256gcm_and_chacha20poly1305() {
         chacha_count, 316,
         "expected all 316 Wycheproof ChaCha20-Poly1305-96 vectors"
     );
+}
+
+fn slh_dsa_alg_from_param(param: &str) -> Option<SignatureAlgorithm> {
+    match param {
+        "SLH-DSA-SHAKE-128s" => Some(SignatureAlgorithm::SlhDsaShake128s),
+        "SLH-DSA-SHAKE-128f" => Some(SignatureAlgorithm::SlhDsaShake128f),
+        "SLH-DSA-SHAKE-192s" => Some(SignatureAlgorithm::SlhDsaShake192s),
+        "SLH-DSA-SHAKE-192f" => Some(SignatureAlgorithm::SlhDsaShake192f),
+        "SLH-DSA-SHAKE-256s" => Some(SignatureAlgorithm::SlhDsaShake256s),
+        "SLH-DSA-SHAKE-256f" => Some(SignatureAlgorithm::SlhDsaShake256f),
+        _ => None,
+    }
+}
+
+fn verify_acvp_slh_dsa_block(
+    policy: SecurityPolicy,
+    alg: SignatureAlgorithm,
+    blk: &BTreeMap<String, String>,
+    passed: bool,
+) -> bool {
+    let pk_bytes = b64_decode(&blk["pk"]);
+    let msg = b64_decode(&blk["msg"]);
+    let sig_bytes = b64_decode(&blk["sig"]);
+    let ctx = blk.get("ctx").map(|s| b64_decode(s)).unwrap_or_default();
+
+    let sig = match AgileSignature::from_raw(alg, &sig_bytes) {
+        Ok(sig) => sig,
+        Err(Error::InvalidLength { .. }) if !passed => return false,
+        Err(err) => panic!(
+            "unexpected AgileSignature::from_raw error for {}: {err:?}",
+            alg.name()
+        ),
+    };
+
+    let vk = AgileVerifyingKey::from_raw(policy, alg, &pk_bytes).expect("slh vk");
+    let vk_wire = vk.to_wire_bytes();
+    assert_eq!(AgileVerifyingKey::wire_algorithm(&vk_wire), Ok(alg));
+    let vk_rt = AgileVerifyingKey::from_wire_bytes(policy, &vk_wire).expect("slh vk wire");
+    assert_eq!(vk_rt, vk);
+
+    let sig_wire = sig.to_wire_bytes();
+    assert_eq!(AgileSignature::wire_algorithm(&sig_wire), Ok(alg));
+    let sig_rt = AgileSignature::from_wire_bytes(&sig_wire).expect("slh sig wire");
+    assert_eq!(sig_rt, sig);
+
+    let mut ring = SignatureKeyring::new();
+    ring.add_key(vk_rt.clone());
+
+    if passed {
+        assert_eq!(
+            vk_rt.verify(policy, &msg, &ctx, &sig_rt),
+            Ok(()),
+            "ACVP passing vector {} tc={} must verify",
+            alg.name(),
+            blk["tc"]
+        );
+        assert_eq!(ring.verify(policy, &msg, &ctx, &sig_rt), Ok(alg));
+
+        for pos in [0usize, sig_bytes.len() / 2, sig_bytes.len() - 1] {
+            let mut tampered = sig_bytes.clone();
+            tampered[pos] ^= 0x01;
+            let bad_sig = AgileSignature::from_raw(alg, &tampered).expect("tampered sig");
+            assert_eq!(
+                vk_rt.verify(policy, &msg, &ctx, &bad_sig),
+                Err(Error::InvalidSignature),
+                "1-bit tampered {} at byte {pos} must fail",
+                alg.name()
+            );
+        }
+    } else {
+        assert_eq!(
+            vk_rt.verify(policy, &msg, &ctx, &sig_rt),
+            Err(Error::InvalidSignature),
+            "ACVP failing vector {} tc={} must fail",
+            alg.name(),
+            blk["tc"]
+        );
+    }
+    true
+}
+
+#[test]
+fn acvp_fips205_slh_dsa_all_six_variants_agile_verify_and_tamper() {
+    let policy = SecurityPolicy::Permissive;
+    let files = [
+        "tests/vectors/acvp_fips205_slhdsa_sigver_small.txt",
+        "tests/vectors/acvp_fips205_slhdsa_sigver_fast.txt",
+    ];
+
+    let mut verified_pass = BTreeMap::<&str, usize>::new();
+    let mut verified_fail = BTreeMap::<&str, usize>::new();
+
+    for file in files {
+        for blk in &load_blocks(file) {
+            if blk.get("iface").map(String::as_str) != Some("external") {
+                continue;
+            }
+            let Some(alg) = slh_dsa_alg_from_param(blk["param"].as_str()) else {
+                continue;
+            };
+            let passed = blk["passed"].as_str() == "1";
+            let counter = if passed {
+                verified_pass.entry(alg.name()).or_insert(0)
+            } else {
+                verified_fail.entry(alg.name()).or_insert(0)
+            };
+            if *counter >= 1 {
+                continue;
+            }
+            if verify_acvp_slh_dsa_block(policy, alg, blk, passed) {
+                *counter += 1;
+            }
+        }
+    }
+
+    for alg in [
+        SignatureAlgorithm::SlhDsaShake128s,
+        SignatureAlgorithm::SlhDsaShake128f,
+        SignatureAlgorithm::SlhDsaShake192s,
+        SignatureAlgorithm::SlhDsaShake192f,
+        SignatureAlgorithm::SlhDsaShake256s,
+        SignatureAlgorithm::SlhDsaShake256f,
+    ] {
+        assert_eq!(
+            verified_pass.get(alg.name()).copied(),
+            Some(1),
+            "missing passing ACVP external vector for {}",
+            alg.name()
+        );
+        assert_eq!(
+            verified_fail.get(alg.name()).copied(),
+            Some(1),
+            "missing failing ACVP external vector for {}",
+            alg.name()
+        );
+    }
 }

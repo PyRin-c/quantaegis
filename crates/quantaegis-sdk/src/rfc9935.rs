@@ -663,6 +663,212 @@ mod tests {
         );
     }
 
+    fn encode_pkcs8_private_key_der_for_test(alg: KemAlgorithm, priv_key_body: &[u8]) -> Vec<u8> {
+        let oid = oid_bytes_for(alg).ok().unwrap_or_else(|| unreachable!());
+        pkcs8::encode_v1(
+            oid,
+            priv_key_body.len(),
+            Error::InvalidDecapsulationKey,
+            |out| {
+                out.extend_from_slice(priv_key_body);
+                Ok(())
+            },
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!())
+    }
+
+    fn encode_pkcs8_both_der_for_test(alg: KemAlgorithm, seed: &[u8], expanded: &[u8]) -> Vec<u8> {
+        use crate::codec::pkcs8::test_util::fixture_tlv;
+
+        let mut seq_body = fixture_tlv(TAG_OCTET_STRING, seed);
+        seq_body.extend_from_slice(&fixture_tlv(TAG_OCTET_STRING, expanded));
+        let both_choice = fixture_tlv(TAG_SEQUENCE, &seq_body);
+        encode_pkcs8_private_key_der_for_test(alg, &both_choice)
+    }
+
+    #[test]
+    fn rfc9935_pkcs8_both_choice_der_pem_and_v2_roundtrip() {
+        use crate::codec::pkcs8::test_util::{public_key_field, rebuild, v2_with_public_key};
+
+        let policy = SecurityPolicy::Permissive;
+        let seed = [0x5Au8; 64];
+        let attrs: &[u8] = &[
+            0xA0, 0x0C, 0x30, 0x0A, 0x06, 0x03, 0x55, 0x04, 0x03, 0x31, 0x03, 0x0C, 0x01, 0x41,
+        ];
+
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+        ] {
+            let expected_sk = expand_seed_to_secret(policy, alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let expected_raw = expected_sk.expose_raw_bytes();
+            let ek = ek_from_seed(alg, &seed);
+
+            // Valid `both` CHOICE (`SEQUENCE { OCTET STRING(seed), OCTET STRING(expandedKey) }`)
+            let both_v1 = encode_pkcs8_both_der_for_test(alg, &seed, expected_raw);
+            let decoded = decode_pkcs8_der(policy, &both_v1)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded.algorithm(), alg);
+            assert_eq!(decoded.expose_raw_bytes(), expected_raw);
+
+            let both_pem = encode_pem("PRIVATE KEY", &both_v1)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let decoded_pem = decode_pkcs8_pem(policy, &both_pem)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_pem.algorithm(), alg);
+            assert_eq!(decoded_pem.expose_raw_bytes(), expected_raw);
+
+            // RFC 5958 v2 `[1] publicKey` (and optional `[0] attributes`) with `both`
+            let both_v2 = v2_with_public_key(&both_v1, &ek);
+            let decoded_v2 = decode_pkcs8_der(policy, &both_v2)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_v2.expose_raw_bytes(), expected_raw);
+
+            let both_v2_pem = encode_pem("PRIVATE KEY", &both_v2)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let decoded_v2_pem = decode_pkcs8_pem(policy, &both_v2_pem)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_v2_pem.expose_raw_bytes(), expected_raw);
+
+            let both_v2_attrs =
+                rebuild(&both_v1, &[0x01], &[attrs, &public_key_field(&ek)].concat());
+            let decoded_v2_attrs = decode_pkcs8_der(policy, &both_v2_attrs)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(decoded_v2_attrs.expose_raw_bytes(), expected_raw);
+        }
+
+        // Policy enforcement applies to `both` form as well.
+        let sk512 = expand_seed_to_secret(policy, KemAlgorithm::MlKem512, &seed)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let both512 =
+            encode_pkcs8_both_der_for_test(KemAlgorithm::MlKem512, &seed, sk512.expose_raw_bytes());
+        assert_eq!(
+            decode_pkcs8_der(SecurityPolicy::CryptrecCategory3Plus, &both512).err(),
+            Some(Error::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn rfc9935_pkcs8_both_choice_rejects_tampering_bad_tags_and_trailing_bytes() {
+        use crate::codec::pkcs8::test_util::{
+            fixture_tlv, public_key_field, rebuild, v2_with_public_key,
+        };
+
+        let policy = SecurityPolicy::Permissive;
+        let seed = [0x5Au8; 64];
+        let other_seed = [0x5Bu8; 64];
+
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+        ] {
+            let expected_sk = expand_seed_to_secret(policy, alg, &seed)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let expected_raw = expected_sk.expose_raw_bytes();
+            let ek = ek_from_seed(alg, &seed);
+            let other_ek = ek_from_seed(alg, &other_seed);
+            let both_v1 = encode_pkcs8_both_der_for_test(alg, &seed, expected_raw);
+
+            // 1-byte tampering in `expandedKey` (start, middle, end) -> ct_eq_slice mismatch
+            for pos in [0usize, expected_raw.len() / 2, expected_raw.len() - 1] {
+                let mut tampered_exp = expected_raw.to_vec();
+                tampered_exp[pos] ^= 0x01;
+                let bad_der = encode_pkcs8_both_der_for_test(alg, &seed, &tampered_exp);
+                assert_eq!(
+                    decode_pkcs8_der(policy, &bad_der).err(),
+                    Some(Error::InvalidDecapsulationKey)
+                );
+                let bad_pem = encode_pem("PRIVATE KEY", &bad_der)
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                assert_eq!(
+                    decode_pkcs8_pem(policy, &bad_pem).err(),
+                    Some(Error::InvalidDecapsulationKey)
+                );
+            }
+
+            // 1-byte tampering in `seed` while keeping `expandedKey` unchanged -> mismatch
+            let mut tampered_seed = seed;
+            tampered_seed[0] ^= 0x01;
+            let bad_seed_both = encode_pkcs8_both_der_for_test(alg, &tampered_seed, expected_raw);
+
+            // Malformed tags, trailing bytes, wrong lengths, and v1/v2 mismatches
+            let mut wrong_t1_body = fixture_tlv(TAG_CONTEXT_0_PRIMITIVE, &seed);
+            wrong_t1_body.extend_from_slice(&fixture_tlv(TAG_OCTET_STRING, expected_raw));
+            let wrong_t1 = encode_pkcs8_private_key_der_for_test(
+                alg,
+                &fixture_tlv(TAG_SEQUENCE, &wrong_t1_body),
+            );
+
+            let mut wrong_t2_body = fixture_tlv(TAG_OCTET_STRING, &seed);
+            wrong_t2_body.extend_from_slice(&fixture_tlv(TAG_BIT_STRING, expected_raw));
+            let wrong_t2 = encode_pkcs8_private_key_der_for_test(
+                alg,
+                &fixture_tlv(TAG_SEQUENCE, &wrong_t2_body),
+            );
+
+            let mut trailing_inside_seq_body = fixture_tlv(TAG_OCTET_STRING, &seed);
+            trailing_inside_seq_body
+                .extend_from_slice(&fixture_tlv(TAG_OCTET_STRING, expected_raw));
+            trailing_inside_seq_body.extend_from_slice(&[0x05, 0x00]);
+            let trailing_inside_seq = encode_pkcs8_private_key_der_for_test(
+                alg,
+                &fixture_tlv(TAG_SEQUENCE, &trailing_inside_seq_body),
+            );
+
+            let mut valid_seq_body = fixture_tlv(TAG_OCTET_STRING, &seed);
+            valid_seq_body.extend_from_slice(&fixture_tlv(TAG_OCTET_STRING, expected_raw));
+            let mut trailing_after_seq = fixture_tlv(TAG_SEQUENCE, &valid_seq_body);
+            trailing_after_seq.extend_from_slice(&[0x05, 0x00]);
+            let trailing_after_choice =
+                encode_pkcs8_private_key_der_for_test(alg, &trailing_after_seq);
+
+            let unknown_choice_tag =
+                encode_pkcs8_private_key_der_for_test(alg, &fixture_tlv(0x81, &seed));
+            let short_seed_both = encode_pkcs8_both_der_for_test(alg, &seed[..63], expected_raw);
+            let short_exp_both =
+                encode_pkcs8_both_der_for_test(alg, &seed, &expected_raw[..expected_raw.len() - 1]);
+
+            let mut flipped_ek = ek.clone();
+            flipped_ek[0] ^= 0x01;
+
+            for bad_der in [
+                bad_seed_both,
+                wrong_t1,
+                wrong_t2,
+                trailing_inside_seq,
+                trailing_after_choice,
+                unknown_choice_tag,
+                short_seed_both,
+                short_exp_both,
+                v2_with_public_key(&both_v1, &flipped_ek),
+                v2_with_public_key(&both_v1, &other_ek),
+                v2_with_public_key(&both_v1, &ek[..ek.len() - 1]),
+                rebuild(&both_v1, &[0x00], &public_key_field(&ek)),
+                rebuild(&both_v1, &[0x01], &[]),
+            ] {
+                assert_eq!(
+                    decode_pkcs8_der(policy, &bad_der).err(),
+                    Some(Error::InvalidDecapsulationKey)
+                );
+            }
+        }
+    }
+
     #[test]
     fn pem_layout_and_strict_body_decoding() {
         // Line layout: 64-character lines, `\n` endings, and the exact pre-sized length.

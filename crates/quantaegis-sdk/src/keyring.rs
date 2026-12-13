@@ -680,4 +680,268 @@ mod tests {
             Err(Error::InvalidSignature)
         );
     }
+
+    #[test]
+    fn kem_keyring_zero_budget_missing_bucket_and_invalid_ct_len() {
+        let policy = SecurityPolicy::Permissive;
+        let valid = AgileKeyPair::generate(policy, KemAlgorithm::MlKem512)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let xwing = AgileKeyPair::generate(policy, KemAlgorithm::XWing)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let env = Envelope::seal(
+            policy,
+            &valid.public,
+            AeadAlgorithm::Aes256Gcm,
+            b"keyring-bound",
+            b"aad",
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let xwing_env = Envelope::seal(
+            policy,
+            &xwing.public,
+            AeadAlgorithm::ChaCha20Poly1305,
+            b"xwing-msg",
+            b"aad",
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        // Missing algorithm bucket (empty ring and ring holding only another algorithm).
+        let empty_ring = KemKeyring::new();
+        assert!(empty_ring.is_empty());
+        assert_eq!(
+            empty_ring.open(policy, &env, b"aad"),
+            Err(Error::AuthenticationFailed)
+        );
+
+        let mut only_mlkem = KemKeyring::new();
+        only_mlkem.add_key(
+            AgileSecretKey::from_raw(
+                policy,
+                KemAlgorithm::MlKem512,
+                valid.secret.expose_raw_bytes(),
+            )
+            .ok()
+            .unwrap_or_else(|| unreachable!()),
+        );
+        assert_eq!(
+            only_mlkem.open(policy, &xwing_env, b"aad"),
+            Err(Error::AuthenticationFailed)
+        );
+
+        // with_max_attempts_per_algorithm(0) refuses even when slot 0 is the valid key.
+        let zero_budget = only_mlkem.with_max_attempts_per_algorithm(0);
+        assert_eq!(zero_budget.max_attempts_per_algorithm(), 0);
+        assert_eq!(
+            zero_budget.open(policy, &env, b"aad"),
+            Err(Error::AuthenticationFailed)
+        );
+
+        // Declared kem_ct_len = expected - 1 / expected + 1 -> Err(Error::InvalidLength).
+        let expected_ct_len = KemAlgorithm::MlKem512.ciphertext_len();
+        for bad_ct_len in [expected_ct_len - 1, expected_ct_len + 1] {
+            let mut framed = Vec::with_capacity(fixed_header_len() + bad_ct_len + 16);
+            framed.extend_from_slice(b"QAEN");
+            framed.push(0x01);
+            framed.extend_from_slice(&KemAlgorithm::MlKem512.wire_id().to_be_bytes());
+            framed.push(AeadAlgorithm::Aes256Gcm.wire_id());
+            let bad_len_u16 = u16::try_from(bad_ct_len)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            framed.extend_from_slice(&bad_len_u16.to_be_bytes());
+            framed.resize(fixed_header_len() + bad_ct_len + 16, 0x55);
+
+            assert_eq!(
+                empty_ring.open(policy, &framed, b"aad"),
+                Err(Error::InvalidLength {
+                    expected: expected_ct_len,
+                    actual: bad_ct_len,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn kem_keyring_enforces_default_attempt_limit_64_vs_65() {
+        let policy = SecurityPolicy::Permissive;
+        let wrong = AgileKeyPair::generate(policy, KemAlgorithm::MlKem512)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let valid = AgileKeyPair::generate(policy, KemAlgorithm::MlKem512)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let env = Envelope::seal(
+            policy,
+            &valid.public,
+            AeadAlgorithm::Aes256Gcm,
+            b"keyring-bound",
+            b"aad",
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+        let mut ring64 = KemKeyring::new();
+        assert_eq!(
+            ring64.max_attempts_per_algorithm(),
+            DEFAULT_MAX_KEYRING_ATTEMPTS
+        );
+        for _ in 0..(DEFAULT_MAX_KEYRING_ATTEMPTS - 1) {
+            ring64.add_key(
+                AgileSecretKey::from_raw(
+                    policy,
+                    KemAlgorithm::MlKem512,
+                    wrong.secret.expose_raw_bytes(),
+                )
+                .ok()
+                .unwrap_or_else(|| unreachable!()),
+            );
+        }
+        let slot63 = ring64.add_key(
+            AgileSecretKey::from_raw(
+                policy,
+                KemAlgorithm::MlKem512,
+                valid.secret.expose_raw_bytes(),
+            )
+            .ok()
+            .unwrap_or_else(|| unreachable!()),
+        );
+        assert_eq!(slot63, DEFAULT_MAX_KEYRING_ATTEMPTS - 1);
+        let (pt, meta) = ring64
+            .open_with_metadata(policy, &env, b"aad")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(pt, b"keyring-bound");
+        assert_eq!(meta.key_index(), DEFAULT_MAX_KEYRING_ATTEMPTS - 1);
+        assert_eq!(meta.attempts(), DEFAULT_MAX_KEYRING_ATTEMPTS);
+
+        let mut ring65 = KemKeyring::new();
+        for _ in 0..DEFAULT_MAX_KEYRING_ATTEMPTS {
+            ring65.add_key(
+                AgileSecretKey::from_raw(
+                    policy,
+                    KemAlgorithm::MlKem512,
+                    wrong.secret.expose_raw_bytes(),
+                )
+                .ok()
+                .unwrap_or_else(|| unreachable!()),
+            );
+        }
+        ring65.add_key(
+            AgileSecretKey::from_raw(
+                policy,
+                KemAlgorithm::MlKem512,
+                valid.secret.expose_raw_bytes(),
+            )
+            .ok()
+            .unwrap_or_else(|| unreachable!()),
+        );
+        assert_eq!(
+            ring65.open(policy, &env, b"aad"),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn signature_keyring_bounds_zero_budget_default_64_missing_bucket_and_context_too_long() {
+        let policy = SecurityPolicy::Permissive;
+        let wrong = AgileSigningKeyPair::generate(policy, SignatureAlgorithm::MlDsa44)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let valid = AgileSigningKeyPair::generate(policy, SignatureAlgorithm::MlDsa44)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let other_alg = AgileSigningKeyPair::generate(policy, SignatureAlgorithm::MlDsa65)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let max_ctx = [0xC3u8; 255];
+        let sig = valid
+            .signing
+            .sign(policy, b"signed-msg", &max_ctx)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let other_sig = other_alg
+            .signing
+            .sign(policy, b"signed-msg", b"ctx")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        // 1. Missing algorithm bucket (empty ring and ring with different algorithm).
+        let empty_ring = SignatureKeyring::new();
+        assert!(empty_ring.is_empty());
+        assert_eq!(
+            empty_ring.verify(policy, b"signed-msg", &max_ctx, &sig),
+            Err(Error::InvalidSignature)
+        );
+
+        let mut single = SignatureKeyring::new();
+        single.add_key(valid.verifying.clone());
+        assert_eq!(
+            single.verify(policy, b"signed-msg", b"ctx", &other_sig),
+            Err(Error::InvalidSignature)
+        );
+
+        // 2. Context length boundary: 255 bytes succeeds; 256 bytes -> ContextTooLong.
+        assert_eq!(
+            single.verify(policy, b"signed-msg", &max_ctx, &sig),
+            Ok(SignatureAlgorithm::MlDsa44)
+        );
+        let too_long_ctx = [0xC3u8; 256];
+        assert_eq!(
+            single.verify(policy, b"signed-msg", &too_long_ctx, &sig),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+        assert_eq!(
+            empty_ring.verify(policy, b"signed-msg", &too_long_ctx, &sig),
+            Err(Error::ContextTooLong {
+                max: 255,
+                actual: 256,
+            })
+        );
+
+        // 3. with_max_attempts_per_algorithm(0) refuses even when slot 0 matches.
+        let zero_budget = single.with_max_attempts_per_algorithm(0);
+        assert_eq!(zero_budget.max_attempts_per_algorithm(), 0);
+        assert_eq!(
+            zero_budget.verify(policy, b"signed-msg", &max_ctx, &sig),
+            Err(Error::InvalidSignature)
+        );
+
+        // 4. Default attempt budget (DEFAULT_MAX_KEYRING_ATTEMPTS == 64):
+        //    succeeds at 64th key (slot 63), rejected at 65th key (slot 64).
+        let mut ring64 = SignatureKeyring::new();
+        assert_eq!(
+            ring64.max_attempts_per_algorithm(),
+            DEFAULT_MAX_KEYRING_ATTEMPTS
+        );
+        for _ in 0..(DEFAULT_MAX_KEYRING_ATTEMPTS - 1) {
+            ring64.add_key(wrong.verifying.clone());
+        }
+        let slot63 = ring64.add_key(valid.verifying.clone());
+        assert_eq!(slot63, DEFAULT_MAX_KEYRING_ATTEMPTS - 1);
+        let meta = ring64
+            .verify_with_metadata(policy, b"signed-msg", &max_ctx, &sig)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(meta.algorithm(), SignatureAlgorithm::MlDsa44);
+        assert_eq!(meta.key_index(), DEFAULT_MAX_KEYRING_ATTEMPTS - 1);
+        assert_eq!(meta.attempts(), DEFAULT_MAX_KEYRING_ATTEMPTS);
+
+        let mut ring65 = SignatureKeyring::new();
+        for _ in 0..DEFAULT_MAX_KEYRING_ATTEMPTS {
+            ring65.add_key(wrong.verifying.clone());
+        }
+        ring65.add_key(valid.verifying);
+        assert_eq!(
+            ring65.verify(policy, b"signed-msg", &max_ctx, &sig),
+            Err(Error::InvalidSignature)
+        );
+    }
 }
