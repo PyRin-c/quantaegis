@@ -2070,4 +2070,182 @@ mod tests {
         }
         sk.zeroize();
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn wasm_raw_abi_null_vs_non_null_empty_slice_and_envelope_policy_order() {
+        let mut legacy_pk = [0u8; 7 + ml_kem_768::EK_LEN];
+        let mut legacy_sk = [0u8; 7 + ml_kem_768::DK_LEN];
+        let mut legacy_pk_len = 0u32;
+        let mut legacy_sk_len = 0u32;
+        let mut legacy_env = [0u8; 10 + ml_kem_768::CT_LEN + 64];
+        let mut legacy_env_len = 0u32;
+
+        let mut xwing_pk = [0u8; 7 + xwing::EK_LEN];
+        let mut xwing_sk = [0u8; 7 + xwing::DK_LEN];
+        let mut xwing_pk_len = 0u32;
+        let mut xwing_sk_len = 0u32;
+        let mut xwing_env = [0u8; 10 + xwing::CT_LEN + 64];
+        let mut xwing_env_len = 0u32;
+
+        let sentinel = [0u8; 1];
+        let mut ver = 0u32;
+        let mut kem_id = 0u32;
+        let mut aead_id = 0u32;
+        let mut ct_len = 0u32;
+        let mut pt = [0u8; 64];
+        let mut pt_len = 0u32;
+
+        unsafe {
+            assert_eq!(
+                quantaegis_wasm_agile_kem_keygen(
+                    2, // CryptrecCategory3Plus
+                    u32::from(KemAlgorithm::MlKem768.wire_id()),
+                    legacy_pk.as_mut_ptr(),
+                    legacy_pk.len(),
+                    &raw mut legacy_pk_len,
+                    legacy_sk.as_mut_ptr(),
+                    legacy_sk.len(),
+                    &raw mut legacy_sk_len,
+                ),
+                0
+            );
+            assert_eq!(
+                quantaegis_wasm_envelope_seal(
+                    2,
+                    legacy_pk.as_ptr(),
+                    legacy_pk_len as usize,
+                    1, // AES-256-GCM
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    legacy_env.as_mut_ptr(),
+                    legacy_env.len(),
+                    &raw mut legacy_env_len,
+                ),
+                0
+            );
+            assert_eq!(
+                quantaegis_wasm_agile_kem_keygen(
+                    3, // HybridRequired
+                    u32::from(KemAlgorithm::XWing.wire_id()),
+                    xwing_pk.as_mut_ptr(),
+                    xwing_pk.len(),
+                    &raw mut xwing_pk_len,
+                    xwing_sk.as_mut_ptr(),
+                    xwing_sk.len(),
+                    &raw mut xwing_sk_len,
+                ),
+                0
+            );
+            assert_eq!(
+                quantaegis_wasm_envelope_seal(
+                    3,
+                    xwing_pk.as_ptr(),
+                    xwing_pk_len as usize,
+                    1, // AES-256-GCM
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    xwing_env.as_mut_ptr(),
+                    xwing_env.len(),
+                    &raw mut xwing_env_len,
+                ),
+                0
+            );
+
+            // Raw ABI v2 preserves `-1` for NULL required pointers even with length 0.
+            assert_eq!(
+                quantaegis_wasm_envelope_inspect(
+                    ptr::null(),
+                    0,
+                    &raw mut ver,
+                    &raw mut kem_id,
+                    &raw mut aead_id,
+                    &raw mut ct_len,
+                ),
+                -1
+            );
+            assert_eq!(
+                quantaegis_wasm_envelope_open(
+                    3,
+                    ptr::null(),
+                    0,
+                    legacy_env.as_ptr(),
+                    legacy_env_len as usize,
+                    ptr::null(),
+                    0,
+                    pt.as_mut_ptr(),
+                    pt.len(),
+                    &raw mut pt_len,
+                ),
+                -1
+            );
+
+            // Non-null 0-length sentinel inputs surface domain/length/policy status codes.
+            assert_eq!(
+                quantaegis_wasm_envelope_inspect(
+                    sentinel.as_ptr(),
+                    0,
+                    &raw mut ver,
+                    &raw mut kem_id,
+                    &raw mut aead_id,
+                    &raw mut ct_len,
+                ),
+                -5
+            );
+            // Envelope KEM policy check (-11) runs before parsing the empty secret key (-4).
+            assert_eq!(
+                quantaegis_wasm_envelope_open(
+                    3, // HybridRequired
+                    sentinel.as_ptr(),
+                    0,
+                    legacy_env.as_ptr(),
+                    legacy_env_len as usize,
+                    ptr::null(),
+                    0,
+                    pt.as_mut_ptr(),
+                    pt.len(),
+                    &raw mut pt_len,
+                ),
+                -11
+            );
+            // When the envelope KEM satisfies policy, empty secret key reports InvalidDecapsulationKey (-4).
+            assert_eq!(
+                quantaegis_wasm_envelope_open(
+                    3, // HybridRequired
+                    sentinel.as_ptr(),
+                    0,
+                    xwing_env.as_ptr(),
+                    xwing_env_len as usize,
+                    ptr::null(),
+                    0,
+                    pt.as_mut_ptr(),
+                    pt.len(),
+                    &raw mut pt_len,
+                ),
+                -4
+            );
+            // Empty envelope with pt_cap == 0 reports InvalidCiphertext (-5).
+            assert_eq!(
+                quantaegis_wasm_envelope_open(
+                    3,
+                    xwing_sk.as_ptr(),
+                    xwing_sk_len as usize,
+                    sentinel.as_ptr(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &raw mut pt_len,
+                ),
+                -5
+            );
+        }
+        legacy_sk.zeroize();
+        xwing_sk.zeroize();
+    }
 }
