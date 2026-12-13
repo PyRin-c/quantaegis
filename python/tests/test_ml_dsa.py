@@ -60,12 +60,12 @@ def test_ml_dsa_roundtrip_and_go_cross_verified_kats(
     cls.verify(pk, msg, sig1, ctx=ctx)
     cls.verify(pk, msg, sig2, ctx=ctx)
 
-    # Wrong context or tampered signature raises QuantAegisError
-    with pytest.raises(quantaegis.QuantAegisError):
+    # Wrong context or tampered signature raises VerificationError
+    with pytest.raises(quantaegis.VerificationError):
         cls.verify(pk, msg, sig1, ctx=b"wrong")
     bad = bytearray(sig1)
     bad[0] ^= 0x01
-    with pytest.raises(quantaegis.QuantAegisError):
+    with pytest.raises(quantaegis.VerificationError):
         cls.verify(pk, msg, bytes(bad), ctx=ctx)
 
     # Deterministic KAT cross-verified against Go 1.27.4 crypto/mldsa
@@ -103,7 +103,7 @@ def test_rfc9881_spki_and_pkcs8_pem_roundtrip_and_policy() -> None:
     # CRYPTREC Category 3+ policy rejects ML-DSA-44 PEM import, while permissive allows it
     pk44, _ = quantaegis.MlDsa44.from_seed(seed)
     pem44 = quantaegis.ml_dsa_public_to_spki_pem("ml-dsa-44", pk44)
-    with pytest.raises(quantaegis.QuantAegisError):
+    with pytest.raises(quantaegis.PolicyViolationError):
         quantaegis.ml_dsa_public_from_spki_pem(pem44, policy="cryptrec_category3_plus")
     alg44, dec_pk44 = quantaegis.ml_dsa_public_from_spki_pem(pem44, policy="permissive")
     assert alg44 == "ML-DSA-44"

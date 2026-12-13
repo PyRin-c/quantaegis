@@ -140,14 +140,38 @@ def test_c_abi_metadata_and_zeroize(c_runtime) -> None:
     assert lib.quantaegis_abi_version() == 1
     version = ffi.string(lib.quantaegis_version_string()).decode("utf-8")
     assert version.startswith("0.3.0")
-    assert ffi.string(lib.quantaegis_status_message(0)) == b"ok"
-    assert ffi.string(lib.quantaegis_status_message(-1)) == b"null pointer argument"
-    assert (
-        ffi.string(lib.quantaegis_status_message(QUANTAEGIS_ERR_BUFFER_OVERLAP))
-        == b"overlapping input/output buffers"
-    )
+
+    expected_messages = {
+        0: b"ok",
+        -1: b"null pointer argument",
+        -2: b"invalid buffer length",
+        -3: b"invalid encapsulation key",
+        -4: b"invalid decapsulation key",
+        -5: b"invalid ciphertext",
+        -6: b"OS CSPRNG failure",
+        -7: b"invalid verifying key",
+        -8: b"invalid signing key",
+        -9: b"invalid signature",
+        QUANTAEGIS_ERR_BUFFER_OVERLAP: b"overlapping input/output buffers",
+        -99: b"internal error",
+    }
+    for code, expected in expected_messages.items():
+        msg_ptr = lib.quantaegis_status_message(code)
+        assert msg_ptr != ffi.NULL
+        assert ffi.string(msg_ptr) == expected
+
+    for unknown in (-999, 1, -11):
+        msg_ptr = lib.quantaegis_status_message(unknown)
+        assert msg_ptr != ffi.NULL
+        assert ffi.string(msg_ptr) == b"unknown status code"
+
+    # NULL and zero-length zeroize calls are safe no-ops
+    lib.quantaegis_zeroize(ffi.NULL, 0)
+    lib.quantaegis_zeroize(ffi.NULL, 32)
 
     buf = ffi.new("uint8_t[32]", b"\xaa" * 32)
+    lib.quantaegis_zeroize(buf, 0)
+    assert bytes(ffi.buffer(buf, 32)) == b"\xaa" * 32
     lib.quantaegis_zeroize(buf, 32)
     assert bytes(ffi.buffer(buf, 32)) == b"\x00" * 32
 
@@ -316,6 +340,12 @@ def test_c_abi_ml_kem_roundtrip_and_guards(
     bad_ek[0] = 0x01
     bad_ek[1] = (bad_ek[1] & 0xF0) | 0x0D
     assert validate_ek(bytes(bad_ek), ek_len) == -3
+
+    # FIPS 203 Section 7.3 H(ek) hash check failure (-4): H(ek) sits at dk[dk_len - 64 : dk_len - 32]
+    bad_dk = bytearray(bytes(ffi.buffer(dk, dk_len)))
+    bad_dk[dk_len - 64] ^= 0x80
+    assert validate_dk(bytes(bad_dk), dk_len) == -4
+    assert decaps(bytes(bad_dk), dk_len, ct, ct_len, ss2, 32) == -4
 
 
 def test_c_abi_and_pyo3_cross_interop_and_100_cycle_vector(c_runtime) -> None:
@@ -492,6 +522,26 @@ def test_c_abi_mldsa65_ed25519_and_slh_dsa_interop(c_runtime) -> None:
     )
     quantaegis.MlDsa65Ed25519.verify(bytes(ffi.buffer(pk, 1984)), msg, bytes(ffi.buffer(sig, 3373)), ctx=ctx)
 
+    # Randomized keygen + hedged `quantaegis_mldsa65_ed25519_sign` -> `verify` roundtrip
+    rand_pk = ffi.new("uint8_t[1984]")
+    rand_sk = ffi.new("uint8_t[64]")
+    hedged_sig1 = ffi.new("uint8_t[3373]")
+    hedged_sig2 = ffi.new("uint8_t[3373]")
+    assert lib.quantaegis_mldsa65_ed25519_keygen(rand_pk, 1984, rand_sk, 64) == 0
+    assert lib.quantaegis_mldsa65_ed25519_sign(rand_sk, 64, msg, len(msg), ctx, len(ctx), hedged_sig1, 3373) == 0
+    assert lib.quantaegis_mldsa65_ed25519_sign(rand_sk, 64, msg, len(msg), ctx, len(ctx), hedged_sig2, 3373) == 0
+    assert bytes(ffi.buffer(hedged_sig1, 3373)) != bytes(ffi.buffer(hedged_sig2, 3373))
+    assert lib.quantaegis_mldsa65_ed25519_verify(rand_pk, 1984, msg, len(msg), ctx, len(ctx), hedged_sig1, 3373) == 0
+    assert lib.quantaegis_mldsa65_ed25519_verify(rand_pk, 1984, msg, len(msg), ctx, len(ctx), hedged_sig2, 3373) == 0
+    quantaegis.MlDsa65Ed25519.verify(
+        bytes(ffi.buffer(rand_pk, 1984)), msg, bytes(ffi.buffer(hedged_sig1, 3373)), ctx=ctx
+    )
+    # Tampering ML-DSA half or Ed25519 half is rejected with -9
+    hedged_sig1[0] ^= 0x01
+    assert lib.quantaegis_mldsa65_ed25519_verify(rand_pk, 1984, msg, len(msg), ctx, len(ctx), hedged_sig1, 3373) == -9
+    hedged_sig2[3372] ^= 0x01
+    assert lib.quantaegis_mldsa65_ed25519_verify(rand_pk, 1984, msg, len(msg), ctx, len(ctx), hedged_sig2, 3373) == -9
+
     # 2. SLH-DSA-SHAKE-128f through C ABI + PyO3 interop
     slh_pk = ffi.new("uint8_t[32]")
     slh_sk = ffi.new("uint8_t[64]")
@@ -529,3 +579,46 @@ def test_c_abi_slh_dsa_all_external_acvp_verification_vectors(c_runtime) -> None
             counts[variant, status] += 1
     for variant in sig_lengths:
         assert (counts[variant, 0], counts[variant, -9], counts[variant, -2]) == (2, 8, 4)
+
+
+@pytest.mark.parametrize(
+    ("name", "pk_len", "sk_len", "sig_len"),
+    [
+        ("ml_dsa_44", 1312, 2560, 2420),
+        ("ml_dsa_65", 1952, 4032, 3309),
+        ("ml_dsa_87", 2592, 4896, 4627),
+        ("mldsa65_ed25519", 1984, 64, 3373),
+        ("slh_dsa_shake_128f", 32, 64, 17088),
+    ],
+)
+def test_c_abi_signature_context_length_boundaries(
+    c_runtime, name: str, pk_len: int, sk_len: int, sig_len: int
+) -> None:
+    ffi, lib = c_runtime
+    keygen = getattr(lib, f"quantaegis_{name}_keygen")
+    sign = getattr(lib, f"quantaegis_{name}_sign")
+    sign_det = getattr(lib, f"quantaegis_{name}_sign_deterministic")
+    verify = getattr(lib, f"quantaegis_{name}_verify")
+
+    pk = ffi.new(f"uint8_t[{pk_len}]")
+    sk = ffi.new(f"uint8_t[{sk_len}]")
+    sig = ffi.new(f"uint8_t[{sig_len}]")
+    assert keygen(pk, pk_len, sk, sk_len) == 0
+
+    msg = b"context-length-boundary-test"
+    ctx_255 = b"x" * 255
+    ctx_256 = b"x" * 256
+
+    # Maximum valid context length (255 bytes) succeeds for sign, sign_deterministic, and verify
+    assert sign_det(sk, sk_len, msg, len(msg), ctx_255, 255, sig, sig_len) == 0
+    assert verify(pk, pk_len, msg, len(msg), ctx_255, 255, sig, sig_len) == 0
+    assert sign(sk, sk_len, msg, len(msg), ctx_255, 255, sig, sig_len) == 0
+    assert verify(pk, pk_len, msg, len(msg), ctx_255, 255, sig, sig_len) == 0
+
+    # Over-long context (256 bytes) is rejected with QUANTAEGIS_ERR_INVALID_LENGTH (-2)
+    assert sign(sk, sk_len, msg, len(msg), ctx_256, 256, sig, sig_len) == QUANTAEGIS_ERR_INVALID_LENGTH
+    assert (
+        sign_det(sk, sk_len, msg, len(msg), ctx_256, 256, sig, sig_len)
+        == QUANTAEGIS_ERR_INVALID_LENGTH
+    )
+    assert verify(pk, pk_len, msg, len(msg), ctx_256, 256, sig, sig_len) == QUANTAEGIS_ERR_INVALID_LENGTH

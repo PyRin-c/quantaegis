@@ -524,6 +524,8 @@ def test_v020_structured_keyrings_and_unknown_frame_tolerance() -> None:
     )
 
     sring = SignatureKeyring(max_attempts_per_algorithm=2)
+    assert sring.max_attempts_per_algorithm == 2
+    assert SignatureKeyring().max_attempts_per_algorithm == 64
     assert sring.add_wire_key(unknown_vk, ignore_unknown_algorithm=True) is None
     with pytest.raises(InvalidKeyError):
         sring.add_wire_key(unknown_vk[:-1], ignore_unknown_algorithm=True)
@@ -538,3 +540,90 @@ def test_v020_structured_keyrings_and_unknown_frame_tolerance() -> None:
         sring.verify(b"release", sig2, ctx=b"v2", policy=SecurityPolicy.HYBRID_REQUIRED)
         == "MLDSA65-Ed25519-SHA512"
     )
+
+    tight_sring = SignatureKeyring(max_attempts_per_algorithm=1)
+    assert tight_sring.max_attempts_per_algorithm == 1
+    tight_sring.add_wire_key(vk1)
+    tight_sring.add_wire_key(vk2)
+    with pytest.raises(VerificationError):
+        tight_sring.verify(b"release", sig2, ctx=b"v2", policy=SecurityPolicy.HYBRID_REQUIRED)
+
+
+@pytest.mark.parametrize(
+    ("dsa", "alg_name"),
+    [
+        (MlDsa44, "ml-dsa-44"),
+        (MlDsa65, "ml-dsa-65"),
+        (MlDsa87, "ml-dsa-87"),
+    ],
+)
+def test_ml_dsa_mu_hasher_from_signing_key_and_errors(dsa, alg_name: str) -> None:
+    seed = bytes(range(0x20, 0x40))
+    pk, sk = dsa.from_seed(seed)
+    msg = b"QuantAegis MlDsaMuHasher.from_signing_key streaming check! " * 17
+    ctx = b"mu-from-sk"
+
+    # With explicit context: from_signing_key matches from_verifying_key across chunk splits
+    h_sk = MlDsaMuHasher.from_signing_key(alg_name, sk, ctx=ctx)
+    h_sk.update(msg[:13])
+    h_sk.update(msg[13:199])
+    h_sk.update(msg[199:])
+    mu_sk = h_sk.finalize()
+
+    h_vk = MlDsaMuHasher.from_verifying_key(alg_name, pk, ctx=ctx)
+    h_vk.update(msg)
+    mu_vk = h_vk.finalize()
+
+    assert len(mu_sk) == MlDsaMuHasher.MU_LEN == 64
+    assert mu_sk == mu_vk
+    sig = dsa.sign_mu_deterministic(sk, mu_sk)
+    assert sig == dsa.sign_deterministic(sk, msg, ctx=ctx)
+    dsa.verify_mu(pk, mu_vk, sig)
+
+    # With default ctx=None: from_signing_key also matches from_verifying_key
+    h_sk_empty = MlDsaMuHasher.from_signing_key(alg_name, sk)
+    h_sk_empty.update(msg)
+    h_vk_empty = MlDsaMuHasher.from_verifying_key(alg_name, pk)
+    h_vk_empty.update(msg)
+    assert h_sk_empty.finalize() == h_vk_empty.finalize()
+
+    # Invalid signing key length raises InvalidKeyError
+    with pytest.raises(InvalidKeyError):
+        MlDsaMuHasher.from_signing_key(alg_name, sk[:-1], ctx=ctx)
+    with pytest.raises(InvalidKeyError):
+        MlDsaMuHasher.from_signing_key(alg_name, sk + b"\x00", ctx=ctx)
+
+    # Non-ML-DSA and unknown algorithms raise UnsupportedAlgorithmError
+    for bad_alg in ("slh-dsa-shake-128f", "mldsa65-ed25519-sha512", "rsa-2048"):
+        with pytest.raises(UnsupportedAlgorithmError):
+            MlDsaMuHasher.from_signing_key(bad_alg, sk, ctx=ctx)
+        with pytest.raises(UnsupportedAlgorithmError):
+            MlDsaMuHasher.from_verifying_key(bad_alg, pk, ctx=ctx)
+
+
+def test_envelope_default_kem_selection_and_unknown_aead_error() -> None:
+    # Omitting algorithm (None) selects the policy's default KEM (X-Wing) for all policies.
+    for policy in (
+        SecurityPolicy.PERMISSIVE,
+        SecurityPolicy.NIST_POST_2030,
+        SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+        SecurityPolicy.HYBRID_REQUIRED,
+    ):
+        pk_env, sk_env = Envelope.generate_keypair(None, policy=policy)
+        assert AgileKem.inspect_public_key(pk_env, policy=policy) == "X-Wing"
+
+        env = Envelope.seal(pk_env, b"default-kem-and-aead", policy=policy)
+        assert Envelope.inspect(env) == ("X-Wing", "AES-256-GCM", XWing.CT_LEN)
+        assert Envelope.open(sk_env, env, policy=policy) == b"default-kem-and-aead"
+
+    # Default no-argument calls also select X-Wing under default CRYPTREC Category 3+ policy.
+    pk_def, sk_def = Envelope.generate_keypair()
+    assert AgileKem.inspect_public_key(pk_def) == "X-Wing"
+    pk_agile, _ = AgileKem.generate_keypair()
+    assert AgileKem.inspect_public_key(pk_agile) == "X-Wing"
+
+    # Unknown AEAD name raises UnsupportedAlgorithmError
+    for bad_aead in ("aes-128-gcm", "xchacha20-poly1305", "unknown-aead", ""):
+        with pytest.raises(UnsupportedAlgorithmError):
+            Envelope.seal(pk_def, b"plaintext", aead=bad_aead)
+    assert Envelope.open(sk_def, Envelope.seal(pk_def, b"ok")) == b"ok"

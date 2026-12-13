@@ -24,6 +24,7 @@ from quantaegis import (
     PolicyViolationError,
     QuantAegisError,
     SecurityPolicy,
+    SerializationError,
     SlhDsaShake128f,
     UnsupportedAlgorithmError,
     VerificationError,
@@ -557,9 +558,9 @@ def test_pkcs8_version1_keys_with_public_key_are_imported() -> None:
             _with_public_key(v0, pk, version=2),
             v1 + b"\x00",
         ):
-            with pytest.raises(QuantAegisError):
+            with pytest.raises(SerializationError):
                 from_der(bad, policy=permissive)
-        with pytest.raises(QuantAegisError):
+        with pytest.raises(SerializationError):
             from_pem(_pem(_with_public_key(v0, other_pk)), policy=permissive)
 
 

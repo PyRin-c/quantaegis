@@ -97,7 +97,11 @@ class UsageTests(unittest.TestCase):
             self.invalid(
                 document(*([ROW] * 4097)), b"[" * 30000, b'{"observations":[' + b"{" * 30000,
                 document(dict(ROW, count={"n": 1})), document(dict(ROW, algorithm=[])),
+                b"]", b"}", SAMPLE + b"]", SAMPLE + b"}",
             )
+        for unmatched_close in (b"]", b"}", SAMPLE + b"]", SAMPLE + b"}"):
+            with self.subTest(unmatched=unmatched_close), self.assertRaises(ValueError):
+                cbom.check_limits(unmatched_close)
 
     def test_member_caps_before_decoding(self):
         with patch("cbom.json.loads", side_effect=AssertionError("decoder reached")):
@@ -307,6 +311,31 @@ class OutputTests(unittest.TestCase):
             self.assertIn(expected.split(), rows)
         self.assertEqual([r for r in rows if r and r[0].startswith("[")],
                          [["[kem]"], ["[aead]"], ["[signature]"]])
+
+    def test_compare_omits_empty_roles(self):
+        # Only KEM observations present (no AEAD or signature rows): only [kem] section emitted.
+        kem_only = parse(document(
+            dict(ROW, profile="current", count=3),
+            dict(ROW, profile="candidate", count=5),
+        ))
+        table = cbom.compare(kem_only)
+        rows = [line.split() for line in table.splitlines()]
+        self.assertEqual([r for r in rows if r and r[0].startswith("[")], [["[kem]"]])
+        self.assertIn("ML-KEM-768 verified allow 3 5 +2".split(), rows)
+        self.assertIn("all algorithms verified allow 3 5 +2".split(), rows)
+        self.assertNotIn("[aead]", table)
+        self.assertNotIn("[signature]", table)
+
+        # Only signature observations present (no KEM or AEAD rows): only [signature] section emitted.
+        sig_only = parse(document(
+            dict(ROW, profile="candidate", role="signature", algorithm="ML-DSA-65", count=4),
+        ))
+        sig_table = cbom.compare(sig_only)
+        sig_rows = [line.split() for line in sig_table.splitlines()]
+        self.assertEqual([r for r in sig_rows if r and r[0].startswith("[")], [["[signature]"]])
+        self.assertIn("ML-DSA-65 verified allow 0 4 +4".split(), sig_rows)
+        self.assertNotIn("[kem]", sig_table)
+        self.assertNotIn("[aead]", sig_table)
 
     def test_subtotals_exceed_u32_and_do_not_cross_roles(self):
         rows = [
