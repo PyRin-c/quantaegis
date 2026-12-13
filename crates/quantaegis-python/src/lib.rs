@@ -1457,10 +1457,21 @@ impl PySignatureKeyring {
     }
 }
 
+fn parse_rfc9935_alg(name: &str) -> PyResult<KemAlgorithm> {
+    match parse_kem_alg(name)? {
+        alg @ (KemAlgorithm::MlKem512 | KemAlgorithm::MlKem768 | KemAlgorithm::MlKem1024) => {
+            Ok(alg)
+        }
+        _ => Err(UnsupportedAlgorithmError::new_err(format!(
+            "RFC 9935 requires ML-KEM-512/768/1024, got {name}"
+        ))),
+    }
+}
+
 /// Encodes a raw ML-KEM encapsulation key into RFC 9935 SPKI PEM (`-----BEGIN PUBLIC KEY-----`).
 #[pyfunction]
 fn ml_kem_public_to_spki_pem(algorithm: &str, raw_ek: &[u8]) -> PyResult<String> {
-    let alg = parse_kem_alg(algorithm)?;
+    let alg = parse_rfc9935_alg(algorithm)?;
     let pk =
         AgilePublicKey::from_raw(SecurityPolicy::Permissive, alg, raw_ek).map_err(map_key_err)?;
     rfc9935::encode_spki_pem(&pk).map_err(map_serialization_err)
@@ -1489,7 +1500,7 @@ fn ml_kem_public_to_spki_der(
     algorithm: &str,
     raw_ek: &[u8],
 ) -> PyResult<Py<PyBytes>> {
-    let alg = parse_kem_alg(algorithm)?;
+    let alg = parse_rfc9935_alg(algorithm)?;
     let pk =
         AgilePublicKey::from_raw(SecurityPolicy::Permissive, alg, raw_ek).map_err(map_key_err)?;
     let der = rfc9935::encode_spki_der(&pk).map_err(map_serialization_err)?;
@@ -1519,7 +1530,7 @@ fn ml_kem_seed_to_pkcs8_pem(
     algorithm: &str,
     seed: &[u8],
 ) -> PyResult<Py<PyString>> {
-    let alg = parse_kem_alg(algorithm)?;
+    let alg = parse_rfc9935_alg(algorithm)?;
     let seed_arr = exact_secret::<64>(seed, "seed", InvalidKeyError::new_err)?;
     let pem = SecretString(
         rfc9935::encode_pkcs8_seed_pem(alg, seed_arr.expose_secret())
@@ -1547,7 +1558,7 @@ fn ml_kem_private_from_pkcs8_pem(
 /// Encodes an ML-KEM 64-byte `(d || z)` seed into RFC 9935 PKCS#8 DER bytes.
 #[pyfunction]
 fn ml_kem_seed_to_pkcs8_der(py: Python<'_>, algorithm: &str, seed: &[u8]) -> PyResult<Py<PyBytes>> {
-    let alg = parse_kem_alg(algorithm)?;
+    let alg = parse_rfc9935_alg(algorithm)?;
     let seed_arr = exact_secret::<64>(seed, "seed", InvalidKeyError::new_err)?;
     let der = SecretVec(
         rfc9935::encode_pkcs8_seed_der(alg, seed_arr.expose_secret())
@@ -1879,10 +1890,21 @@ define_py_ml_dsa!(PyMlDsa44, "MlDsa44", MlDsa44, ml_dsa_44);
 define_py_ml_dsa!(PyMlDsa65, "MlDsa65", MlDsa65, ml_dsa_65);
 define_py_ml_dsa!(PyMlDsa87, "MlDsa87", MlDsa87, ml_dsa_87);
 
+fn parse_rfc9881_alg(name: &str) -> PyResult<SignatureAlgorithm> {
+    match parse_sig_alg(name)? {
+        alg @ (SignatureAlgorithm::MlDsa44
+        | SignatureAlgorithm::MlDsa65
+        | SignatureAlgorithm::MlDsa87) => Ok(alg),
+        _ => Err(UnsupportedAlgorithmError::new_err(format!(
+            "RFC 9881 requires ML-DSA-44/65/87, got {name}"
+        ))),
+    }
+}
+
 /// Encodes a raw ML-DSA verifying key into RFC 9881 SPKI PEM (`-----BEGIN PUBLIC KEY-----`).
 #[pyfunction]
 fn ml_dsa_public_to_spki_pem(algorithm: &str, raw_pk: &[u8]) -> PyResult<String> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9881_alg(algorithm)?;
     let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
         .map_err(map_key_err)?;
     rfc9881::encode_spki_pem(&vk).map_err(map_serialization_err)
@@ -1911,7 +1933,7 @@ fn ml_dsa_public_to_spki_der(
     algorithm: &str,
     raw_pk: &[u8],
 ) -> PyResult<Py<PyBytes>> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9881_alg(algorithm)?;
     let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
         .map_err(map_key_err)?;
     let der = rfc9881::encode_spki_der(&vk).map_err(map_serialization_err)?;
@@ -1941,7 +1963,7 @@ fn ml_dsa_seed_to_pkcs8_pem(
     algorithm: &str,
     seed: &[u8],
 ) -> PyResult<Py<PyString>> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9881_alg(algorithm)?;
     let seed_arr = exact_secret::<32>(seed, "seed", InvalidKeyError::new_err)?;
     let pem = SecretString(
         rfc9881::encode_pkcs8_seed_pem(alg, seed_arr.expose_secret())
@@ -1969,7 +1991,7 @@ fn ml_dsa_private_from_pkcs8_pem(
 /// Encodes an ML-DSA 32-byte seed `xi` into RFC 9881 PKCS#8 DER bytes.
 #[pyfunction]
 fn ml_dsa_seed_to_pkcs8_der(py: Python<'_>, algorithm: &str, seed: &[u8]) -> PyResult<Py<PyBytes>> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9881_alg(algorithm)?;
     let seed_arr = exact_secret::<32>(seed, "seed", InvalidKeyError::new_err)?;
     let der = SecretVec(
         rfc9881::encode_pkcs8_seed_der(alg, seed_arr.expose_secret())
@@ -2252,10 +2274,24 @@ define_py_slh_dsa!(
     slh_dsa_shake_256f
 );
 
+fn parse_rfc9909_alg(name: &str) -> PyResult<SignatureAlgorithm> {
+    match parse_sig_alg(name)? {
+        alg @ (SignatureAlgorithm::SlhDsaShake128s
+        | SignatureAlgorithm::SlhDsaShake128f
+        | SignatureAlgorithm::SlhDsaShake192s
+        | SignatureAlgorithm::SlhDsaShake192f
+        | SignatureAlgorithm::SlhDsaShake256s
+        | SignatureAlgorithm::SlhDsaShake256f) => Ok(alg),
+        _ => Err(UnsupportedAlgorithmError::new_err(format!(
+            "RFC 9909 requires SLH-DSA-SHAKE-128s/128f/192s/192f/256s/256f, got {name}"
+        ))),
+    }
+}
+
 /// Encodes a raw SLH-DSA verifying key into RFC 9909 SPKI PEM (`-----BEGIN PUBLIC KEY-----`).
 #[pyfunction]
 fn slh_dsa_public_to_spki_pem(algorithm: &str, raw_pk: &[u8]) -> PyResult<String> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9909_alg(algorithm)?;
     let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
         .map_err(map_key_err)?;
     rfc9909::encode_spki_pem(&vk).map_err(map_serialization_err)
@@ -2284,7 +2320,7 @@ fn slh_dsa_public_to_spki_der(
     algorithm: &str,
     raw_pk: &[u8],
 ) -> PyResult<Py<PyBytes>> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9909_alg(algorithm)?;
     let vk = AgileVerifyingKey::from_raw(SecurityPolicy::Permissive, alg, raw_pk)
         .map_err(map_key_err)?;
     let der = rfc9909::encode_spki_der(&vk).map_err(map_serialization_err)?;
@@ -2314,7 +2350,7 @@ fn slh_dsa_private_to_pkcs8_pem(
     algorithm: &str,
     raw_sk: &[u8],
 ) -> PyResult<Py<PyString>> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9909_alg(algorithm)?;
     let sk =
         AgileSigningKey::from_raw(SecurityPolicy::Permissive, alg, raw_sk).map_err(map_key_err)?;
     let pem = SecretString(rfc9909::encode_pkcs8_pem(&sk).map_err(map_serialization_err)?);
@@ -2344,7 +2380,7 @@ fn slh_dsa_private_to_pkcs8_der(
     algorithm: &str,
     raw_sk: &[u8],
 ) -> PyResult<Py<PyBytes>> {
-    let alg = parse_sig_alg(algorithm)?;
+    let alg = parse_rfc9909_alg(algorithm)?;
     let sk =
         AgileSigningKey::from_raw(SecurityPolicy::Permissive, alg, raw_sk).map_err(map_key_err)?;
     let der = SecretVec(rfc9909::encode_pkcs8_der(&sk).map_err(map_serialization_err)?);
