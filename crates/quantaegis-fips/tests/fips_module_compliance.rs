@@ -580,3 +580,109 @@ fn scheduled_periodic_self_test_failure_through_integrity_verifier_locks_module(
     assert_eq!(m.destroy_handle(h_hmac), Err(Error::ModuleInErrorState));
     assert_eq!(m.init(), Err(Error::ModuleInErrorState));
 }
+
+#[test]
+fn shake_streaming_matches_oneshot_across_chunk_and_rate_boundaries() {
+    let mut m = new_operational_module(0x5A4E_0001);
+    let messages: [&[u8]; 3] = [b"", b"abc", &[0xA3u8; 200]];
+    let lengths = [0usize, 1, 32, 48, 136, 168, 1023, 1024, 1025, 2048, 4097];
+
+    for msg in messages {
+        for &len in &lengths {
+            // SHAKE128: slice API and streaming API both match reference one-shot XOF.
+            let mut expected128 = vec![0u8; len];
+            quantaegis_sha3::Shake128::xof(msg, &mut expected128);
+
+            let mut actual128 = vec![0x5Au8; len];
+            let ind = m.shake128(msg, &mut actual128).expect("shake128");
+            assert_eq!(
+                ind,
+                ServiceIndicator::Approved {
+                    standard: "FIPS 202"
+                }
+            );
+            assert_eq!(actual128, expected128);
+
+            let mut streamed128 = Vec::with_capacity(len);
+            let ind_stream = m
+                .shake128_stream(msg, len, |chunk| {
+                    assert_ne!(chunk, []);
+                    streamed128.extend_from_slice(chunk);
+                })
+                .expect("shake128_stream");
+            assert_eq!(ind_stream, ind);
+            assert_eq!(streamed128, expected128);
+
+            // SHAKE256: slice API and streaming API both match reference one-shot XOF.
+            let mut expected256 = vec![0u8; len];
+            quantaegis_sha3::Shake256::xof(msg, &mut expected256);
+
+            let mut actual256 = vec![0xA5u8; len];
+            let ind = m.shake256(msg, &mut actual256).expect("shake256");
+            assert_eq!(
+                ind,
+                ServiceIndicator::Approved {
+                    standard: "FIPS 202"
+                }
+            );
+            assert_eq!(actual256, expected256);
+
+            let mut streamed256 = Vec::with_capacity(len);
+            let ind_stream = m
+                .shake256_stream(msg, len, |chunk| {
+                    assert_ne!(chunk, []);
+                    streamed256.extend_from_slice(chunk);
+                })
+                .expect("shake256_stream");
+            assert_eq!(ind_stream, ind);
+            assert_eq!(streamed256, expected256);
+        }
+    }
+}
+
+#[test]
+fn shake_stream_rejects_non_operational_states_with_huge_out_len() {
+    let (integrity, fail_int, _) = TestIntegrity::ok();
+    let (parent, _) = TestParentRbg::ok(0x5A4E_0002);
+    let mut m = FipsModule::new(integrity, parent, FipsConfig::default()).expect("new");
+    let huge_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+
+    // Uninitialized
+    let mut called = false;
+    assert_eq!(
+        m.shake128_stream(b"abc", huge_len, |_| called = true),
+        Err(Error::SelfTestFailed)
+    );
+    assert_eq!(
+        m.shake256_stream(b"abc", huge_len, |_| called = true),
+        Err(Error::SelfTestFailed)
+    );
+    assert!(!called);
+
+    // Zeroized (after operational init)
+    m.init().expect("init");
+    m.zeroize_all().expect("zeroize");
+    assert_eq!(
+        m.shake128_stream(b"abc", huge_len, |_| called = true),
+        Err(Error::SelfTestFailed)
+    );
+    assert_eq!(
+        m.shake256_stream(b"abc", huge_len, |_| called = true),
+        Err(Error::SelfTestFailed)
+    );
+    assert!(!called);
+
+    // ErrorState (integrity failure during init)
+    fail_int.store(true, Ordering::SeqCst);
+    assert_eq!(m.init(), Err(Error::SelfTestFailed));
+    assert_eq!(m.show_status().state, FipsModuleState::ErrorState);
+    assert_eq!(
+        m.shake128_stream(b"abc", huge_len, |_| called = true),
+        Err(Error::ModuleInErrorState)
+    );
+    assert_eq!(
+        m.shake256_stream(b"abc", huge_len, |_| called = true),
+        Err(Error::ModuleInErrorState)
+    );
+    assert!(!called);
+}

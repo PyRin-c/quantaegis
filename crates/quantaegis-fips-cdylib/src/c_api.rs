@@ -502,11 +502,12 @@ pub unsafe extern "C" fn quantaegis_fips_sha256(
         // SAFETY: Validated non-overlapping input span.
         let msg_slice = unsafe { c_input_slice(msg, msg_len)? };
         with_active_module(|module| {
-            let mut digest = [0u8; 32];
-            let _ind = module.sha256(msg_slice, &mut digest)?;
-            // SAFETY: `out` is validated non-null, writable for 32 bytes, and disjoint from `msg`.
+            let mut digest = SecretBytes::new([0u8; 32]);
+            let _ind = module.sha256(msg_slice, digest.expose_secret_mut())?;
+            // SAFETY: `out` is validated non-null, writable for 32 bytes, and disjoint from `msg`;
+            // committed and `digest` dropped/zeroized inside the module lock.
             unsafe {
-                copy_to_c_out(&digest, out);
+                copy_to_c_out(digest.expose_secret(), out);
             }
             Ok(())
         })
@@ -543,11 +544,12 @@ pub unsafe extern "C" fn quantaegis_fips_sha3_256(
         // SAFETY: Validated non-overlapping input span.
         let msg_slice = unsafe { c_input_slice(msg, msg_len)? };
         with_active_module(|module| {
-            let mut digest = [0u8; 32];
-            let _ind = module.sha3_256(msg_slice, &mut digest)?;
-            // SAFETY: `out` is validated non-null, writable for 32 bytes, and disjoint from `msg`.
+            let mut digest = SecretBytes::new([0u8; 32]);
+            let _ind = module.sha3_256(msg_slice, digest.expose_secret_mut())?;
+            // SAFETY: `out` is validated non-null, writable for 32 bytes, and disjoint from `msg`;
+            // committed and `digest` dropped/zeroized inside the module lock.
             unsafe {
-                copy_to_c_out(&digest, out);
+                copy_to_c_out(digest.expose_secret(), out);
             }
             Ok(())
         })
@@ -584,11 +586,12 @@ pub unsafe extern "C" fn quantaegis_fips_sha3_512(
         // SAFETY: Validated non-overlapping input span.
         let msg_slice = unsafe { c_input_slice(msg, msg_len)? };
         with_active_module(|module| {
-            let mut digest = [0u8; 64];
-            let _ind = module.sha3_512(msg_slice, &mut digest)?;
-            // SAFETY: `out` is validated non-null, writable for 64 bytes, and disjoint from `msg`.
+            let mut digest = SecretBytes::new([0u8; 64]);
+            let _ind = module.sha3_512(msg_slice, digest.expose_secret_mut())?;
+            // SAFETY: `out` is validated non-null, writable for 64 bytes, and disjoint from `msg`;
+            // committed and `digest` dropped/zeroized inside the module lock.
             unsafe {
-                copy_to_c_out(&digest, out);
+                copy_to_c_out(digest.expose_secret(), out);
             }
             Ok(())
         })
@@ -615,13 +618,17 @@ pub unsafe extern "C" fn quantaegis_fips_shake128(
         }
         // SAFETY: Validated non-overlapping input span.
         let msg_slice = unsafe { c_input_slice(msg, msg_len)? };
-        let mut buf = try_alloc_zeroed(out_len)?;
         with_active_module(|module| {
-            let _ind = module.shake128(msg_slice, &mut buf)?;
-            // SAFETY: `out` is validated writable for `out_len` bytes when `out_len > 0`.
-            unsafe {
-                copy_to_c_out(&buf, out);
-            }
+            let mut offset = 0usize;
+            let _ind = module.shake128_stream(msg_slice, out_len, |chunk| {
+                // SAFETY: `out` is validated non-null (when `out_len > 0`), non-wrapping, writable
+                // for `out_len` bytes, and disjoint from `msg_slice`; `shake128_stream` delivers
+                // exactly `out_len` total bytes, so `offset + chunk.len() <= out_len`.
+                unsafe {
+                    copy_to_c_out(chunk, out.add(offset));
+                }
+                offset += chunk.len();
+            })?;
             Ok(())
         })
     })())
@@ -647,13 +654,17 @@ pub unsafe extern "C" fn quantaegis_fips_shake256(
         }
         // SAFETY: Validated non-overlapping input span.
         let msg_slice = unsafe { c_input_slice(msg, msg_len)? };
-        let mut buf = try_alloc_zeroed(out_len)?;
         with_active_module(|module| {
-            let _ind = module.shake256(msg_slice, &mut buf)?;
-            // SAFETY: `out` is validated writable for `out_len` bytes when `out_len > 0`.
-            unsafe {
-                copy_to_c_out(&buf, out);
-            }
+            let mut offset = 0usize;
+            let _ind = module.shake256_stream(msg_slice, out_len, |chunk| {
+                // SAFETY: `out` is validated non-null (when `out_len > 0`), non-wrapping, writable
+                // for `out_len` bytes, and disjoint from `msg_slice`; `shake256_stream` delivers
+                // exactly `out_len` total bytes, so `offset + chunk.len() <= out_len`.
+                unsafe {
+                    copy_to_c_out(chunk, out.add(offset));
+                }
+                offset += chunk.len();
+            })?;
             Ok(())
         })
     })())
@@ -716,11 +727,12 @@ pub unsafe extern "C" fn quantaegis_fips_hmac_sha256_mac(
         let msg_slice = unsafe { c_input_slice(msg, msg_len)? };
         with_active_module(|module| {
             let core_handle = handle.to_core()?;
-            let mut tag = [0u8; 32];
-            let _ind = module.hmac_sha256_mac(core_handle, msg_slice, &mut tag)?;
-            // SAFETY: `tag_out` is validated non-null, writable for 32 bytes, and disjoint from `msg`.
+            let mut tag = SecretBytes::new([0u8; 32]);
+            let _ind = module.hmac_sha256_mac(core_handle, msg_slice, tag.expose_secret_mut())?;
+            // SAFETY: `tag_out` is validated non-null, writable for 32 bytes, and disjoint from
+            // `msg`; committed and `tag` dropped/zeroized inside the module lock.
             unsafe {
-                copy_to_c_out(&tag, tag_out);
+                copy_to_c_out(tag.expose_secret(), tag_out);
             }
             Ok(())
         })
@@ -1362,5 +1374,249 @@ mod tests {
         // SAFETY: Testing overlap rejection before creating aliasing slices.
         let rc = unsafe { quantaegis_fips_sha256(buf.as_ptr(), 32, buf.as_mut_ptr().add(16), 32) };
         assert_eq!(rc, QUANTAEGIS_FIPS_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn c_api_hash_xof_and_hmac_null_and_length_guards_work() {
+        let msg = b"abc";
+        let mut out64 = [0xCCu8; 64];
+        let dummy_handle = QuantaegisFipsHandle {
+            table_id: 1,
+            slot: 0,
+            generation: 1,
+            algorithm: KeyAlgorithm::HmacSha256.to_u8(),
+            usage: 1,
+            reserved: [0u8; 6],
+        };
+
+        // Null output pointers rejected with INVALID_ARG.
+        // SAFETY: Testing explicit null-output validation before any dereference.
+        unsafe {
+            assert_eq!(
+                quantaegis_fips_sha256(msg.as_ptr(), msg.len(), ptr::null_mut(), 32),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_sha3_256(msg.as_ptr(), msg.len(), ptr::null_mut(), 32),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_sha3_512(msg.as_ptr(), msg.len(), ptr::null_mut(), 64),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_hmac_sha256_mac(
+                    dummy_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    ptr::null_mut(),
+                    32
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_shake128(msg.as_ptr(), msg.len(), ptr::null_mut(), 1),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(msg.as_ptr(), msg.len(), ptr::null_mut(), 1),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+        }
+
+        // Fixed-output length mismatches rejected with INVALID_LENGTH.
+        // SAFETY: Output buffer is valid and disjoint from `msg`.
+        unsafe {
+            assert_eq!(
+                quantaegis_fips_sha256(msg.as_ptr(), msg.len(), out64.as_mut_ptr(), 31),
+                QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+            );
+            assert_eq!(
+                quantaegis_fips_sha3_256(msg.as_ptr(), msg.len(), out64.as_mut_ptr(), 33),
+                QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+            );
+            assert_eq!(
+                quantaegis_fips_sha3_512(msg.as_ptr(), msg.len(), out64.as_mut_ptr(), 32),
+                QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+            );
+            assert_eq!(
+                quantaegis_fips_hmac_sha256_mac(
+                    dummy_handle,
+                    msg.as_ptr(),
+                    msg.len(),
+                    out64.as_mut_ptr(),
+                    16
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_LENGTH
+            );
+        }
+        assert_eq!(out64, [0xCCu8; 64]);
+    }
+
+    #[test]
+    fn c_api_hash_xof_and_hmac_overlap_and_overflow_guards_work() {
+        let mut out64 = [0xCCu8; 64];
+        let dummy_handle = QuantaegisFipsHandle {
+            table_id: 1,
+            slot: 0,
+            generation: 1,
+            algorithm: KeyAlgorithm::HmacSha256.to_u8(),
+            usage: 1,
+            reserved: [0u8; 6],
+        };
+
+        // Overlap detection and `out_len > isize::MAX` rejected with INVALID_ARG.
+        // SAFETY: Testing span overlap and length overflow checks before any memory access.
+        unsafe {
+            assert_eq!(
+                quantaegis_fips_sha3_256(out64.as_ptr(), 32, out64.as_mut_ptr().add(16), 32),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_sha3_512(out64.as_ptr(), 16, out64.as_mut_ptr(), 64),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_hmac_sha256_mac(
+                    dummy_handle,
+                    out64.as_ptr(),
+                    32,
+                    out64.as_mut_ptr().add(8),
+                    32
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_shake128(out64.as_ptr(), 32, out64.as_mut_ptr().add(16), 32),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(out64.as_ptr(), 32, out64.as_mut_ptr().add(16), 32),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_shake128(
+                    ptr::null(),
+                    0,
+                    out64.as_mut_ptr(),
+                    max_slice_len().saturating_add(1)
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(
+                    ptr::null(),
+                    0,
+                    out64.as_mut_ptr(),
+                    max_slice_len().saturating_add(1)
+                ),
+                QUANTAEGIS_FIPS_ERR_INVALID_ARG
+            );
+        }
+        assert_eq!(out64, [0xCCu8; 64]);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "exercises raw Linux SYS_getpid/SYS_mmap syscalls; covered by native Linux CI"
+    )]
+    fn c_api_shake_non_operational_states_reject_huge_out_len_before_alloc() {
+        let mut buf = [0xAAu8; 64];
+        buf[..3].copy_from_slice(b"abc");
+        // SAFETY: `buf` has 64 bytes; offset 32 is strictly past `buf[..3]` so `out_span` cannot
+        // overlap `msg_span` even for `isize::MAX`.
+        let out_ptr = unsafe { buf.as_mut_ptr().add(32) };
+        let huge_len = max_slice_len().min(usize::MAX - out_ptr.addr());
+        assert!(huge_len >= (1usize << 30));
+
+        // 1. Uninitialized: MUST return SELF_TEST_FAILED (-7), NOT ALLOC_FAILED (-12).
+        // SAFETY: Non-operational module fails before touching `out_ptr`.
+        unsafe {
+            assert_eq!(
+                quantaegis_fips_shake128(ptr::null(), 0, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(ptr::null(), 0, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+            assert_eq!(
+                quantaegis_fips_shake128(buf.as_ptr(), 3, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(buf.as_ptr(), 3, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+        }
+        assert_eq!(buf[32], 0xAA);
+
+        // 2. Zeroized: MUST return SELF_TEST_FAILED (-7), NOT ALLOC_FAILED (-12).
+        assert_eq!(quantaegis_fips_zeroize_all(), QUANTAEGIS_FIPS_OK);
+        let mut st = QuantaegisFipsStatus {
+            state: 99,
+            approved_mode: 99,
+            reserved: [0; 3],
+            active_handles: 99,
+        };
+        assert_eq!(
+            // SAFETY: `st` is a valid aligned stack struct.
+            unsafe { quantaegis_fips_show_status(&raw mut st) },
+            QUANTAEGIS_FIPS_OK
+        );
+        assert_eq!(st.state, QUANTAEGIS_FIPS_STATE_ZEROIZED);
+
+        // SAFETY: Zeroized module fails before touching `out_ptr`.
+        unsafe {
+            assert_eq!(
+                quantaegis_fips_shake128(ptr::null(), 0, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(ptr::null(), 0, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+            assert_eq!(
+                quantaegis_fips_shake128(buf.as_ptr(), 3, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(buf.as_ptr(), 3, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED
+            );
+        }
+        assert_eq!(buf[32], 0xAA);
+
+        // 3. ErrorState (unsealed unit-test binary or non-Linux stub fails integrity and latches
+        //    permanent ErrorState): MUST return MODULE_IN_ERROR_STATE (-8), NOT ALLOC_FAILED (-12).
+        assert_eq!(quantaegis_fips_init(), QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED);
+        assert_eq!(
+            // SAFETY: `st` is a valid aligned stack struct.
+            unsafe { quantaegis_fips_show_status(&raw mut st) },
+            QUANTAEGIS_FIPS_OK
+        );
+        assert_eq!(st.state, QUANTAEGIS_FIPS_STATE_ERROR);
+
+        // SAFETY: ErrorState module fails before touching `out_ptr`.
+        unsafe {
+            assert_eq!(
+                quantaegis_fips_shake128(ptr::null(), 0, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(ptr::null(), 0, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
+            );
+            assert_eq!(
+                quantaegis_fips_shake128(buf.as_ptr(), 3, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
+            );
+            assert_eq!(
+                quantaegis_fips_shake256(buf.as_ptr(), 3, out_ptr, huge_len),
+                QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE
+            );
+        }
+        assert_eq!(buf[32], 0xAA);
     }
 }
