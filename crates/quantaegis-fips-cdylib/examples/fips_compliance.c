@@ -589,6 +589,27 @@ static int run_full_operational_suite(const char *sealed_so, bool expect_product
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, NULL, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "malformed (NULL,1088) returns INVALID_ARG");
     CHECK(ss2[0] == 0xEE && ss2[31] == 0xEE, "caller ss_out preserved on (NULL,1088)");
     CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "ephemeral handle destroyed after (NULL,1088)");
+
+    /* Additional SP 800-227 §4.2 single-use consumption cases: ss_out == NULL, ss_len == 31,
+     * and overlapping (ct, ss_out) MUST ALL consume & destroy the ephemeral key handle! */
+    CHECK(api.ml_kem_keygen(QUANTAEGIS_FIPS_ML_KEM_768, QUANTAEGIS_FIPS_KEM_USAGE_EPHEMERAL, ek, sizeof(ek), &h_kem_eph_bad) == QUANTAEGIS_FIPS_OK, "eph bad-ss (NULL) keygen");
+    CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), NULL, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "malformed ss_out==NULL returns INVALID_ARG");
+    CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "ephemeral handle destroyed after ss_out==NULL");
+
+    CHECK(api.ml_kem_keygen(QUANTAEGIS_FIPS_ML_KEM_768, QUANTAEGIS_FIPS_KEM_USAGE_EPHEMERAL, ek, sizeof(ek), &h_kem_eph_bad) == QUANTAEGIS_FIPS_OK, "eph bad-ss (len=31) keygen");
+    memset(ss2, 0xA1, sizeof(ss2));
+    CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ss2, 31) == QUANTAEGIS_FIPS_ERR_INVALID_LENGTH, "malformed ss_len==31 returns INVALID_LENGTH");
+    CHECK(ss2[0] == 0xA1 && ss2[31] == 0xA1, "caller ss_out preserved on ss_len==31");
+    CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "ephemeral handle destroyed after ss_len==31");
+
+    CHECK(api.ml_kem_keygen(QUANTAEGIS_FIPS_ML_KEM_768, QUANTAEGIS_FIPS_KEM_USAGE_EPHEMERAL, ek, sizeof(ek), &h_kem_eph_bad) == QUANTAEGIS_FIPS_OK, "eph overlap (ct,ss_out) keygen");
+    uint8_t ct_snap[32];
+    memcpy(ct_snap, ct + 16, sizeof(ct_snap));
+    CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ct + 16, 32) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "overlapping (ct,ss_out) returns INVALID_ARG");
+    CHECK(memcmp(ct + 16, ct_snap, sizeof(ct_snap)) == 0, "overlapping ct buffer preserved on overlap error");
+    CHECK(api.ml_kem_decaps_ephemeral(h_kem_eph_bad, ct, sizeof(ct), ss2, sizeof(ss2)) == QUANTAEGIS_FIPS_ERR_POLICY_VIOLATION, "ephemeral handle destroyed after (ct,ss_out) overlap");
+    CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK && st.state == QUANTAEGIS_FIPS_STATE_OPERATIONAL_APPROVED && st.active_handles == 0, "no ephemeral handle leaked & module remains OperationalApproved");
+    wipe_bytes(ct_snap, sizeof(ct_snap));
     wipe_bytes(ss2, sizeof(ss2));
 
     /* ML-DSA-65 keygen / sign / verify / tamper */

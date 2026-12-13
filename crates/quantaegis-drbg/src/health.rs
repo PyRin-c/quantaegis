@@ -415,4 +415,129 @@ mod tests {
             Ok(())
         );
     }
+
+    #[test]
+    fn on_demand_test_covers_pass_short_input_midstream_rct_apt_and_latch() {
+        let mut varied = [0u64; STARTUP_SAMPLE_COUNT];
+        for (i, slot) in varied.iter_mut().enumerate() {
+            *slot = (i as u64) & 0xff;
+        }
+
+        // 1. Short input (1,023 samples) is rejected with DrbgInvalidRequest without latching,
+        //    so a subsequent valid 1,024-sample on-demand test still succeeds and makes monitor ready.
+        let mut mon =
+            RawNoiseHealthMonitor::new(4, AptSourceKind::NonBinary, 325).expect("valid monitor");
+        assert_eq!(
+            mon.run_on_demand_test(&varied[..STARTUP_SAMPLE_COUNT - 1]),
+            Err(Error::DrbgInvalidRequest)
+        );
+        assert!(!mon.is_failed());
+        assert!(!mon.is_ready());
+
+        assert_eq!(mon.run_on_demand_test(&varied), Ok(()));
+        assert!(mon.is_ready());
+        assert!(!mon.is_failed());
+        assert_eq!(mon.observe(0x55), Ok(true));
+
+        // 2. Mid-stream RCT failure inside run_on_demand_test latches permanently and rejects
+        //    all subsequent retries (both valid >= 1,024 and short < 1,024 slices).
+        let mut mon_rct =
+            RawNoiseHealthMonitor::new(4, AptSourceKind::NonBinary, 325).expect("valid monitor");
+        let mut bad_rct = varied;
+        bad_rct[500] = 0xEE;
+        bad_rct[501] = 0xEE;
+        bad_rct[502] = 0xEE;
+        bad_rct[503] = 0xEE;
+        assert_eq!(
+            mon_rct.run_on_demand_test(&bad_rct),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert!(mon_rct.is_failed());
+        assert!(!mon_rct.is_ready());
+        assert_eq!(
+            mon_rct.run_on_demand_test(&varied),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert_eq!(
+            mon_rct.run_on_demand_test(&varied[..STARTUP_SAMPLE_COUNT - 1]),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+
+        // 3. Mid-stream APT failure inside run_on_demand_test (no RCT violation) latches permanently
+        //    and rejects subsequent retries.
+        let mut mon_apt =
+            RawNoiseHealthMonitor::new(10, AptSourceKind::NonBinary, 100).expect("valid monitor");
+        let mut bad_apt = [0u64; STARTUP_SAMPLE_COUNT];
+        for (i, slot) in bad_apt.iter_mut().enumerate() {
+            // Alternating 0 and (i % 7 + 1) never repeats consecutively (RCT safe) yet puts
+            // 256 zeros into the first 512-sample APT window (>= cutoff 100).
+            *slot = if i % 2 == 0 { 0 } else { ((i % 7) + 1) as u64 };
+        }
+        assert_eq!(
+            mon_apt.run_on_demand_test(&bad_apt),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert!(mon_apt.is_failed());
+        assert!(!mon_apt.is_ready());
+        assert_eq!(
+            mon_apt.run_on_demand_test(&varied),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+    }
+
+    #[test]
+    fn binary_apt_enforces_exact_1024_window_boundary_and_cutoff_validation() {
+        assert_eq!(AptSourceKind::Binary.window_size(), APT_BINARY_WINDOW);
+        assert_eq!(
+            AptSourceKind::NonBinary.window_size(),
+            APT_NON_BINARY_WINDOW
+        );
+        assert_eq!(
+            AdaptiveProportionTest::for_source_kind(AptSourceKind::Binary, 1).err(),
+            Some(Error::DrbgInvalidRequest)
+        );
+        assert_eq!(
+            AdaptiveProportionTest::for_source_kind(AptSourceKind::Binary, 1_025).err(),
+            Some(Error::DrbgInvalidRequest)
+        );
+        assert_eq!(
+            AdaptiveProportionTest::for_source_kind(AptSourceKind::NonBinary, 513).err(),
+            Some(Error::DrbgInvalidRequest)
+        );
+        assert_eq!(
+            RepetitionCountTest::new(1).err(),
+            Some(Error::DrbgInvalidRequest)
+        );
+
+        // Cutoff 520 over W = 1,024:
+        // Window 1 has reference = 0 with exact 519 matches (cutoff - 1), including match #519 on
+        // the exact 1,024th sample -> passes and resets cleanly for Window 2.
+        let mut apt_pass =
+            AdaptiveProportionTest::for_source_kind(AptSourceKind::Binary, 520).expect("valid apt");
+        for i in 0..APT_BINARY_WINDOW {
+            let sample = u64::from(!(i < 518 || i == APT_BINARY_WINDOW - 1));
+            assert_eq!(apt_pass.observe(sample), Ok(()), "window 1 sample {i}");
+        }
+        assert!(!apt_pass.is_failed());
+
+        // Window 2 starts fresh with reference = 1; 519 more ones (520th total) fail on exact
+        // 1,024th sample of Window 2 and latch.
+        for i in 0..(APT_BINARY_WINDOW - 1) {
+            let sample = u64::from(i < 519);
+            assert_eq!(apt_pass.observe(sample), Ok(()), "window 2 sample {i}");
+        }
+        assert_eq!(apt_pass.observe(1), Err(Error::EntropyHealthCheckFailed));
+        assert!(apt_pass.is_failed());
+        assert_eq!(apt_pass.observe(0), Err(Error::EntropyHealthCheckFailed));
+
+        // RawNoiseHealthMonitor with AptSourceKind::Binary accepts balanced alternating bits
+        // across 1,024 samples (512 matches < cutoff 520) and catches 520th match at sample 1,024.
+        let mut mon = RawNoiseHealthMonitor::new(32, AptSourceKind::Binary, 520).expect("monitor");
+        let mut balanced = [0u64; STARTUP_SAMPLE_COUNT];
+        for (i, slot) in balanced.iter_mut().enumerate() {
+            *slot = (i & 1) as u64;
+        }
+        assert_eq!(mon.run_on_demand_test(&balanced), Ok(()));
+        assert!(mon.is_ready());
+    }
 }
