@@ -96,7 +96,10 @@ test("WASM FIPS 204 ML-DSA-44 / 65 / 87 roundtrip & Go-verified KATs", () => {
 
     const badSig = sig.slice();
     badSig[0] ^= 0x01;
-    assert.throws(() => dsa.verify(pk, msg, badSig, ctx), QuantAegisWasmError);
+    assert.throws(
+      () => dsa.verify(pk, msg, badSig, ctx),
+      (err) => err instanceof QuantAegisWasmError && err.code === -9,
+    );
   }
 });
 
@@ -121,10 +124,21 @@ test("WASM Composite MLDSA65-Ed25519-SHA512 KAT & AND-gate tamper check", () => 
   );
   qa.MlDsa65Ed25519.verify(pk, msg, sig, ctx);
 
+  // Tamper ML-DSA-65 half -> must fail
+  const badPq = sig.slice();
+  badPq[0] ^= 0x01;
+  assert.throws(
+    () => qa.MlDsa65Ed25519.verify(pk, msg, badPq, ctx),
+    (err) => err instanceof QuantAegisWasmError && err.code === -9,
+  );
+
   // Tamper Ed25519 half -> must fail
   const badEd = sig.slice();
   badEd[badEd.length - 1] ^= 0x01;
-  assert.throws(() => qa.MlDsa65Ed25519.verify(pk, msg, badEd, ctx), QuantAegisWasmError);
+  assert.throws(
+    () => qa.MlDsa65Ed25519.verify(pk, msg, badEd, ctx),
+    (err) => err instanceof QuantAegisWasmError && err.code === -9,
+  );
 });
 
 test("WASM FIPS 205 SLH-DSA-SHAKE-128f / 192f / 256f roundtrip & tamper rejection", () => {
@@ -140,18 +154,39 @@ test("WASM FIPS 205 SLH-DSA-SHAKE-128f / 192f / 256f roundtrip & tamper rejectio
     bad[42] ^= 0x01;
     assert.throws(
       () => slh.verify(pk, "wasm firmware bundle", bad, "edge-v1"),
-      QuantAegisWasmError,
+      (err) => err instanceof QuantAegisWasmError && err.code === -9,
     );
   }
 });
 
-test("WASM edge cases: empty message, oversized context rejection, and zero-length SHAKE", () => {
+test("WASM edge cases: empty message, 255-byte context boundary, oversized context rejection, and zero-length SHAKE", () => {
   assert.equal(qa.shake256("", 0).length, 0);
   const { pk, sk } = qa.MlDsa65.keygen();
   const sig = qa.MlDsa65.sign(sk, "", "");
   qa.MlDsa65.verify(pk, "", sig, "");
+
+  // Exact 255-byte maximum context length is accepted and roundtrips cleanly.
+  const ctx255 = Uint8Array.from({ length: 255 }, (_, i) => i & 0xff);
+  const sig255 = qa.MlDsa65.sign(sk, "max-context-boundary", ctx255);
+  qa.MlDsa65.verify(pk, "max-context-boundary", sig255, ctx255);
+  const detSig255 = qa.MlDsa65.signDeterministic(sk, "max-context-boundary", ctx255);
+  qa.MlDsa65.verify(pk, "max-context-boundary", detSig255, ctx255);
+
+  const wrongCtx255 = ctx255.slice();
+  wrongCtx255[254] ^= 0x01;
   assert.throws(
-    () => qa.MlDsa65.sign(sk, "msg", new Uint8Array(256)),
+    () => qa.MlDsa65.verify(pk, "max-context-boundary", sig255, wrongCtx255),
+    (err) => err instanceof QuantAegisWasmError && err.code === -9,
+  );
+
+  // 256-byte context exceeds FIPS 204 maximum (255) and is rejected with -2.
+  const ctx256 = new Uint8Array(256);
+  assert.throws(
+    () => qa.MlDsa65.sign(sk, "msg", ctx256),
+    (err) => err instanceof QuantAegisWasmError && err.code === -2,
+  );
+  assert.throws(
+    () => qa.MlDsa65.verify(pk, "msg", sig255, ctx256),
     (err) => err instanceof QuantAegisWasmError && err.code === -2,
   );
 });
@@ -1077,5 +1112,258 @@ test("WASM empty-input sentinel is allocated lazily once, never freed, and skipp
     tracker.frees.some((f) => f.ptr === sentinelPtr),
     false,
     "sentinel must never be freed",
+  );
+});
+
+test("WASM loader supports direct WebAssembly.Module and Promise<WebAssembly.Module>", async () => {
+  const wasmModule = await WebAssembly.compile(wasmBytes);
+  for (const source of [wasmModule, Promise.resolve(wasmModule)]) {
+    const instance = await initQuantAegisWasm(source);
+    assert.equal(instance.abiVersion, 2);
+    assert.equal(
+      toHex(instance.sha3_256("abc")),
+      "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+    );
+    const { ek, dk } = instance.XWing.keygen();
+    const { ct, sharedSecret } = instance.XWing.encaps(ek);
+    assert.deepEqual(instance.XWing.decaps(dk, ct), sharedSecret);
+  }
+});
+
+test("WASM option parsers reject unknown values with -12 and non-string/invalid types with TypeError", () => {
+  const { publicKey, secretKey } = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const env = qa.Envelope.seal(publicKey, "parser-test", {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const rawXw = qa.XWing.keygen();
+
+  // parsePolicyId: unknown strings -> QuantAegisWasmError(-12), non-strings -> TypeError
+  for (const badPolicy of ["unknown_policy", ""]) {
+    assert.throws(
+      () => qa.Envelope.generateKeypair({ algorithm: "x-wing", policy: badPolicy }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -12,
+    );
+    assert.throws(
+      () => qa.Envelope.open(secretKey, env, { policy: badPolicy }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -12,
+    );
+  }
+  for (const invalidPolicy of [123, null, {}, true]) {
+    assert.throws(
+      () => qa.Envelope.generateKeypair({ algorithm: "x-wing", policy: invalidPolicy }),
+      TypeError,
+    );
+    assert.throws(
+      () => qa.Envelope.openWithKeyring([secretKey], env, { policy: invalidPolicy }),
+      TypeError,
+    );
+  }
+
+  // parseKemSpec: unknown strings -> QuantAegisWasmError(-12), non-strings -> TypeError
+  for (const badAlg of ["rsa-2048", ""]) {
+    assert.throws(
+      () => qa.Envelope.generateKeypair({ algorithm: badAlg, policy: SecurityPolicy.PERMISSIVE }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -12,
+    );
+    assert.throws(
+      () => qa.AgileKem.publicFromRaw(badAlg, rawXw.ek, { policy: SecurityPolicy.PERMISSIVE }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -12,
+    );
+    assert.throws(
+      () => qa.AgileKem.secretFromRaw(badAlg, rawXw.dk, { policy: SecurityPolicy.PERMISSIVE }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -12,
+    );
+  }
+  for (const invalidAlg of [123, null, {}]) {
+    assert.throws(
+      () => qa.Envelope.generateKeypair({ algorithm: invalidAlg, policy: SecurityPolicy.PERMISSIVE }),
+      TypeError,
+    );
+    assert.throws(
+      () => qa.AgileKem.publicFromRaw(invalidAlg, rawXw.ek, { policy: SecurityPolicy.PERMISSIVE }),
+      TypeError,
+    );
+    assert.throws(
+      () => qa.AgileKem.secretFromRaw(invalidAlg, rawXw.dk, { policy: SecurityPolicy.PERMISSIVE }),
+      TypeError,
+    );
+  }
+
+  // parseAeadSpec: unknown strings -> QuantAegisWasmError(-12), non-strings -> TypeError
+  for (const badAead of ["aes-128-gcm", ""]) {
+    assert.throws(
+      () => qa.Envelope.seal(publicKey, "msg", { aead: badAead, policy: SecurityPolicy.HYBRID_REQUIRED }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -12,
+    );
+  }
+  for (const invalidAead of [123, null, {}]) {
+    assert.throws(
+      () => qa.Envelope.seal(publicKey, "msg", { aead: invalidAead, policy: SecurityPolicy.HYBRID_REQUIRED }),
+      TypeError,
+    );
+  }
+
+  // Invalid options container and non-bytes inputs -> TypeError
+  assert.throws(() => qa.Envelope.generateKeypair("not-an-object"), TypeError);
+  assert.throws(() => qa.Envelope.inspect(123), TypeError);
+});
+
+test("WASM Envelope.inspect and Envelope.open reject truncated inputs and invalid magic with -5", () => {
+  const { publicKey, secretKey } = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const env = qa.Envelope.seal(publicKey, "truncation-check", {
+    aad: "aad",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  // QAEN v1 fixed header (10) + X-Wing kem_ct (1120) + AEAD tag (16) = 1146.
+  const minLen = 10 + 1120 + 16;
+
+  const badMagic = env.slice();
+  badMagic[0] = 0x58; // "XAEN" != "QAEN"
+
+  const cases = [
+    ["9-byte truncation", env.subarray(0, 9)],
+    ["25-byte truncation", env.subarray(0, 25)],
+    ["min_len - 1 truncation", env.subarray(0, minLen - 1)],
+    ["invalid magic", badMagic],
+  ];
+
+  for (const [label, input] of cases) {
+    assert.throws(
+      () => qa.Envelope.inspect(input),
+      (err) => err instanceof QuantAegisWasmError && err.code === -5,
+      `Envelope.inspect(${label}) must throw QuantAegisWasmError(-5)`,
+    );
+    assert.throws(
+      () => qa.Envelope.open(secretKey, input, { aad: "aad", policy: SecurityPolicy.HYBRID_REQUIRED }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -5,
+      `Envelope.open(${label}) must throw QuantAegisWasmError(-5)`,
+    );
+  }
+});
+
+test("WASM Envelope.openWithKeyring validates maxAttempts, secretKeys, kemCtLen, and rethrows non--14 candidate errors", () => {
+  const hybrid = qa.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const envHybrid = qa.Envelope.seal(hybrid.publicKey, "keyring-boundary", {
+    aad: "aad",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+
+  // maxAttempts: 0 returns -14 even when the valid key is present.
+  assert.throws(
+    () =>
+      qa.Envelope.openWithKeyring([hybrid.secretKey], envHybrid, {
+        aad: "aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        maxAttempts: 0,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -14,
+  );
+
+  // Invalid maxAttempts values throw RangeError.
+  for (const badMax of [-1, 1.5, NaN, Infinity, "1"]) {
+    assert.throws(
+      () =>
+        qa.Envelope.openWithKeyring([hybrid.secretKey], envHybrid, {
+          aad: "aad",
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+          maxAttempts: badMax,
+        }),
+      RangeError,
+    );
+  }
+
+  // Empty keyring returns -14.
+  assert.throws(
+    () =>
+      qa.Envelope.openWithKeyring([], envHybrid, {
+        aad: "aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -14,
+  );
+
+  // Non-iterable secretKeys throw TypeError.
+  for (const badKeys of [null, 123, undefined, {}]) {
+    assert.throws(
+      () =>
+        qa.Envelope.openWithKeyring(badKeys, envHybrid, {
+          aad: "aad",
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+        }),
+      TypeError,
+    );
+  }
+
+  // Non-Uint8Array elements in secretKeys throw TypeError.
+  for (const badRing of [["not-bytes"], [hybrid.secretKey, 42], [null]]) {
+    assert.throws(
+      () =>
+        qa.Envelope.openWithKeyring(badRing, envHybrid, {
+          aad: "aad",
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+        }),
+      TypeError,
+    );
+  }
+
+  // Header kemCtLen !== kemSpec.ctLen returns -2 (while Envelope.inspect still parses the header).
+  const badCtLenEnv = envHybrid.slice();
+  const wrongCtLen = 1119; // X-Wing expects 1120; 10 + 1119 + 16 <= envHybrid.length
+  badCtLenEnv[8] = (wrongCtLen >>> 8) & 0xff;
+  badCtLenEnv[9] = wrongCtLen & 0xff;
+  assert.equal(qa.Envelope.inspect(badCtLenEnv).kemCtLen, wrongCtLen);
+  assert.throws(
+    () =>
+      qa.Envelope.openWithKeyring([hybrid.secretKey], badCtLenEnv, {
+        aad: "aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -2,
+  );
+
+  // Non--14 error inside the candidate loop (corrupted ML-KEM-768 secret key -> -4) is not
+  // swallowed and is rethrown immediately before reaching a later valid key.
+  const mlKemValid = qa.Envelope.generateKeypair({
+    algorithm: "ml-kem-768",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const mlKemOther = qa.Envelope.generateKeypair({
+    algorithm: "ml-kem-768",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const envMlKem = qa.Envelope.seal(mlKemValid.publicKey, "candidate-rethrow", {
+    aad: "aad",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  // Control: wrong valid key (-14) continues to mlKemValid and succeeds.
+  assert.equal(
+    new TextDecoder().decode(
+      qa.Envelope.openWithKeyring([mlKemOther.secretKey, mlKemValid.secretKey], envMlKem, {
+        aad: "aad",
+        policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+      }),
+    ),
+    "candidate-rethrow",
+  );
+  // Corrupt the FIPS 203 H(ek) digest inside QASK payload so wire_algorithm() matches ML-KEM-768
+  // and enters the candidate loop, where Envelope.open() fails with InvalidDecapsulationKey (-4).
+  const corruptedMlKemSk = mlKemValid.secretKey.slice();
+  corruptedMlKemSk[corruptedMlKemSk.length - 40] ^= 0xff;
+  assert.throws(
+    () =>
+      qa.Envelope.openWithKeyring([corruptedMlKemSk, mlKemValid.secretKey], envMlKem, {
+        aad: "aad",
+        policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -4,
   );
 });
