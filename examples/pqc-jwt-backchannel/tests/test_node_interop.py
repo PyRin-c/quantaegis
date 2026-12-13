@@ -1,13 +1,17 @@
 """Conditional independent ML-DSA-65 interop tests against Node.js >= 24.6.
 
 Node.js introduced ML-DSA ``KeyObject`` and RFC 9964 ``AKP`` JWK support in
-Node 24.6.0. On CI runners with Node 22 (or environments without ``node``),
-these tests skip automatically with an explanatory reason.
+Node 24.6.0. By default, on environments without ``node`` or with an older
+Node.js release, these tests skip automatically with an explanatory reason.
+When ``QUANTAEGIS_REQUIRE_NODE_INTEROP=1`` (or ``true`` / ``yes``) is set
+(as in CI), missing or outdated Node.js causes a hard test failure instead of
+a skip.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -55,6 +59,14 @@ HAS_NODE_MLDSA = (
     DETECTED_NODE_VERSION is not None
     and DETECTED_NODE_VERSION[:2] >= MIN_NODE_VERSION
 )
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _require_node_interop() -> bool:
+    return (
+        os.environ.get("QUANTAEGIS_REQUIRE_NODE_INTEROP", "").strip().lower()
+        in _TRUTHY_ENV_VALUES
+    )
 
 
 def _run_node_peer(payload: dict[str, Any]) -> dict[str, Any]:
@@ -73,13 +85,21 @@ def _run_node_peer(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-@unittest.skipUnless(
-    HAS_NODE_MLDSA,
-    f"Node.js >= 24.6 is required for ML-DSA KeyObject/AKP JWK interop "
-    f"(detected: {DETECTED_NODE_VERSION})",
-)
 class TestNode246MlDsa65Interop(unittest.TestCase):
     """Bidirectional pure ML-DSA-65 AKP JWK + JWS/JWT interop with Node.js >= 24.6."""
+
+    def setUp(self) -> None:
+        if not HAS_NODE_MLDSA:
+            msg = (
+                f"Node.js >= {MIN_NODE_VERSION[0]}.{MIN_NODE_VERSION[1]} is required "
+                f"for ML-DSA KeyObject/AKP JWK interop "
+                f"(detected: {DETECTED_NODE_VERSION})"
+            )
+            if _require_node_interop():
+                self.fail(
+                    f"QUANTAEGIS_REQUIRE_NODE_INTEROP is enabled, but {msg}"
+                )
+            self.skipTest(msg)
 
     def test_node_verifies_rfc9964_figure4(self) -> None:
         fig4 = mod.load_rfc9964_figure4()
