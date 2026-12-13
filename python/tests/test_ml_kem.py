@@ -8,12 +8,13 @@ import pytest
 
 import quantaegis
 from quantaegis import (
+    InvalidCiphertextError,
+    InvalidKeyError,
     MlDsa65,
     MlDsa87,
     MlKem512,
     MlKem768,
     MlKem1024,
-    QuantAegisError,
     XWing,
     hazmat,
 )
@@ -72,29 +73,29 @@ def test_ml_kem_validation_errors_raise_quantaegis_error() -> None:
     ek, dk = MlKem768.keygen()
 
     # Invalid length
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidKeyError):
         MlKem768.validate_ek(ek[:16])
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidKeyError):
         MlKem768.validate_dk(dk[:16])
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidCiphertextError):
         MlKem768.decaps(dk, b"\x00" * 10)
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidKeyError):
         hazmat.MlKem768.keygen_derand(b"\x00" * 16, b"\x00" * 32)
 
     # FIPS 203 Section 7.2 modulus check: coefficient 0 = 3329 (0x0D01)
     bad_ek = bytearray(ek)
     bad_ek[0] = 0x01
     bad_ek[1] = (bad_ek[1] & 0xF0) | 0x0D
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidKeyError):
         MlKem768.validate_ek(bytes(bad_ek))
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidKeyError):
         MlKem768.encaps(bytes(bad_ek))
 
     # FIPS 203 Section 7.3 hash check: corrupt stored H(ek) inside dk
     bad_dk = bytearray(dk)
     h_offset = 384 * 3 + MlKem768.EK_LEN
     bad_dk[h_offset] ^= 0x80
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(InvalidKeyError):
         MlKem768.validate_dk(bytes(bad_dk))
 
 

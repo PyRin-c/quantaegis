@@ -6,9 +6,10 @@ import pytest
 import quantaegis
 from quantaegis import hazmat
 from quantaegis import (
+    DecryptionError,
     Envelope,
     MlKem768,
-    QuantAegisError,
+    PolicyViolationError,
     XWing,
     ml_kem_private_from_pkcs8_pem,
     ml_kem_public_from_spki_pem,
@@ -55,11 +56,11 @@ def test_xwing_roundtrip_and_go_cross_verified_kat() -> None:
 
 def test_envelope_encryption_policies_and_zero_downtime_keyring_rotation() -> None:
     # CRYPTREC Category 3+ rejects ML-KEM-512
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(PolicyViolationError):
         Envelope.generate_keypair("ml-kem-512", policy="cryptrec_category3_plus")
 
     # HybridRequired rejects pure ML-KEM-768
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(PolicyViolationError):
         Envelope.generate_keypair("ml-kem-768", policy="hybrid_required")
 
     # Generate an existing ML-KEM-768 keypair and a new X-Wing hybrid keypair
@@ -82,7 +83,7 @@ def test_envelope_encryption_policies_and_zero_downtime_keyring_rotation() -> No
 
     # Single-key open + AAD authentication check
     assert Envelope.open(new_sk, env_new, aad=b"table=users", policy="hybrid_required") == b"hybrid-record"
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(DecryptionError):
         Envelope.open(new_sk, env_new, aad=b"table=wrong", policy="hybrid_required")
 
     # Zero-downtime keyring rotation decrypts both old and new envelopes under CRYPTREC policy
@@ -91,7 +92,7 @@ def test_envelope_encryption_policies_and_zero_downtime_keyring_rotation() -> No
     assert Envelope.open_with_keyring(keyring, env_new, aad=b"table=users") == b"hybrid-record"
 
     # Tightening policy to hybrid_required blocks old pure-ML-KEM-768 envelopes
-    with pytest.raises(QuantAegisError):
+    with pytest.raises(PolicyViolationError):
         Envelope.open_with_keyring(
             keyring, env_old, aad=b"table=users", policy="hybrid_required"
         )

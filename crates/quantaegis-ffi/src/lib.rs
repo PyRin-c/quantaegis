@@ -2043,4 +2043,409 @@ mod tests {
             b"overlapping input/output buffers"
         );
     }
+
+    #[test]
+    fn ffi_zeroize_null_and_zero_len_are_safe_noops() {
+        let mut sentinel = [0xA5u8; 32];
+        // SAFETY: NULL pointers and zero lengths are explicitly safe no-ops per contract.
+        unsafe {
+            quantaegis_zeroize(ptr::null_mut(), 0);
+            quantaegis_zeroize(ptr::null_mut(), 32);
+            quantaegis_zeroize(sentinel.as_mut_ptr(), 0);
+        }
+        assert_eq!(sentinel, [0xA5u8; 32]);
+    }
+
+    #[test]
+    fn ffi_status_message_covers_all_known_and_unknown_codes() {
+        let known: [(c_int, &str); 12] = [
+            (PqcStatus::Ok as c_int, "ok"),
+            (PqcStatus::NullPointer as c_int, "null pointer argument"),
+            (PqcStatus::InvalidLength as c_int, "invalid buffer length"),
+            (
+                PqcStatus::InvalidEncapsulationKey as c_int,
+                "invalid encapsulation key",
+            ),
+            (
+                PqcStatus::InvalidDecapsulationKey as c_int,
+                "invalid decapsulation key",
+            ),
+            (PqcStatus::InvalidCiphertext as c_int, "invalid ciphertext"),
+            (PqcStatus::RngFailure as c_int, "OS CSPRNG failure"),
+            (
+                PqcStatus::InvalidVerifyingKey as c_int,
+                "invalid verifying key",
+            ),
+            (PqcStatus::InvalidSigningKey as c_int, "invalid signing key"),
+            (PqcStatus::InvalidSignature as c_int, "invalid signature"),
+            (
+                PqcStatus::BufferOverlap as c_int,
+                "overlapping input/output buffers",
+            ),
+            (PqcStatus::Internal as c_int, "internal error"),
+        ];
+        for (code, expected) in known {
+            let msg_ptr = quantaegis_status_message(code);
+            assert!(!msg_ptr.is_null());
+            // SAFETY: `quantaegis_status_message` always returns a static NUL-terminated string.
+            let cstr = unsafe { core::ffi::CStr::from_ptr(msg_ptr) };
+            assert_eq!(cstr.to_str(), Ok(expected));
+        }
+
+        for unknown in [-999, 1, -11, c_int::MIN, c_int::MAX] {
+            let msg_ptr = quantaegis_status_message(unknown);
+            assert!(!msg_ptr.is_null());
+            // SAFETY: `quantaegis_status_message` always returns a static NUL-terminated string.
+            let cstr = unsafe { core::ffi::CStr::from_ptr(msg_ptr) };
+            assert_eq!(cstr.to_str(), Ok("unknown status code"));
+        }
+    }
+
+    /// Verifies that a two-output entry point rejects `exact - 1` and `exact + 1` on each
+    /// output independently with `InvalidLength` and leaves both buffers untouched.
+    fn check_two_outputs(
+        first_exact: usize,
+        second_exact: usize,
+        mut call: impl FnMut(*mut u8, usize, *mut u8, usize) -> c_int,
+    ) {
+        const SENTINEL: u8 = 0xA5;
+        let mut first = vec![SENTINEL; first_exact + 1];
+        let mut second = vec![SENTINEL; second_exact + 1];
+        let bad_cases = [
+            (first_exact - 1, second_exact),
+            (first_exact + 1, second_exact),
+            (first_exact, second_exact - 1),
+            (first_exact, second_exact + 1),
+        ];
+        for (len1, len2) in bad_cases {
+            assert_eq!(
+                call(first.as_mut_ptr(), len1, second.as_mut_ptr(), len2),
+                INVALID_LENGTH
+            );
+            assert!(first.iter().all(|&b| b == SENTINEL));
+            assert!(second.iter().all(|&b| b == SENTINEL));
+        }
+    }
+
+    /// Verifies that a single-output entry point rejects `exact - 1` and `exact + 1` with
+    /// `InvalidLength` and leaves the output buffer untouched.
+    fn check_one_output(exact: usize, mut call: impl FnMut(*mut u8, usize) -> c_int) {
+        const SENTINEL: u8 = 0xA5;
+        let mut out = vec![SENTINEL; exact + 1];
+        for bad_len in [exact - 1, exact + 1] {
+            assert_eq!(call(out.as_mut_ptr(), bad_len), INVALID_LENGTH);
+            assert!(out.iter().all(|&b| b == SENTINEL));
+        }
+    }
+
+    #[test]
+    fn ffi_kem_keygen_output_length_boundaries_leave_buffers_untouched() {
+        let kem_keygens: [(KeygenFn, usize, usize); 4] = [
+            (
+                quantaegis_ml_kem_512_keygen,
+                ml_kem_512::EK_LEN,
+                ml_kem_512::DK_LEN,
+            ),
+            (
+                quantaegis_ml_kem_768_keygen,
+                ml_kem_768::EK_LEN,
+                ml_kem_768::DK_LEN,
+            ),
+            (
+                quantaegis_ml_kem_1024_keygen,
+                ml_kem_1024::EK_LEN,
+                ml_kem_1024::DK_LEN,
+            ),
+            (quantaegis_xwing_keygen, xwing::EK_LEN, xwing::DK_LEN),
+        ];
+        for (f, ek_len, dk_len) in kem_keygens {
+            check_two_outputs(ek_len, dk_len, |ek, l1, dk, l2| unsafe {
+                f(ek, l1, dk, l2)
+            });
+        }
+
+        let seed = [0x11u8; 32];
+        check_two_outputs(
+            ml_kem_768::EK_LEN,
+            ml_kem_768::DK_LEN,
+            |ek, l1, dk, l2| unsafe {
+                quantaegis_ml_kem_768_keygen_derand(
+                    seed.as_ptr(),
+                    32,
+                    seed.as_ptr(),
+                    32,
+                    ek,
+                    l1,
+                    dk,
+                    l2,
+                )
+            },
+        );
+        check_two_outputs(xwing::EK_LEN, xwing::DK_LEN, |ek, l1, dk, l2| unsafe {
+            quantaegis_xwing_keygen_derand(seed.as_ptr(), 32, ek, l1, dk, l2)
+        });
+    }
+
+    #[test]
+    fn ffi_kem_encaps_and_decaps_output_length_boundaries_leave_buffers_untouched() {
+        type DecapsFn =
+            unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut u8, usize) -> c_int;
+
+        let kem_encaps: [(EncapsFn, usize, usize); 4] = [
+            (
+                quantaegis_ml_kem_512_encaps,
+                ml_kem_512::EK_LEN,
+                ml_kem_512::CT_LEN,
+            ),
+            (
+                quantaegis_ml_kem_768_encaps,
+                ml_kem_768::EK_LEN,
+                ml_kem_768::CT_LEN,
+            ),
+            (
+                quantaegis_ml_kem_1024_encaps,
+                ml_kem_1024::EK_LEN,
+                ml_kem_1024::CT_LEN,
+            ),
+            (quantaegis_xwing_encaps, xwing::EK_LEN, xwing::CT_LEN),
+        ];
+        for (f, ek_len, ct_len) in kem_encaps {
+            let ek = vec![0u8; ek_len];
+            check_two_outputs(ct_len, 32, |ct, l1, ss, l2| unsafe {
+                f(ek.as_ptr(), ek_len, ct, l1, ss, l2)
+            });
+        }
+
+        let seed = [0x11u8; 32];
+        let eseed = [0x22u8; xwing::ENCAPS_SEED_LEN];
+        let ek768 = vec![0u8; ml_kem_768::EK_LEN];
+        check_two_outputs(ml_kem_768::CT_LEN, 32, |ct, l1, ss, l2| unsafe {
+            quantaegis_ml_kem_768_encaps_derand(
+                ek768.as_ptr(),
+                ek768.len(),
+                seed.as_ptr(),
+                32,
+                ct,
+                l1,
+                ss,
+                l2,
+            )
+        });
+        let ek_xwing = vec![0u8; xwing::EK_LEN];
+        check_two_outputs(xwing::CT_LEN, 32, |ct, l1, ss, l2| unsafe {
+            quantaegis_xwing_encaps_derand(
+                ek_xwing.as_ptr(),
+                ek_xwing.len(),
+                eseed.as_ptr(),
+                eseed.len(),
+                ct,
+                l1,
+                ss,
+                l2,
+            )
+        });
+
+        let kem_decaps: [(DecapsFn, usize, usize); 4] = [
+            (
+                quantaegis_ml_kem_512_decaps,
+                ml_kem_512::DK_LEN,
+                ml_kem_512::CT_LEN,
+            ),
+            (
+                quantaegis_ml_kem_768_decaps,
+                ml_kem_768::DK_LEN,
+                ml_kem_768::CT_LEN,
+            ),
+            (
+                quantaegis_ml_kem_1024_decaps,
+                ml_kem_1024::DK_LEN,
+                ml_kem_1024::CT_LEN,
+            ),
+            (quantaegis_xwing_decaps, xwing::DK_LEN, xwing::CT_LEN),
+        ];
+        for (f, dk_len, ct_len) in kem_decaps {
+            let dk = vec![0u8; dk_len];
+            let ct = vec![0u8; ct_len];
+            check_one_output(32, |ss, l| unsafe {
+                f(dk.as_ptr(), dk_len, ct.as_ptr(), ct_len, ss, l)
+            });
+        }
+    }
+
+    #[test]
+    fn ffi_signature_keygen_output_length_boundaries_leave_buffers_untouched() {
+        let sig_keygens: [(KeygenFn, usize, usize); 10] = [
+            (
+                quantaegis_ml_dsa_44_keygen,
+                ml_dsa_44::PK_LEN,
+                ml_dsa_44::SK_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_65_keygen,
+                ml_dsa_65::PK_LEN,
+                ml_dsa_65::SK_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_87_keygen,
+                ml_dsa_87::PK_LEN,
+                ml_dsa_87::SK_LEN,
+            ),
+            (
+                quantaegis_mldsa65_ed25519_keygen,
+                mldsa65_ed25519::PK_LEN,
+                mldsa65_ed25519::SK_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_128s_keygen,
+                slh_dsa_shake_128s::PK_LEN,
+                slh_dsa_shake_128s::SK_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_128f_keygen,
+                slh_dsa_shake_128f::PK_LEN,
+                slh_dsa_shake_128f::SK_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_192s_keygen,
+                slh_dsa_shake_192s::PK_LEN,
+                slh_dsa_shake_192s::SK_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_192f_keygen,
+                slh_dsa_shake_192f::PK_LEN,
+                slh_dsa_shake_192f::SK_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_256s_keygen,
+                slh_dsa_shake_256s::PK_LEN,
+                slh_dsa_shake_256s::SK_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_256f_keygen,
+                slh_dsa_shake_256f::PK_LEN,
+                slh_dsa_shake_256f::SK_LEN,
+            ),
+        ];
+        for (f, pk_len, sk_len) in sig_keygens {
+            check_two_outputs(pk_len, sk_len, |pk, l1, sk, l2| unsafe {
+                f(pk, l1, sk, l2)
+            });
+        }
+
+        let seed64 = [0x33u8; 64];
+        check_two_outputs(
+            ml_dsa_65::PK_LEN,
+            ml_dsa_65::SK_LEN,
+            |pk, l1, sk, l2| unsafe {
+                quantaegis_ml_dsa_65_keygen_from_seed(seed64.as_ptr(), 32, pk, l1, sk, l2)
+            },
+        );
+        check_two_outputs(
+            mldsa65_ed25519::PK_LEN,
+            mldsa65_ed25519::SK_LEN,
+            |pk, l1, sk, l2| unsafe {
+                quantaegis_mldsa65_ed25519_keygen_from_seed(seed64.as_ptr(), 64, pk, l1, sk, l2)
+            },
+        );
+    }
+
+    #[test]
+    fn ffi_signature_sign_and_hash_output_length_boundaries_leave_buffers_untouched() {
+        let signers: [(SignFn, usize, usize); 14] = [
+            (
+                quantaegis_ml_dsa_44_sign,
+                ml_dsa_44::SK_LEN,
+                ml_dsa_44::SIG_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_44_sign_deterministic,
+                ml_dsa_44::SK_LEN,
+                ml_dsa_44::SIG_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_65_sign,
+                ml_dsa_65::SK_LEN,
+                ml_dsa_65::SIG_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_65_sign_deterministic,
+                ml_dsa_65::SK_LEN,
+                ml_dsa_65::SIG_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_87_sign,
+                ml_dsa_87::SK_LEN,
+                ml_dsa_87::SIG_LEN,
+            ),
+            (
+                quantaegis_ml_dsa_87_sign_deterministic,
+                ml_dsa_87::SK_LEN,
+                ml_dsa_87::SIG_LEN,
+            ),
+            (
+                quantaegis_mldsa65_ed25519_sign,
+                mldsa65_ed25519::SK_LEN,
+                mldsa65_ed25519::SIG_LEN,
+            ),
+            (
+                quantaegis_mldsa65_ed25519_sign_deterministic,
+                mldsa65_ed25519::SK_LEN,
+                mldsa65_ed25519::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_128s_sign,
+                slh_dsa_shake_128s::SK_LEN,
+                slh_dsa_shake_128s::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_128f_sign_deterministic,
+                slh_dsa_shake_128f::SK_LEN,
+                slh_dsa_shake_128f::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_192s_sign,
+                slh_dsa_shake_192s::SK_LEN,
+                slh_dsa_shake_192s::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_192f_sign_deterministic,
+                slh_dsa_shake_192f::SK_LEN,
+                slh_dsa_shake_192f::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_256s_sign,
+                slh_dsa_shake_256s::SK_LEN,
+                slh_dsa_shake_256s::SIG_LEN,
+            ),
+            (
+                quantaegis_slh_dsa_shake_256f_sign_deterministic,
+                slh_dsa_shake_256f::SK_LEN,
+                slh_dsa_shake_256f::SIG_LEN,
+            ),
+        ];
+        let msg = b"output-length-boundary";
+        for (f, sk_len, sig_len) in signers {
+            let sk = vec![0u8; sk_len];
+            check_one_output(sig_len, |sig, l| unsafe {
+                f(
+                    sk.as_ptr(),
+                    sk_len,
+                    msg.as_ptr(),
+                    msg.len(),
+                    ptr::null(),
+                    0,
+                    sig,
+                    l,
+                )
+            });
+        }
+
+        // Fixed-size SHA-3 output boundaries
+        check_one_output(32, |out, l| unsafe {
+            quantaegis_sha3_256(msg.as_ptr(), msg.len(), out, l)
+        });
+        check_one_output(64, |out, l| unsafe {
+            quantaegis_sha3_512(msg.as_ptr(), msg.len(), out, l)
+        });
+    }
 }
