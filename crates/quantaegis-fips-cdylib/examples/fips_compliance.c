@@ -410,6 +410,17 @@ static int run_full_operational_suite(const char *sealed_so, bool expect_product
     CHECK(wait_child_bounded(pre_child, 10000, &pre_status) == 0, "wait pre-init child bounded");
     CHECK(WIFEXITED(pre_status) && WEXITSTATUS(pre_status) == 0, "pre-init child succeeded");
 
+    /* Uninitialized: huge SHAKE out_len MUST fail with SELF_TEST_FAILED (-7), NOT ALLOC_FAILED (-12). */
+    uint8_t huge_buf[64];
+    memset(huge_buf, 0xAA, sizeof(huge_buf));
+    memcpy(huge_buf, "abc", 3);
+    const size_t huge_out_len = (size_t)PTRDIFF_MAX;
+    CHECK(api.shake128(huge_buf, 3, huge_buf + 32, huge_out_len) == QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED,
+          "uninitialized shake128 huge out_len returns SELF_TEST_FAILED");
+    CHECK(api.shake256(huge_buf, 3, huge_buf + 32, huge_out_len) == QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED,
+          "uninitialized shake256 huge out_len returns SELF_TEST_FAILED");
+    CHECK(huge_buf[32] == 0xAA, "uninitialized shake preserves output byte");
+
     /* Initialize parent module and record startup latency. */
     double t_init0 = now_ms();
     CHECK(api.init() == QUANTAEGIS_FIPS_OK, "parent init()");
@@ -445,16 +456,74 @@ static int run_full_operational_suite(const char *sealed_so, bool expect_product
         0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
     };
     CHECK(memcmp(d32, exp_sha256_abc, 32) == 0, "sha256(abc) KAT");
+    CHECK(api.sha256(abc, 3, d32, 31) == QUANTAEGIS_FIPS_ERR_INVALID_LENGTH, "sha256 bad len");
     CHECK(api.sha3_256(abc, 3, d32, sizeof(d32)) == QUANTAEGIS_FIPS_OK, "sha3_256");
+    static const uint8_t exp_sha3_256_abc[32] = {
+        0x3a,0x98,0x5d,0xa7,0x4f,0xe2,0x25,0xb2,0x04,0x5c,0x17,0x2d,0x6b,0xd3,0x90,0xbd,
+        0x85,0x5f,0x08,0x6e,0x3e,0x9d,0x52,0x5b,0x46,0xbf,0xe2,0x45,0x11,0x43,0x15,0x32
+    };
+    CHECK(memcmp(d32, exp_sha3_256_abc, 32) == 0, "sha3_256(abc) KAT");
+    CHECK(api.sha3_256(abc, 3, d32, 31) == QUANTAEGIS_FIPS_ERR_INVALID_LENGTH, "sha3_256 bad len");
     CHECK(api.sha3_512(abc, 3, d64, sizeof(d64)) == QUANTAEGIS_FIPS_OK, "sha3_512");
+    static const uint8_t exp_sha3_512_abc[64] = {
+        0xb7,0x51,0x85,0x0b,0x1a,0x57,0x16,0x8a,0x56,0x93,0xcd,0x92,0x4b,0x6b,0x09,0x6e,
+        0x08,0xf6,0x21,0x82,0x74,0x44,0xf7,0x0d,0x88,0x4f,0x5d,0x02,0x40,0xd2,0x71,0x2e,
+        0x10,0xe1,0x16,0xe9,0x19,0x2a,0xf3,0xc9,0x1a,0x7e,0xc5,0x76,0x47,0xe3,0x93,0x40,
+        0x57,0x34,0x0b,0x4c,0xf4,0x08,0xd5,0xa5,0x65,0x92,0xf8,0x27,0x4e,0xec,0x53,0xf0
+    };
+    CHECK(memcmp(d64, exp_sha3_512_abc, 64) == 0, "sha3_512(abc) KAT");
+    CHECK(api.sha3_512(abc, 3, d64, 32) == QUANTAEGIS_FIPS_ERR_INVALID_LENGTH, "sha3_512 bad len");
+    CHECK(api.shake128(NULL, 0, NULL, 0) == QUANTAEGIS_FIPS_OK, "shake128 empty");
+    CHECK(api.shake128(abc, 3, xof, 0) == QUANTAEGIS_FIPS_OK, "shake128 non-null zero len");
     CHECK(api.shake128(abc, 3, xof, sizeof(xof)) == QUANTAEGIS_FIPS_OK, "shake128");
+    static const uint8_t exp_shake128_abc[32] = {
+        0x58,0x81,0x09,0x2d,0xd8,0x18,0xbf,0x5c,0xf8,0xa3,0xdd,0xb7,0x93,0xfb,0xcb,0xa7,
+        0x40,0x97,0xd5,0xc5,0x26,0xa6,0xd3,0x5f,0x97,0xb8,0x33,0x51,0x94,0x0f,0x2c,0xc8
+    };
+    CHECK(memcmp(xof, exp_shake128_abc, 32) == 0, "shake128(abc, 32) KAT");
     CHECK(api.shake256(NULL, 0, NULL, 0) == QUANTAEGIS_FIPS_OK, "shake256 empty");
+    CHECK(api.shake256(abc, 3, xof, 0) == QUANTAEGIS_FIPS_OK, "shake256 non-null zero len");
+    CHECK(api.shake256(abc, 3, xof, sizeof(xof)) == QUANTAEGIS_FIPS_OK, "shake256");
+    static const uint8_t exp_shake256_abc[32] = {
+        0x48,0x33,0x66,0x60,0x13,0x60,0xa8,0x77,0x1c,0x68,0x63,0x08,0x0c,0xc4,0x11,0x4d,
+        0x8d,0xb4,0x45,0x30,0xf8,0xf1,0xe1,0xee,0x4f,0x94,0xea,0x37,0xe7,0x8b,0x57,0x39
+    };
+    CHECK(memcmp(xof, exp_shake256_abc, 32) == 0, "shake256(abc, 32) KAT");
     CHECK(api.sha256(xof, 32, xof + 16, 32) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "overlap rejected");
+    CHECK(api.shake128(xof, 32, xof + 16, 32) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "shake128 overlap rejected");
+    CHECK(api.shake256(abc, 3, NULL, 1) == QUANTAEGIS_FIPS_ERR_INVALID_ARG, "shake256 null out rejected");
+
+    /* SHAKE128/SHAKE256 streaming chunk-boundary (1023, 1024, 1025) & large (4096) consistency */
+    uint8_t *xof_large = (uint8_t *)malloc(4096);
+    uint8_t *xof_edge = (uint8_t *)malloc(1025);
+    CHECK(xof_large != NULL && xof_edge != NULL, "malloc shake boundary buffers");
+    static const size_t shake_edge_lens[3] = { 1023u, 1024u, 1025u };
+    CHECK(api.shake128(abc, 3, xof_large, 4096) == QUANTAEGIS_FIPS_OK, "shake128 4096");
+    CHECK(memcmp(xof_large, exp_shake128_abc, 32) == 0, "shake128 4096 prefix KAT");
+    for (size_t i = 0; i < 3; i++) {
+        size_t n = shake_edge_lens[i];
+        CHECK(api.shake128(abc, 3, xof_edge, n) == QUANTAEGIS_FIPS_OK, "shake128 chunk boundary");
+        CHECK(memcmp(xof_edge, xof_large, n) == 0, "shake128 chunk boundary matches 4096 prefix");
+    }
+    CHECK(api.shake256(abc, 3, xof_large, 4096) == QUANTAEGIS_FIPS_OK, "shake256 4096");
+    CHECK(memcmp(xof_large, exp_shake256_abc, 32) == 0, "shake256 4096 prefix KAT");
+    for (size_t i = 0; i < 3; i++) {
+        size_t n = shake_edge_lens[i];
+        CHECK(api.shake256(abc, 3, xof_edge, n) == QUANTAEGIS_FIPS_OK, "shake256 chunk boundary");
+        CHECK(memcmp(xof_edge, xof_large, n) == 0, "shake256 chunk boundary matches 4096 prefix");
+    }
+    wipe_bytes(xof_large, 4096);
+    wipe_bytes(xof_edge, 1025);
+    free(xof_large);
+    free(xof_edge);
 
     /* HMAC-SHA-256 keygen / mac / verify / tamper / destroy */
     quantaegis_fips_handle_t h_hmac;
     uint8_t tag[32];
     CHECK(api.hmac_keygen(&h_hmac) == QUANTAEGIS_FIPS_OK, "hmac keygen");
+    CHECK(api.hmac_mac(h_hmac, NULL, 0, tag, sizeof(tag)) == QUANTAEGIS_FIPS_OK, "hmac mac empty");
+    CHECK(api.hmac_verify(h_hmac, NULL, 0, tag, sizeof(tag)) == QUANTAEGIS_FIPS_OK, "hmac verify empty");
+    CHECK(api.hmac_mac(h_hmac, abc, 3, tag, 16) == QUANTAEGIS_FIPS_ERR_INVALID_LENGTH, "hmac mac bad len");
     CHECK(api.hmac_mac(h_hmac, abc, 3, tag, sizeof(tag)) == QUANTAEGIS_FIPS_OK, "hmac mac");
     CHECK(api.hmac_verify(h_hmac, abc, 3, tag, sizeof(tag)) == QUANTAEGIS_FIPS_OK, "hmac verify");
     tag[0] ^= 0x01;
@@ -575,6 +644,8 @@ static int run_full_operational_suite(const char *sealed_so, bool expect_product
         if (api.show_status(&cst) != QUANTAEGIS_FIPS_ERR_FORK_DETECTED) _exit(20);
         uint8_t out[32];
         if (api.sha256(abc, 3, out, sizeof(out)) != QUANTAEGIS_FIPS_ERR_FORK_DETECTED) _exit(21);
+        if (api.shake128(huge_buf, 3, huge_buf + 32, huge_out_len) != QUANTAEGIS_FIPS_ERR_FORK_DETECTED) _exit(23);
+        if (api.shake256(huge_buf, 3, huge_buf + 32, huge_out_len) != QUANTAEGIS_FIPS_ERR_FORK_DETECTED) _exit(24);
         if (api.init() != QUANTAEGIS_FIPS_ERR_FORK_DETECTED) _exit(22);
         _exit(0);
     }
@@ -590,6 +661,10 @@ static int run_full_operational_suite(const char *sealed_so, bool expect_product
     CHECK(api.zeroize_all() == QUANTAEGIS_FIPS_OK, "zeroize_all");
     CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK && st.state == QUANTAEGIS_FIPS_STATE_ZEROIZED && st.active_handles == 0, "zeroized status");
     CHECK(api.sha256(abc, 3, d32, sizeof(d32)) == QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED, "service blocked after zeroize");
+    CHECK(api.shake128(huge_buf, 3, huge_buf + 32, huge_out_len) == QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED,
+          "zeroized shake128 huge out_len returns SELF_TEST_FAILED");
+    CHECK(api.shake256(huge_buf, 3, huge_buf + 32, huge_out_len) == QUANTAEGIS_FIPS_ERR_SELF_TEST_FAILED,
+          "zeroized shake256 huge out_len returns SELF_TEST_FAILED");
     CHECK(api.init() == QUANTAEGIS_FIPS_OK, "re-init after zeroize");
     CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK && st.approved_mode == (expect_production ? 1 : 0), "approved_mode after re-init");
     CHECK(api.sha256(abc, 3, d32, sizeof(d32)) == QUANTAEGIS_FIPS_OK, "service works after re-init");
@@ -622,6 +697,14 @@ static int test_unsealed_rejected(const char *unsealed_so, const char *unused, c
     CHECK(api.show_status(&st) == QUANTAEGIS_FIPS_OK, "show_status after failure");
     CHECK(st.state == QUANTAEGIS_FIPS_STATE_ERROR && st.approved_mode == 0, "latched ErrorState");
     CHECK(api.init() == QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE, "second init permanently locked");
+    uint8_t huge_buf[64];
+    memset(huge_buf, 0xBB, sizeof(huge_buf));
+    memcpy(huge_buf, "abc", 3);
+    CHECK(api.shake128(huge_buf, 3, huge_buf + 32, (size_t)PTRDIFF_MAX) == QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE,
+          "error-state shake128 huge out_len returns MODULE_IN_ERROR_STATE");
+    CHECK(api.shake256(huge_buf, 3, huge_buf + 32, (size_t)PTRDIFF_MAX) == QUANTAEGIS_FIPS_ERR_MODULE_IN_ERROR_STATE,
+          "error-state shake256 huge out_len returns MODULE_IN_ERROR_STATE");
+    CHECK(huge_buf[32] == 0xBB, "error-state shake preserves output byte");
     return 0;
 }
 

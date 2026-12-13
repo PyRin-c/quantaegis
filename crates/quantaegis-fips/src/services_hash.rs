@@ -7,9 +7,12 @@ use quantaegis_core::{Error, Result, SecretBytes, Zeroize};
 use quantaegis_drbg::{HmacSha256, Sha256};
 use quantaegis_sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
 
-use crate::handles::{KeyAlgorithm, KeyHandle, KeyUsage, StoredKey, ZeroizingVec};
+use crate::handles::{KeyAlgorithm, KeyHandle, KeyUsage, StoredKey};
 use crate::traits::{IntegrityVerifier, ParentRbgSource};
 use crate::{FipsModule, ServiceIndicator};
+
+/// Bounded stack staging buffer length (bytes) for zero-allocation streaming SHAKE XOF output.
+const SHAKE_STREAM_CHUNK_LEN: usize = 1024;
 
 impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
     /// Approved **FIPS 180-4 `SHA-256`** hashing service.
@@ -54,13 +57,42 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
 
     /// Approved **FIPS 202 `SHAKE128`** extendable-output function (XOF) service.
     pub fn shake128(&mut self, msg: &[u8], out: &mut [u8]) -> Result<ServiceIndicator> {
+        let mut offset = 0usize;
+        self.shake128_stream(msg, out.len(), |chunk| {
+            out[offset..offset + chunk.len()].copy_from_slice(chunk);
+            offset += chunk.len();
+        })
+    }
+
+    /// Approved **FIPS 202 `SHAKE128`** extendable-output function (XOF) streaming service.
+    ///
+    /// Absorbs `msg`, verifies module operational state, and delivers `out_len` bytes sequentially
+    /// to `write_chunk` through a bounded zeroizing stack staging buffer with zero heap
+    /// allocation. If the module is not operational, `write_chunk` is never invoked.
+    pub fn shake128_stream<F>(
+        &mut self,
+        msg: &[u8],
+        out_len: usize,
+        mut write_chunk: F,
+    ) -> Result<ServiceIndicator>
+    where
+        F: FnMut(&[u8]),
+    {
         self.enter_approved_service()?;
-        let mut buf = ZeroizingVec::try_zeroed(out.len())?;
         let mut xof = Shake128::new();
         xof.update(msg);
-        xof.finalize_xof().squeeze(&mut buf);
+        let mut reader = xof.finalize_xof();
         self.require_operational()?;
-        out.copy_from_slice(&buf);
+
+        let mut chunk = SecretBytes::new([0u8; SHAKE_STREAM_CHUNK_LEN]);
+        let mut remaining = out_len;
+        while remaining > 0 {
+            let take = remaining.min(SHAKE_STREAM_CHUNK_LEN);
+            let slice = &mut chunk.expose_secret_mut()[..take];
+            reader.squeeze(slice);
+            write_chunk(slice);
+            remaining -= take;
+        }
         Ok(ServiceIndicator::Approved {
             standard: "FIPS 202",
         })
@@ -68,13 +100,42 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
 
     /// Approved **FIPS 202 `SHAKE256`** extendable-output function (XOF) service.
     pub fn shake256(&mut self, msg: &[u8], out: &mut [u8]) -> Result<ServiceIndicator> {
+        let mut offset = 0usize;
+        self.shake256_stream(msg, out.len(), |chunk| {
+            out[offset..offset + chunk.len()].copy_from_slice(chunk);
+            offset += chunk.len();
+        })
+    }
+
+    /// Approved **FIPS 202 `SHAKE256`** extendable-output function (XOF) streaming service.
+    ///
+    /// Absorbs `msg`, verifies module operational state, and delivers `out_len` bytes sequentially
+    /// to `write_chunk` through a bounded zeroizing stack staging buffer with zero heap
+    /// allocation. If the module is not operational, `write_chunk` is never invoked.
+    pub fn shake256_stream<F>(
+        &mut self,
+        msg: &[u8],
+        out_len: usize,
+        mut write_chunk: F,
+    ) -> Result<ServiceIndicator>
+    where
+        F: FnMut(&[u8]),
+    {
         self.enter_approved_service()?;
-        let mut buf = ZeroizingVec::try_zeroed(out.len())?;
         let mut xof = Shake256::new();
         xof.update(msg);
-        xof.finalize_xof().squeeze(&mut buf);
+        let mut reader = xof.finalize_xof();
         self.require_operational()?;
-        out.copy_from_slice(&buf);
+
+        let mut chunk = SecretBytes::new([0u8; SHAKE_STREAM_CHUNK_LEN]);
+        let mut remaining = out_len;
+        while remaining > 0 {
+            let take = remaining.min(SHAKE_STREAM_CHUNK_LEN);
+            let slice = &mut chunk.expose_secret_mut()[..take];
+            reader.squeeze(slice);
+            write_chunk(slice);
+            remaining -= take;
+        }
         Ok(ServiceIndicator::Approved {
             standard: "FIPS 202",
         })
