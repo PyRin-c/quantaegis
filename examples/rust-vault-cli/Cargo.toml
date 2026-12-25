@@ -9,7 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
-quantaegis-sdk = "=0.2.0"
+quantaegis-sdk = "=0.3.0"
 tempfile = "3.27"
 zeroize = "1.8"
 

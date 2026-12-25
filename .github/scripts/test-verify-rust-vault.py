@@ -26,7 +26,7 @@ dependencies = ["quantaegis-sdk", "shared 2.0.0"]
 
 [[package]]
 name = "quantaegis-sdk"
-version = "0.2.0"
+version = "{vault.PIN_VERSION}"
 source = "{vault.REGISTRY}"
 dependencies = ["shared 1.0.0"]
 
@@ -67,7 +67,7 @@ class LockVerificationTests(unittest.TestCase):
             encoding="utf-8",
         )
         (sdk / "Cargo.toml").write_text(
-            '[package]\nname = "quantaegis-sdk"\nversion = "0.3.0"\nedition = "2021"\n'
+            '[package]\nname = "quantaegis-sdk"\nversion = "0.4.0"\nedition = "2021"\n'
             '[dependencies]\nshared = "=1.0.1"\n',
             encoding="utf-8",
         )
@@ -123,7 +123,7 @@ class LockVerificationTests(unittest.TestCase):
         before = self.checkout_lock.read_bytes()
         packages = tomllib.loads(before.decode("utf-8"))["package"]
         self.assertIn({
-            "name": "quantaegis-sdk", "version": "0.3.0", "dependencies": ["shared 1.0.1"],
+            "name": "quantaegis-sdk", "version": "0.4.0", "dependencies": ["shared 1.0.1"],
         }, packages)
         self.assertEqual(
             {p["version"] for p in packages if p["name"] == "shared"}, {"1.0.1", "2.0.0"},

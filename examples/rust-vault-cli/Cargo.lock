@@ -321,15 +321,15 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-core"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8a015f309b4ad6582f2624311c39421ddedaa300a00e4bc66a05d88ff9fa60a"
+checksum = "0d4e61385cbf9135a87830fb8d32225c60459e573438329e80ef44d797d43421"
 
 [[package]]
 name = "quantaegis-hybrid"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4502ed6d38355edbfb12abab1a0942260eed88573007bfe80493268daa5fa115"
+checksum = "4cbcf7b371ae46b269fc92803c35400d6dbdc8c016fffd8751b96d7ef702a5c3"
 dependencies = [
  "ed25519-dalek",
  "quantaegis-core",
@@ -342,9 +342,9 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-ml-dsa"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c95c602e438988172a15f2e9916f73bf650c9c5825f932eb2553afc3f0de6397"
+checksum = "f596a68a4283cc6b84b2cae66539930981d3473584857994faeee15e67c8b330"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",
@@ -352,9 +352,9 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-ml-kem"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23cd2ef7f76f11f896e571b1b305cf22fec012239552f1d7b68b9cfd8d3bfb21"
+checksum = "a4404c8c85a7715862785aea72ac764f6ec7291ede406c93bfc4c758d78e4726"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",
@@ -362,9 +362,9 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-sdk"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ced136bdf2e995bb5dd3e73d96badf0109ed8e84312a69c5cad32ca515b1b50"
+checksum = "b8b30f243c3a18c8d64b64a66af6afbac8bc9a3e9d570a938bacd15a262c9251"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -379,18 +379,18 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-sha3"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb9d00e828f290077729c0a83f33545ecf1b356444dfb30498410dd974cdd581"
+checksum = "35e58c72631c343b51a9e076ae23269ea1b6720e7f0eb8c3f9230baf5e4e805c"
 dependencies = [
  "quantaegis-core",
 ]
 
 [[package]]
 name = "quantaegis-slh-dsa"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b76cc32f85a72bf52eb10c04055f8fd6c0d1abda46a8d3d08629168e5634cb92"
+checksum = "fd2ad15e94a0e05022c4d8df26c697c58a890fdeedfdf688620207326941af6f"
 dependencies = [
  "quantaegis-core",
  "quantaegis-sha3",

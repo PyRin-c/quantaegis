@@ -4,7 +4,7 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 
 | やりたいこと（ユースケース） | 構成 | サンプル |
 | --- | --- | --- |
-| 既存の出力を上書きせず、小さなファイルの署名・暗号化・移行を試す | Rust（`quantaegis-sdk = "=0.2.0"`） | [Rust ファイル保管 CLI](https://github.com/PyRin-c/quantaegis/tree/main/examples/rust-vault-cli) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.ja.md) |
+| 既存の出力を上書きせず、小さなファイルの署名・暗号化・移行を試す | Rust（`quantaegis-sdk = "=0.3.0"`） | [Rust ファイル保管 CLI](https://github.com/PyRin-c/quantaegis/tree/main/examples/rust-vault-cli) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.ja.md) |
 | 既存の X.509 PKI（CA / CSR / leaf 証明書検証）と QuantAegis の ML-DSA-65 アプリ署名を連携する | Python + OpenSSL 3.5 LTS（`default` provider） | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md) |
 | RFC 9964 純 `ML-DSA-65` バックチャネル JWT の厳格検証・3 段階無停止鍵ローテ・BFF 4 KB Cookie 境界を試す | Python（`quantaegis` + 標準ライブラリ、任意で Node `>= 24.6` 相互運用） | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.ja.md) |
 | C11 バイナリと Python 間でリリース manifest 検証（`MLDSA65-Ed25519-SHA512`＋`SHA3-256`）と `X-Wing` 鍵交換を行う | C11（`quantaegis-ffi` アーカイブ）+ Python（`quantaegis`） | [`examples/c11-ffi-quickstart/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/c11-ffi-quickstart) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/c11-ffi-quickstart/README.ja.md) |

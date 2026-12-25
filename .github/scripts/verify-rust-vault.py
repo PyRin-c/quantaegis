@@ -16,7 +16,8 @@ EXAMPLE = ROOT / "examples/rust-vault-cli"
 SDK = ROOT / "crates/quantaegis-sdk"
 PUBLIC_LOCK = EXAMPLE / "Cargo.lock"
 CHECKOUT_LOCK = EXAMPLE / "ci/Cargo.lock"
-PIN = 'quantaegis-sdk = "=0.2.0"'
+PIN_VERSION = "0.3.0"
+PIN = f'quantaegis-sdk = "={PIN_VERSION}"'
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
@@ -64,8 +65,8 @@ def verify(directory: Path, *, checkout: bool) -> None:
     if checkout:
         if sdk["source"] is not None or resolved != (SDK / "Cargo.toml").resolve(strict=True):
             raise RuntimeError(f"expected checkout SDK, got {resolved}")
-    elif sdk["source"] != REGISTRY or sdk["version"] != "0.2.0":
-        raise RuntimeError("expected quantaegis-sdk 0.2.0 from crates.io")
+    elif sdk["source"] != REGISTRY or sdk["version"] != PIN_VERSION:
+        raise RuntimeError(f"expected quantaegis-sdk {PIN_VERSION} from crates.io")
     print(f"Verified SDK {sdk['version']} at {resolved}", flush=True)
     subprocess.run(["cargo", "fmt", "--manifest-path", str(manifest), "--", "--check"],
                    cwd=directory, check=True)
@@ -92,7 +93,7 @@ def main() -> None:
         return
 
     source = (EXAMPLE / "Cargo.toml").read_text(encoding="utf-8")
-    if tomllib.loads(source)["dependencies"]["quantaegis-sdk"] != "=0.2.0" or source.count(PIN) != 1:
+    if tomllib.loads(source)["dependencies"]["quantaegis-sdk"] != f"={PIN_VERSION}" or source.count(PIN) != 1:
         raise RuntimeError("keep the published SDK exactly pinned")
     public_lock = PUBLIC_LOCK.read_bytes()
     # Compare the input to the last successful refresh. Cargo can legitimately
