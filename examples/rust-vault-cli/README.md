@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md) · [Examples guide](https://pyrin-c.github.io/quantaegis/en/examples.html)
 
-Try sign-then-encrypt, verify-before-write and an explicit migration with **disposable test data only**. This standalone Rust 1.88+ package uses the published `quantaegis-sdk = "=0.2.0"`. Run from this directory with a private temporary directory on a local filesystem.
+Try sign-then-encrypt, verify-before-write and an explicit migration with **disposable test data only**. This standalone Rust 1.88+ package uses the published `quantaegis-sdk = "=0.3.0"`. Run from this directory with a private temporary directory on a local filesystem.
 
 ```sh
 cargo run --locked -- demo
@@ -30,7 +30,7 @@ Supply the **expected immutable logical record ID** from trusted external state,
 - `migrate` alone accepts QAEN v1 with ML-KEM-768 and the same signed frame as input. It restricts `CryptrecCategory3Plus` to this source, verifies under `HybridRequired` and seals the **original verified bytes** for the new X-Wing recipient. No re-signing or unsigned fallback is available. The source remains intact.
 - `inspect` prints **unauthenticated** version, KEM, AEAD and `kem_ct_len` for inventory. Even a corrupted ciphertext can yield a plausible report. Never select trust, policy or migration from this output.
 
-With their respective required KEMs, `open` and `migrate` accept both AEADs supported by SDK 0.2.0 (AES-256-GCM and ChaCha20-Poly1305). `seal` and `migrate` always produce AES-256-GCM envelopes.
+With their respective required KEMs, `open` and `migrate` accept both AEADs supported by SDK 0.3.0 (AES-256-GCM and ChaCha20-Poly1305). `seal` and `migrate` always produce AES-256-GCM envelopes.
 
 The inner signature authenticates the version, ID and plaintext. It does **not** establish the signer's intended recipient. A recipient can decrypt the record and re-encrypt the same signed frame for someone else under the same ID. The original signature will still verify.
 
