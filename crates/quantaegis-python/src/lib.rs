@@ -45,7 +45,7 @@ create_exception!(
     quantaegis._native,
     QuantAegisError,
     PyValueError,
-    "Base exception raised when a QuantAegis cryptographic, policy, or serialization operation fails."
+    "Base exception raised when a `QuantAegis` cryptographic, policy, or serialization operation fails."
 );
 create_exception!(
     quantaegis._native,
@@ -69,13 +69,13 @@ create_exception!(
     quantaegis._native,
     DecryptionError,
     QuantAegisError,
-    "Raised on envelope format/length errors and failed AEAD authentication. Single-key open may also raise PolicyViolationError or InvalidKeyError before authentication."
+    "Raised on envelope format/length errors and failed AEAD authentication. Single-key open may also raise `PolicyViolationError` or `InvalidKeyError` before authentication."
 );
 create_exception!(
     quantaegis._native,
     PolicyViolationError,
     QuantAegisError,
-    "Raised when a requested algorithm or key violates the active SecurityPolicy."
+    "Raised when a requested algorithm or key violates the active `SecurityPolicy`."
 );
 create_exception!(
     quantaegis._native,
