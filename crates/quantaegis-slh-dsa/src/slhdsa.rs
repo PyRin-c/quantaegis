@@ -1,6 +1,6 @@
 //! Generic FIPS 205 SLH-DSA core (Algorithms 18–25) parameterized over compile-time constants.
 
-use quantaegis_core::{Error, Result, Zeroize, ct::ct_eq_slice};
+use quantaegis_core::{Error, Result, ct::ct_eq_slice};
 
 use crate::address::{Adrs, FORS_TREE};
 use crate::fors::{fors_pk_from_sig, fors_sign_and_pk};
@@ -118,20 +118,14 @@ pub(crate) fn sign_into<
     let ht_bytes = D * (WOTS_LEN + HP) * N;
     debug_assert_eq!(SIG_LEN, N + fors_bytes + ht_bytes);
 
-    let mut sk_seed = [0u8; N];
-    let mut sk_prf = [0u8; N];
-    let mut pk_seed = [0u8; N];
-    let mut pk_root = [0u8; N];
-    sk_seed.copy_from_slice(&sk[..N]);
-    sk_prf.copy_from_slice(&sk[N..2 * N]);
-    pk_seed.copy_from_slice(&sk[2 * N..3 * N]);
-    pk_root.copy_from_slice(&sk[3 * N..4 * N]);
+    let (parts, _) = sk.as_chunks::<N>();
+    let (sk_seed, sk_prf, pk_seed, pk_root) = (&parts[0], &parts[1], &parts[2], &parts[3]);
 
-    let rand_slice = opt_rand.unwrap_or(&pk_seed);
-    let r = prf_msg(&sk_prf, rand_slice, pure_ctx, msg);
+    let rand_slice = opt_rand.unwrap_or(pk_seed);
+    let r = prf_msg(sk_prf, rand_slice, pure_ctx, msg);
     sig_out[..N].copy_from_slice(&r);
 
-    let digest = h_msg::<N, M>(&r, &pk_seed, &pk_root, pure_ctx, msg);
+    let digest = h_msg::<N, M>(&r, pk_seed, pk_root, pure_ctx, msg);
     let (md, idx_tree, idx_leaf) = split_digest::<H, HP, A, K>(&digest);
 
     let mut adrs = Adrs::zero();
@@ -139,25 +133,17 @@ pub(crate) fn sign_into<
     adrs.set_type_and_clear(FORS_TREE);
     adrs.set_key_pair_address(idx_leaf);
 
-    let pk_fors = fors_sign_and_pk::<N, A, K>(
-        md,
-        &sk_seed,
-        &pk_seed,
-        &adrs,
-        &mut sig_out[N..N + fors_bytes],
-    );
+    let pk_fors =
+        fors_sign_and_pk::<N, A, K>(md, sk_seed, pk_seed, &adrs, &mut sig_out[N..N + fors_bytes]);
 
     ht_sign::<N, D, HP, WOTS_LEN>(
         &pk_fors,
-        &sk_seed,
-        &pk_seed,
+        sk_seed,
+        pk_seed,
         idx_tree,
         idx_leaf,
         &mut sig_out[N + fors_bytes..],
     );
-
-    sk_seed.zeroize();
-    sk_prf.zeroize();
 }
 
 /// FIPS 205 Algorithm 20: `slh_verify_internal(M', SIG, PK)`.
@@ -184,15 +170,10 @@ pub(crate) fn verify_raw<
     let ht_bytes = D * (WOTS_LEN + HP) * N;
     debug_assert_eq!(SIG_LEN, N + fors_bytes + ht_bytes);
 
-    let mut pk_seed = [0u8; N];
-    let mut pk_root = [0u8; N];
-    pk_seed.copy_from_slice(&pk[..N]);
-    pk_root.copy_from_slice(&pk[N..2 * N]);
-
-    let mut r = [0u8; N];
-    r.copy_from_slice(&sig[..N]);
-
-    let digest = h_msg::<N, M>(&r, &pk_seed, &pk_root, pure_ctx, msg);
+    let (public, _) = pk.as_chunks::<N>();
+    let (pk_seed, pk_root) = (&public[0], &public[1]);
+    let r = &sig.as_chunks::<N>().0[0];
+    let digest = h_msg::<N, M>(r, pk_seed, pk_root, pure_ctx, msg);
     let (md, idx_tree, idx_leaf) = split_digest::<H, HP, A, K>(&digest);
 
     let mut adrs = Adrs::zero();
@@ -200,16 +181,16 @@ pub(crate) fn verify_raw<
     adrs.set_type_and_clear(FORS_TREE);
     adrs.set_key_pair_address(idx_leaf);
 
-    let pk_fors = fors_pk_from_sig::<N, A, K>(&sig[N..N + fors_bytes], md, &pk_seed, &adrs);
+    let pk_fors = fors_pk_from_sig::<N, A, K>(&sig[N..N + fors_bytes], md, pk_seed, &adrs);
     let root = ht_verify::<N, D, HP, WOTS_LEN>(
         &pk_fors,
         &sig[N + fors_bytes..],
-        &pk_seed,
+        pk_seed,
         idx_tree,
         idx_leaf,
     );
 
-    if ct_eq_slice(&root, &pk_root).into_bool() {
+    if ct_eq_slice(&root, pk_root).into_bool() {
         Ok(())
     } else {
         Err(Error::InvalidSignature)

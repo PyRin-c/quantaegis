@@ -16,6 +16,7 @@
 //!   verification uses `verify_bytes` directly, avoiding 50 KiB stack frames.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use quantaegis_core::ct::ct_eq_slice;
 use quantaegis_core::{Error, Result, SecretBytes};
@@ -202,7 +203,7 @@ macro_rules! impl_ml_dsa_keygen_helper {
             module: &mut FipsModule<I, P>,
             seed_kg: &mut [u8; 32],
             seed_pct: &mut [u8; 32],
-            vk_out: &mut [u8],
+            commit: impl FnOnce(&[u8]),
         ) -> Result<KeyHandle> {
             use $mod_path as M;
 
@@ -219,8 +220,9 @@ macro_rules! impl_ml_dsa_keygen_helper {
             #[inline(never)]
             fn do_pct(vk: &M::VerifyingKey, sk: &M::SigningKey, seed: &mut [u8; 32]) -> Result<()> {
                 let mut rng = OneShotDrbgRng::new(seed);
-                let sig = sk.sign(PCT_MSG, PCT_CTX, &mut rng)?;
-                vk.verify(PCT_MSG, PCT_CTX, &sig)
+                let mut sig = SecretBytes::new([0u8; M::SIG_LEN]);
+                sk.sign_into(PCT_MSG, PCT_CTX, &mut rng, sig.expose_secret_mut())?;
+                vk.verify_bytes(PCT_MSG, PCT_CTX, sig.expose_secret())
             }
 
             #[cfg(test)]
@@ -249,8 +251,8 @@ macro_rules! impl_ml_dsa_keygen_helper {
             let handle = guard
                 .handles
                 .insert(KeyUsage::MlDsaSigning, StoredKey::$variant(sk))?;
+            commit(vk.as_bytes());
             guard.disarm();
-            vk_out.copy_from_slice(vk.as_bytes());
             Ok(handle)
         }
     };
@@ -360,11 +362,23 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         param: MlDsaParam,
         vk_out: &mut [u8],
     ) -> Result<(KeyHandle, ServiceIndicator)> {
+        self.ml_dsa_keygen_with(param, vk_out.len(), |key| vk_out.copy_from_slice(key))
+    }
+
+    /// FIPS 204, Algorithm 1. Variant of [`Self::ml_dsa_keygen`] that calls `commit` with the key
+    /// after all checks and handle registration. The callback runs once on success
+    /// and must accept exactly `vk_len` bytes. Unwinding from it locks the module.
+    pub fn ml_dsa_keygen_with(
+        &mut self,
+        param: MlDsaParam,
+        vk_len: usize,
+        commit: impl FnOnce(&[u8]),
+    ) -> Result<(KeyHandle, ServiceIndicator)> {
         self.enter_approved_service()?;
-        if vk_out.len() != param.pk_len() {
+        if vk_len != param.pk_len() {
             return Err(Error::InvalidLength {
                 expected: param.pk_len(),
-                actual: vk_out.len(),
+                actual: vk_len,
             });
         }
         if !self.handles.has_free_slot() {
@@ -382,19 +396,19 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                 self,
                 seed_kg.expose_secret_mut(),
                 seed_pct.expose_secret_mut(),
-                vk_out,
+                commit,
             )?,
             MlDsaParam::MlDsa65 => ml_dsa_65_keygen(
                 self,
                 seed_kg.expose_secret_mut(),
                 seed_pct.expose_secret_mut(),
-                vk_out,
+                commit,
             )?,
             MlDsaParam::MlDsa87 => ml_dsa_87_keygen(
                 self,
                 seed_kg.expose_secret_mut(),
                 seed_pct.expose_secret_mut(),
-                vk_out,
+                commit,
             )?,
         };
 
@@ -414,6 +428,41 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         ctx: &[u8],
         sig_out: &mut [u8],
     ) -> Result<ServiceIndicator> {
+        let sig = self.ml_dsa_signature(handle, msg, ctx, sig_out.len(), None)?;
+        sig_out.copy_from_slice(&sig);
+        Ok(ServiceIndicator::Approved {
+            standard: "FIPS 204",
+        })
+    }
+
+    /// FIPS 204, Algorithm 2. Variant of [`Self::ml_dsa_sign`] that takes a staging buffer of
+    /// exactly [`MlDsaParam::sig_len`] bytes. Calls `commit` once after the final state check,
+    /// never on error. The buffer is zeroized on drop, including during unwinding.
+    pub fn ml_dsa_sign_staged(
+        &mut self,
+        handle: KeyHandle,
+        msg: &[u8],
+        ctx: &[u8],
+        staging: Vec<u8>,
+        commit: impl FnOnce(&[u8]),
+    ) -> Result<ServiceIndicator> {
+        let buf = ZeroizingVec::from_vec(staging);
+        let sig = self.ml_dsa_signature(handle, msg, ctx, buf.len(), Some(buf))?;
+        commit(&sig);
+        Ok(ServiceIndicator::Approved {
+            standard: "FIPS 204",
+        })
+    }
+
+    /// FIPS 204, Algorithm 2. Keep the signature private until the final state check.
+    fn ml_dsa_signature(
+        &mut self,
+        handle: KeyHandle,
+        msg: &[u8],
+        ctx: &[u8],
+        sig_len: usize,
+        staging: Option<ZeroizingVec>,
+    ) -> Result<ZeroizingVec> {
         self.enter_approved_service()?;
         if ctx.len() > quantaegis_ml_dsa::MAX_CTX_LEN {
             return Err(Error::ContextTooLong {
@@ -425,10 +474,10 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
             return Err(Error::PolicyViolation);
         }
         let param = MlDsaParam::from_algorithm(handle.algorithm()).ok_or(Error::PolicyViolation)?;
-        if sig_out.len() != param.sig_len() {
+        if sig_len != param.sig_len() {
             return Err(Error::InvalidLength {
                 expected: param.sig_len(),
-                actual: sig_out.len(),
+                actual: sig_len,
             });
         }
         // Verify handle validity BEFORE drawing randomness from the operational DRBG.
@@ -440,7 +489,10 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         let mut rnd = SecretBytes::new([0u8; 32]);
         self.fill_drbg_fail_closed(rnd.expose_secret_mut())?;
 
-        let mut sig_buf = ZeroizingVec::try_zeroed(param.sig_len())?;
+        let mut sig_buf = match staging {
+            Some(buf) => buf,
+            None => ZeroizingVec::try_zeroed(param.sig_len())?,
+        };
         {
             // Guard primitive execution so any fatal error or panic unwind latches ErrorState.
             let guard = FailClosedGuard::arm(
@@ -465,10 +517,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         }
 
         self.require_operational()?;
-        sig_out.copy_from_slice(&sig_buf);
-        Ok(ServiceIndicator::Approved {
-            standard: "FIPS 204",
-        })
+        Ok(sig_buf)
     }
 
     /// Approved **FIPS 204 `ML-DSA.Verify`** service.
@@ -494,19 +543,13 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
 
         match param {
             MlDsaParam::MlDsa44 => {
-                let vk = ml_dsa_44::VerifyingKey::from_bytes(vk_bytes)?;
-                let sig = ml_dsa_44::Signature::from_bytes(sig_bytes)?;
-                vk.verify(msg, ctx, &sig)?;
+                ml_dsa_44::VerifyingKey::verify_encoded(vk_bytes, msg, ctx, sig_bytes)?;
             }
             MlDsaParam::MlDsa65 => {
-                let vk = ml_dsa_65::VerifyingKey::from_bytes(vk_bytes)?;
-                let sig = ml_dsa_65::Signature::from_bytes(sig_bytes)?;
-                vk.verify(msg, ctx, &sig)?;
+                ml_dsa_65::VerifyingKey::verify_encoded(vk_bytes, msg, ctx, sig_bytes)?;
             }
             MlDsaParam::MlDsa87 => {
-                let vk = ml_dsa_87::VerifyingKey::from_bytes(vk_bytes)?;
-                let sig = ml_dsa_87::Signature::from_bytes(sig_bytes)?;
-                vk.verify(msg, ctx, &sig)?;
+                ml_dsa_87::VerifyingKey::verify_encoded(vk_bytes, msg, ctx, sig_bytes)?;
             }
         }
 
@@ -571,6 +614,41 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         ctx: &[u8],
         sig_out: &mut [u8],
     ) -> Result<ServiceIndicator> {
+        let sig = self.slh_dsa_signature(handle, msg, ctx, sig_out.len(), None)?;
+        sig_out.copy_from_slice(&sig);
+        Ok(ServiceIndicator::Approved {
+            standard: "FIPS 205",
+        })
+    }
+
+    /// Signs as in [`Self::slh_dsa_sign`], taking ownership of a preallocated staging
+    /// buffer of exactly [`SlhDsaParam::sig_len`] bytes. The module calls `commit` once
+    /// with the complete signature after the final state check, never on error.
+    /// The staging buffer is zeroized on drop, including during unwinding.
+    pub fn slh_dsa_sign_staged(
+        &mut self,
+        handle: KeyHandle,
+        msg: &[u8],
+        ctx: &[u8],
+        staging: Vec<u8>,
+        commit: impl FnOnce(&[u8]),
+    ) -> Result<ServiceIndicator> {
+        let buf = ZeroizingVec::from_vec(staging);
+        let sig = self.slh_dsa_signature(handle, msg, ctx, buf.len(), Some(buf))?;
+        commit(&sig);
+        Ok(ServiceIndicator::Approved {
+            standard: "FIPS 205",
+        })
+    }
+
+    fn slh_dsa_signature(
+        &mut self,
+        handle: KeyHandle,
+        msg: &[u8],
+        ctx: &[u8],
+        sig_len: usize,
+        staging: Option<ZeroizingVec>,
+    ) -> Result<ZeroizingVec> {
         self.enter_approved_service()?;
         if ctx.len() > quantaegis_slh_dsa::MAX_CTX_LEN {
             return Err(Error::ContextTooLong {
@@ -583,10 +661,10 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         }
         let param =
             SlhDsaParam::from_algorithm(handle.algorithm()).ok_or(Error::PolicyViolation)?;
-        if sig_out.len() != param.sig_len() {
+        if sig_len != param.sig_len() {
             return Err(Error::InvalidLength {
                 expected: param.sig_len(),
-                actual: sig_out.len(),
+                actual: sig_len,
             });
         }
         // Verify handle validity BEFORE drawing randomness from the operational DRBG.
@@ -600,7 +678,10 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         let mut opt_rand = SecretBytes::new([0u8; 32]);
         self.fill_drbg_fail_closed(&mut opt_rand.expose_secret_mut()[..n_len])?;
 
-        let mut sig_buf = ZeroizingVec::try_zeroed(param.sig_len())?;
+        let mut sig_buf = match staging {
+            Some(buf) => buf,
+            None => ZeroizingVec::try_zeroed(param.sig_len())?,
+        };
         {
             // Guard primitive execution so any fatal error or panic unwind latches ErrorState.
             let guard = FailClosedGuard::arm(
@@ -658,10 +739,7 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         }
 
         self.require_operational()?;
-        sig_out.copy_from_slice(&sig_buf);
-        Ok(ServiceIndicator::Approved {
-            standard: "FIPS 205",
-        })
+        Ok(sig_buf)
     }
 
     /// Approved **FIPS 205 `SLH-DSA.Verify`** service (zero stack-copy via `verify_bytes`).

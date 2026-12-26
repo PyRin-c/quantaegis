@@ -117,24 +117,28 @@ def read_usage(stream: BinaryIO) -> Usage:
             break
         data.extend(chunk)
     check_limits(data)
+    text = data.decode("utf-8")
+    del data
     doc = json.loads(
-        data.decode("utf-8"),
+        text,
         object_pairs_hook=unique_object,
         parse_int=count_token,
         parse_float=reject_number,
         parse_constant=reject_number,
     )
+    del text
     if not isinstance(doc, dict) or doc.keys() != {"schema", "observations"}:
         raise ValueError
     rows = doc["observations"]
     if doc["schema"] != "quantaegis-usage-v1" or not isinstance(rows, list):
         raise ValueError
     usage: Usage = {profile: {} for profile in PROFILES}
-    fields = {"profile", "role", "algorithm", "evidence", "decision", "count"}
+    text_fields = ("profile", "role", "algorithm", "evidence", "decision")
+    fields = {*text_fields, "count"}
     for row in rows:
         if not isinstance(row, dict) or row.keys() != fields:
             raise ValueError
-        if not all(isinstance(row[k], str) for k in fields - {"count"}):
+        if not all(isinstance(row[k], str) for k in text_fields):
             raise ValueError
         profile, count = row["profile"], row["count"]
         if profile not in PROFILES or type(count) is not int or not 1 <= count <= MAX_COUNT:
@@ -253,11 +257,12 @@ def write_standard(stream: TextIO | None, data: bytes) -> None:
     # pipe can leave bytes for a second flush at shutdown, changing exit to 120.
     buffer = binary_stream(stream)
     raw = getattr(buffer, "raw", buffer)
-    while data:
-        written = raw.write(data)
+    remaining = memoryview(data)
+    while remaining:
+        written = raw.write(remaining)
         if not written:
             raise OSError
-        data = data[written:]
+        remaining = remaining[written:]
 
 
 def diagnose(message: bytes) -> None:

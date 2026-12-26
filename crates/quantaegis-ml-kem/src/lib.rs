@@ -71,12 +71,45 @@ macro_rules! define_ml_kem_variant {
             #[derive(Clone, Eq, PartialEq)]
             pub struct EncapsulationKey([u8; EK_LEN]);
 
+            /// A validated encapsulation key borrowed from its encoded bytes.
+            pub struct EncapsulationKeyRef<'a>(&'a [u8; EK_LEN]);
+
+            impl<'a> EncapsulationKeyRef<'a> {
+                /// Checks the length and coefficients as in [`EncapsulationKey::from_bytes`].
+                pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
+                    validate_encapsulation_key::<$k, EK_LEN>(bytes).map(Self)
+                }
+
+                /// Encapsulates using the checked key. Both outputs stay unchanged on RNG failure.
+                pub fn encaps_into<R: CryptoRng + ?Sized>(
+                    &self,
+                    rng: &mut R,
+                    ct_out: &mut Ciphertext,
+                    ss_out: &mut SharedSecret,
+                ) -> Result<()> {
+                    let mut m = SecretBytes::new([0u8; SEED_LEN]);
+                    rng.try_fill_bytes(m.expose_secret_mut())?;
+                    mlkem_encaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
+                        self.0,
+                        m.expose_secret(),
+                        &mut ct_out.0,
+                        ss_out,
+                    );
+                    Ok(())
+                }
+            }
+
             impl EncapsulationKey {
                 /// Parses and validates an encapsulation key per **FIPS 203, Section 7.2**
                 /// (exact length + every 12-bit coefficient `< 3329`).
                 pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
                     let validated = validate_encapsulation_key::<$k, EK_LEN>(bytes)?;
-                    Ok(Self(validated))
+                    Ok(Self(*validated))
+                }
+
+                /// Checks a borrowed key as in [`Self::from_bytes`] without copying it.
+                pub fn validate_bytes(bytes: &[u8]) -> Result<()> {
+                    validate_encapsulation_key::<$k, EK_LEN>(bytes).map(|_| ())
                 }
 
                 /// Returns the canonical byte representation of this encapsulation key.
@@ -108,7 +141,7 @@ macro_rules! define_ml_kem_variant {
                 /// Parses and validates a decapsulation key per **FIPS 203, Section 7.3**
                 /// (exact length + coefficient bounds + constant-time `H(ek)` hash check).
                 pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-                    validate_decapsulation_key_ref::<$k, EK_LEN, DK_LEN>(bytes)?;
+                    Self::validate_bytes(bytes)?;
                     let mut dk = Self::zeroed();
                     dk.bytes.expose_secret_mut().copy_from_slice(bytes);
                     dk.initialized = true;
@@ -121,7 +154,12 @@ macro_rules! define_ml_kem_variant {
                     if !self.initialized {
                         return Err(Error::InvalidDecapsulationKey);
                     }
-                    validate_decapsulation_key_ref::<$k, EK_LEN, DK_LEN>(self.bytes.expose_secret())
+                    Self::validate_bytes(self.expose_bytes())
+                }
+
+                /// Checks a borrowed key as in [`Self::from_bytes`] without copying it.
+                pub fn validate_bytes(bytes: &[u8]) -> Result<()> {
+                    validate_decapsulation_key_ref::<$k, EK_LEN, DK_LEN>(bytes).map(|_| ())
                 }
 
                 /// Explicitly borrows the underlying secret key bytes.
@@ -231,14 +269,27 @@ macro_rules! define_ml_kem_variant {
                     ct_out: &mut Ciphertext,
                     ss_out: &mut SharedSecret,
                 ) -> Result<()> {
-                    let mut m = SecretBytes::new([0u8; SEED_LEN]);
-                    rng.try_fill_bytes(m.expose_secret_mut())?;
+                    EncapsulationKeyRef(ek.as_bytes()).encaps_into(rng, ct_out, ss_out)
+                }
 
-                    mlkem_encaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
-                        ek.as_bytes(),
-                        m.expose_secret(),
-                        &mut ct_out.0,
-                        ss_out,
+                /// Validates a borrowed decapsulation key and decapsulates a borrowed ciphertext.
+                ///
+                /// Checks the key as in [`DecapsulationKey::from_bytes`] before checking the
+                /// exact ciphertext length. Errors leave `ss_out` unchanged. As with
+                /// [`Self::decaps_into`], implicit rejection applies to exact-length ciphertexts.
+                /// For repeated calls with a validated key, use [`Self::decaps_into`].
+                pub fn decaps_bytes_into(
+                    dk: &[u8],
+                    ct: &[u8],
+                    ss_out: &mut SharedSecret,
+                ) -> Result<()> {
+                    let dk = validate_decapsulation_key_ref::<$k, EK_LEN, DK_LEN>(dk)?;
+                    let ct = ct.try_into().map_err(|_| Error::InvalidLength {
+                        expected: CT_LEN,
+                        actual: ct.len(),
+                    })?;
+                    mlkem_decaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
+                        dk, ct, ss_out,
                     );
                     Ok(())
                 }
@@ -253,12 +304,23 @@ macro_rules! define_ml_kem_variant {
                     ct: &Ciphertext,
                     ss_out: &mut SharedSecret,
                 ) -> Result<()> {
+                    Self::decaps_ciphertext_into(dk, ct.as_bytes(), ss_out)
+                }
+
+                /// Like [`Self::decaps_into`], with a borrowed fixed-length ciphertext.
+                /// An uninitialized or zeroized key leaves the output unchanged.
+                /// Implicit rejection applies to all ciphertexts of the required length.
+                pub fn decaps_ciphertext_into(
+                    dk: &DecapsulationKey,
+                    ct: &[u8; CT_LEN],
+                    ss_out: &mut SharedSecret,
+                ) -> Result<()> {
                     if !dk.initialized {
                         return Err(Error::InvalidDecapsulationKey);
                     }
                     mlkem_decaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, DK_LEN, CT_LEN>(
                         dk.expose_bytes(),
-                        ct.as_bytes(),
+                        ct,
                         ss_out,
                     );
                     Ok(())
@@ -340,14 +402,26 @@ macro_rules! define_ml_kem_variant {
                     z: &[u8; SEED_LEN],
                 ) -> (EncapsulationKey, DecapsulationKey) {
                     let mut pair = (EncapsulationKey::zeroed(), DecapsulationKey::zeroed());
+                    keygen_internal_into(d, z, &mut pair.0, &mut pair.1);
+                    pair
+                }
+
+                /// FIPS 203, Algorithm 16. Overwrites both outputs with keys derived
+                /// from the supplied seeds. Use fresh, independent seeds per key.
+                pub fn keygen_internal_into(
+                    d: &[u8; SEED_LEN],
+                    z: &[u8; SEED_LEN],
+                    ek: &mut EncapsulationKey,
+                    dk: &mut DecapsulationKey,
+                ) {
+                    dk.initialized = false;
                     mlkem_keygen_internal_into::<$k, $eta1, EK_LEN, DK_LEN>(
                         d,
                         z,
-                        &mut pair.0.0,
-                        pair.1.bytes.expose_secret_mut(),
+                        &mut ek.0,
+                        dk.bytes.expose_secret_mut(),
                     );
-                    pair.1.initialized = true;
-                    pair
+                    dk.initialized = true;
                 }
 
                 /// `ML-KEM.Encaps_internal(ek, m)` (FIPS 203, Algorithm 17).
@@ -356,13 +430,21 @@ macro_rules! define_ml_kem_variant {
                     m: &[u8; SEED_LEN],
                 ) -> (Ciphertext, SharedSecret) {
                     let mut pair = (Ciphertext::zeroed(), SharedSecret::new([0u8; 32]));
-                    mlkem_encaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
-                        ek.as_bytes(),
-                        m,
-                        &mut pair.0.0,
-                        &mut pair.1,
-                    );
+                    encaps_internal_into(&EncapsulationKeyRef(ek.as_bytes()), m, &mut pair.0.0, &mut pair.1);
                     pair
+                }
+
+                /// FIPS 203, Algorithm 17 with a checked borrowed key and caller-owned outputs.
+                /// For test vectors and protocol implementations only. Never reuse `m`.
+                pub fn encaps_internal_into(
+                    ek: &EncapsulationKeyRef<'_>,
+                    m: &[u8; SEED_LEN],
+                    ct_out: &mut [u8; CT_LEN],
+                    ss_out: &mut SharedSecret,
+                ) {
+                    mlkem_encaps_internal_into::<$k, $eta1, $eta2, $du, $dv, EK_LEN, CT_LEN>(
+                        ek.0, m, ct_out, ss_out,
+                    );
                 }
 
                 /// `ML-KEM.Decaps_internal(dk, c)` (FIPS 203, Algorithm 18).
@@ -468,6 +550,43 @@ mod rng_failure_tests {
         }
     }
 
+    #[cfg(feature = "hazmat")]
+    #[test]
+    fn seeded_in_place_outputs_match_randomized_entry_points() -> Result<()> {
+        macro_rules! check {
+            ($scheme:ident,$p:ident) => {{
+                let mut rng = FailAfterNCalls {
+                    succeed_calls: 3,
+                    calls: 0,
+                };
+                let (ek, dk) = $scheme::keygen(&mut rng)?;
+                let mut public = $p::EncapsulationKey::zeroed();
+                let mut secret = $p::DecapsulationKey::zeroed();
+                $p::hazmat::keygen_internal_into(
+                    &[0xa5; 32],
+                    &[0xa5; 32],
+                    &mut public,
+                    &mut secret,
+                );
+                assert_eq!(ek.as_bytes(), public.as_bytes());
+                assert!(dk.expose_bytes() == secret.expose_bytes());
+                let borrowed = $p::EncapsulationKeyRef::from_bytes(public.as_bytes())?;
+                let (expected, shared) = $scheme::encaps(&ek, &mut rng)?;
+                let mut ct = [0x55; $p::CT_LEN];
+                let mut ss = quantaegis_core::SharedSecret::new([0; 32]);
+                $p::hazmat::encaps_internal_into(&borrowed, &[0xa5; 32], &mut ct, &mut ss);
+                assert_eq!(expected.as_bytes(), &ct);
+                assert!(shared.expose_secret() == ss.expose_secret());
+                $scheme::decaps_ciphertext_into(&secret, &ct, &mut ss)?;
+                assert!(shared.expose_secret() == ss.expose_secret());
+            }};
+        }
+        check!(MlKem512, ml_kem_512);
+        check!(MlKem768, ml_kem_768);
+        check!(MlKem1024, ml_kem_1024);
+        Ok(())
+    }
+
     #[test]
     fn keygen_propagates_rng_failure_on_second_seed_call() {
         let mut rng = FailAfterNCalls {
@@ -494,6 +613,17 @@ mod rng_failure_tests {
             Err(Error::RngFailure)
         ));
         assert_eq!(fail_rng.calls, 1);
+        let borrowed =
+            ml_kem_768::EncapsulationKeyRef::from_bytes(ek.as_bytes()).expect("valid key");
+        let mut ct = ml_kem_768::Ciphertext::from_bytes(&[0x31; ml_kem_768::CT_LEN])
+            .expect("exact ciphertext length");
+        let mut ss = quantaegis_core::SharedSecret::new([0x42; 32]);
+        assert_eq!(
+            borrowed.encaps_into(&mut fail_rng, &mut ct, &mut ss),
+            Err(Error::RngFailure)
+        );
+        assert_eq!(ct.as_bytes(), &[0x31; ml_kem_768::CT_LEN]);
+        assert_eq!(ss.expose_secret(), &[0x42; 32]);
     }
 
     #[test]

@@ -4,8 +4,8 @@
 use quantaegis_core::Zeroize;
 use quantaegis_sha3::{Shake128, Shake256};
 
-use crate::field::sub_mod;
-use crate::packing::{unpack_z, z_poly_len};
+use crate::field::{neg_mod, sub_mod};
+use crate::packing::{unpack_z_into, z_poly_len};
 use crate::params::{GAMMA1_44, N, Q};
 use crate::poly::Poly;
 
@@ -16,23 +16,28 @@ use crate::poly::Poly;
 pub(crate) fn sample_in_ball<const TAU: usize>(c_tilde: &[u8]) -> Poly {
     let mut xof = Shake256::xof_reader_from_chunks(&[c_tilde]);
 
-    let mut sign_bytes = [0u8; 8];
-    xof.squeeze(&mut sign_bytes);
-    let mut signs = u64::from_le_bytes(sign_bytes);
+    let mut buf = [0u8; 8];
+    xof.squeeze(&mut buf);
+    let mut signs = u64::from_le_bytes(buf);
 
+    // Reuse the sign buffer for consecutive candidates from this local XOF.
     let mut c = Poly::zero();
-    let mut buf = [0u8; 1];
+    let mut pos = buf.len();
     for i in (N - TAU)..N {
         let j = loop {
-            xof.squeeze(&mut buf);
-            let candidate = usize::from(buf[0]);
+            if pos == buf.len() {
+                xof.squeeze(&mut buf);
+                pos = 0;
+            }
+            let candidate = usize::from(buf[pos]);
+            pos += 1;
             if candidate <= i {
                 break candidate;
             }
         };
         c.coeffs[i] = c.coeffs[j];
         // sign bit 1 => -1 (Q - 1), sign bit 0 => +1 (1).
-        c.coeffs[j] = if (signs & 1) != 0 { Q - 1 } else { 1 };
+        c.coeffs[j] = if (signs & 1) != 0 { neg_mod(1) } else { 1 };
         signs >>= 1;
     }
     c
@@ -42,11 +47,10 @@ pub(crate) fn sample_in_ball<const TAU: usize>(c_tilde: &[u8]) -> Poly {
 ///
 /// Note byte order specified by FIPS 204 Algorithm 32 (`ExpandA`):
 /// `rho` (32 bytes) || `col_s` (1 byte) || `row_r` (1 byte).
-pub(crate) fn rej_ntt_poly(rho: &[u8; 32], col_s: u8, row_r: u8) -> Poly {
+pub(crate) fn rej_ntt_poly(rho: &[u8; 32], col_s: u8, row_r: u8, out: &mut [u32; N]) {
     let suffix = [col_s, row_r];
     let mut xof = Shake128::xof_reader_from_chunks(&[rho, &suffix]);
 
-    let mut poly = Poly::zero();
     let mut block = [0u8; 168]; // One SHAKE128 rate block at a time for efficiency
     let mut j = 0usize;
     while j < N {
@@ -56,7 +60,7 @@ pub(crate) fn rej_ntt_poly(rho: &[u8; 32], col_s: u8, row_r: u8) -> Poly {
                 | (u32::from(chunk[1]) << 8)
                 | (u32::from(chunk[2] & 0x7F) << 16);
             if z < Q {
-                poly.coeffs[j] = z;
+                out[j] = z;
                 j += 1;
                 if j == N {
                     break;
@@ -64,7 +68,6 @@ pub(crate) fn rej_ntt_poly(rho: &[u8; 32], col_s: u8, row_r: u8) -> Poly {
             }
         }
     }
-    poly
 }
 
 /// FIPS 204 Algorithm 15 `CoeffFromHalfByte(b)` for `eta = 2` (division-free).
@@ -89,11 +92,10 @@ const fn coeff_from_half_byte_eta4(b: u32) -> Option<u32> {
 }
 
 /// FIPS 204 Algorithm 31 / 33: `RejBoundedPoly(rho_prime || IntegerToBytes(nonce, 2))`.
-pub(crate) fn rej_bounded_poly<const ETA: u32>(rho_prime: &[u8; 64], nonce: u16) -> Poly {
+pub(crate) fn rej_bounded_poly<const ETA: u32>(rho_prime: &[u8; 64], nonce: u16, poly: &mut Poly) {
     let nonce_bytes = nonce.to_le_bytes();
     let mut xof = Shake256::xof_reader_from_chunks(&[rho_prime, &nonce_bytes]);
 
-    let mut poly = Poly::zero();
     let mut block = [0u8; 136]; // One SHAKE256 rate block
     let mut j = 0usize;
     while j < N {
@@ -128,18 +130,22 @@ pub(crate) fn rej_bounded_poly<const ETA: u32>(rho_prime: &[u8; 64], nonce: u16)
         }
     }
     block.zeroize();
-    poly
 }
 
 /// FIPS 204 Algorithm 34: One polynomial of `ExpandMask(rho_pp, nonce)`.
 pub(crate) fn expand_mask_poly<const GAMMA1: u32>(rho_pp: &[u8; 64], nonce: u16) -> Poly {
     let nonce_bytes = nonce.to_le_bytes();
 
-    let mut buf = [0u8; 640]; // max(576, 640)
-    let len = z_poly_len::<GAMMA1>();
-    debug_assert!(len <= buf.len());
-    Shake256::xof_chunks(&[rho_pp, &nonce_bytes], &mut buf[..len]);
-    let poly = unpack_z::<GAMMA1>(&buf[..len]);
+    // Decode 32 coefficients per squeeze. Both encodings end on byte
+    // boundaries, so the same XOF reader can continue across chunks.
+    let mut reader = Shake256::xof_reader_from_chunks(&[rho_pp, &nonce_bytes]);
+    let mut poly = Poly::zero();
+    let mut buf = [0u8; 80];
+    let len = z_poly_len::<GAMMA1>() / 8;
+    for dst in poly.coeffs.as_chunks_mut::<32>().0 {
+        reader.squeeze(&mut buf[..len]);
+        unpack_z_into::<GAMMA1>(&buf[..len], dst);
+    }
     buf.zeroize();
     poly
 }
@@ -152,6 +158,22 @@ const _GAMMA1_CHECK: u32 = GAMMA1_44;
 mod tests {
     use super::*;
     use crate::field::abs_centered;
+
+    #[test]
+    fn split_mask_matches_full_xof() {
+        fn check<const GAMMA1: u32>() {
+            let seed = [0x91; 64];
+            let mut bytes = [0; 640];
+            let buf = &mut bytes[..z_poly_len::<GAMMA1>()];
+            for nonce in [0u16, 1, 256, u16::MAX] {
+                Shake256::xof_chunks(&[&seed, &nonce.to_le_bytes()], buf);
+                let expected = crate::packing::unpack_z::<GAMMA1>(buf);
+                assert_eq!(expand_mask_poly::<GAMMA1>(&seed, nonce), expected);
+            }
+        }
+        check::<GAMMA1_44>();
+        check::<{ crate::params::GAMMA1_65_87 }>();
+    }
 
     #[test]
     fn sample_in_ball_exact_weight_and_values() {
@@ -181,12 +203,44 @@ mod tests {
     }
 
     #[test]
+    fn samples_overwrite_the_entire_destination() {
+        let mut poly = Poly {
+            coeffs: [u32::MAX; N],
+        };
+        let mut other = Poly::zero();
+        let seed = [0x34; 64];
+        for nonce in [0, 1, 256, u16::MAX] {
+            rej_bounded_poly::<2>(&seed, nonce, &mut poly);
+            rej_bounded_poly::<2>(&seed, nonce, &mut other);
+            assert_eq!(poly, other);
+            assert!(poly.coeffs.iter().all(|&c| abs_centered(c) <= 2));
+            poly.coeffs.fill(u32::MAX);
+            rej_bounded_poly::<4>(&seed, nonce, &mut poly);
+            rej_bounded_poly::<4>(&seed, nonce, &mut other);
+            assert_eq!(poly, other);
+            assert!(poly.coeffs.iter().all(|&c| abs_centered(c) <= 4));
+            let [col, row] = nonce.to_le_bytes();
+            poly.coeffs.fill(u32::MAX);
+            rej_ntt_poly(&[0x38; 32], col, row, &mut poly.coeffs);
+            rej_ntt_poly(&[0x38; 32], col, row, &mut other.coeffs);
+            assert_eq!(poly, other);
+            assert!(poly.coeffs.iter().all(|&c| c < Q));
+            poly.coeffs.fill(u32::MAX);
+        }
+        for b in 0..16 {
+            assert_eq!(coeff_from_half_byte_eta4(b), (b < 9).then(|| sub_mod(4, b)));
+        }
+    }
+
+    #[test]
     fn rej_bounded_poly_respects_eta_bounds() {
         let rho_p = [0x11u8; 64];
-        let p2 = rej_bounded_poly::<2>(&rho_p, 0);
+        let mut p2 = Poly::zero();
+        rej_bounded_poly::<2>(&rho_p, 0, &mut p2);
         assert!(p2.coeffs.iter().all(|&c| abs_centered(c) <= 2));
 
-        let p4 = rej_bounded_poly::<4>(&rho_p, 1);
+        let mut p4 = Poly::zero();
+        rej_bounded_poly::<4>(&rho_p, 1, &mut p4);
         assert!(p4.coeffs.iter().all(|&c| abs_centered(c) <= 4));
     }
 }

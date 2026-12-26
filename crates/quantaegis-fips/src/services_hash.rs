@@ -14,6 +14,32 @@ use crate::{FipsModule, ServiceIndicator};
 /// Bounded stack staging buffer length (bytes) for zero-allocation streaming SHAKE XOF output.
 const SHAKE_STREAM_CHUNK_LEN: usize = 1024;
 
+// Preserve the callback boundaries for long outputs.
+fn stream_xof(len: usize, squeeze: impl FnMut(&mut [u8]), write: impl FnMut(&[u8])) {
+    match len {
+        0 => {}
+        1..=128 => stream_chunks::<128>(len, squeeze, write),
+        _ => stream_chunks::<SHAKE_STREAM_CHUNK_LEN>(len, squeeze, write),
+    }
+}
+
+// A separate frame keeps the larger temporary off the short-output path.
+#[inline(never)]
+fn stream_chunks<const N: usize>(
+    mut remaining: usize,
+    mut squeeze: impl FnMut(&mut [u8]),
+    mut write: impl FnMut(&[u8]),
+) {
+    let mut chunk = SecretBytes::new([0; N]);
+    while remaining > 0 {
+        let take = remaining.min(N);
+        let bytes = &mut chunk.expose_secret_mut()[..take];
+        squeeze(bytes);
+        write(bytes);
+        remaining -= take;
+    }
+}
+
 impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
     /// Approved **FIPS 180-4 `SHA-256`** hashing service.
     ///
@@ -73,26 +99,16 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         &mut self,
         msg: &[u8],
         out_len: usize,
-        mut write_chunk: F,
+        write_chunk: F,
     ) -> Result<ServiceIndicator>
     where
         F: FnMut(&[u8]),
     {
         self.enter_approved_service()?;
-        let mut xof = Shake128::new();
-        xof.update(msg);
-        let mut reader = xof.finalize_xof();
+        let mut reader = Shake128::xof_reader_from_chunks(&[msg]);
         self.require_operational()?;
 
-        let mut chunk = SecretBytes::new([0u8; SHAKE_STREAM_CHUNK_LEN]);
-        let mut remaining = out_len;
-        while remaining > 0 {
-            let take = remaining.min(SHAKE_STREAM_CHUNK_LEN);
-            let slice = &mut chunk.expose_secret_mut()[..take];
-            reader.squeeze(slice);
-            write_chunk(slice);
-            remaining -= take;
-        }
+        stream_xof(out_len, |dst| reader.squeeze(dst), write_chunk);
         Ok(ServiceIndicator::Approved {
             standard: "FIPS 202",
         })
@@ -116,26 +132,16 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         &mut self,
         msg: &[u8],
         out_len: usize,
-        mut write_chunk: F,
+        write_chunk: F,
     ) -> Result<ServiceIndicator>
     where
         F: FnMut(&[u8]),
     {
         self.enter_approved_service()?;
-        let mut xof = Shake256::new();
-        xof.update(msg);
-        let mut reader = xof.finalize_xof();
+        let mut reader = Shake256::xof_reader_from_chunks(&[msg]);
         self.require_operational()?;
 
-        let mut chunk = SecretBytes::new([0u8; SHAKE_STREAM_CHUNK_LEN]);
-        let mut remaining = out_len;
-        while remaining > 0 {
-            let take = remaining.min(SHAKE_STREAM_CHUNK_LEN);
-            let slice = &mut chunk.expose_secret_mut()[..take];
-            reader.squeeze(slice);
-            write_chunk(slice);
-            remaining -= take;
-        }
+        stream_xof(out_len, |dst| reader.squeeze(dst), write_chunk);
         Ok(ServiceIndicator::Approved {
             standard: "FIPS 202",
         })

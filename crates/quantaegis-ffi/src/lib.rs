@@ -42,7 +42,9 @@ use core::panic::AssertUnwindSafe;
 use core::slice;
 use core::sync::atomic::{Ordering, compiler_fence};
 
-use quantaegis_core::{CryptoRng, Error, Kem, Result, SecretBytes, Signature, Zeroize};
+use quantaegis_core::{
+    CryptoRng, Error, Kem, Result, SecretBytes, SharedSecret, Signature, Zeroize,
+};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
@@ -140,7 +142,9 @@ const MAX_SLICE_LEN: usize = isize::MAX as usize;
 /// buffer exists. Range ends saturate instead of wrapping around the address space.
 fn overlaps(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
     let (a0, b0) = (a.addr(), b.addr());
-    a_len != 0 && b_len != 0 && a0 < b0.saturating_add(b_len) && b0 < a0.saturating_add(a_len)
+    // A nonempty intersection starts strictly before its end. This also
+    // excludes empty ranges and ranges touching at just one endpoint.
+    a0.max(b0) < a0.saturating_add(a_len).min(b0.saturating_add(b_len))
 }
 
 /// Returns [`PqcStatus::BufferOverlap`] if any output overlaps an input or another output.
@@ -190,6 +194,7 @@ fn check_buffer(
 ///
 /// Returns `NullPointer` for a null `ptr` and `InvalidLength` unless `len == N`.
 fn check_exact<const N: usize>(ptr: *const u8, len: usize) -> core::result::Result<(), PqcStatus> {
+    const { assert!(N <= MAX_SLICE_LEN) };
     if ptr.is_null() {
         return Err(PqcStatus::NullPointer);
     }
@@ -219,8 +224,7 @@ unsafe fn input_slice<'a>(
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-/// Converts a raw C `uint8_t*` + length into a write-only slice after [`check_buffer`]
-/// succeeds (`NULL` with `len == 0` yields an empty slice when `allow_empty_null` is set).
+/// Converts a required C output buffer into a write-only slice after [`check_buffer`].
 ///
 /// # Safety
 /// A non-null `ptr` must be valid for writes of `len` bytes for `'a`, and no other reference to
@@ -228,12 +232,8 @@ unsafe fn input_slice<'a>(
 unsafe fn output_slice<'a>(
     ptr: *mut u8,
     len: usize,
-    allow_empty_null: bool,
 ) -> core::result::Result<&'a mut [MaybeUninit<u8>], PqcStatus> {
-    check_buffer(ptr.cast_const(), len, allow_empty_null)?;
-    if ptr.is_null() {
-        return Ok(&mut []);
-    }
+    check_buffer(ptr.cast_const(), len, false)?;
     // SAFETY: `ptr` is non-null and `len <= isize::MAX`; the caller guarantees `ptr` is valid for
     // writes of `len` bytes for `'a` and not aliased by any other buffer.
     Ok(unsafe { slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len) })
@@ -302,10 +302,19 @@ fn stage_signature<const N: usize>(
 }
 
 /// Squeezes a SHAKE reader in bounded chunks without allocating for caller storage.
-fn squeeze_output(out: &mut [MaybeUninit<u8>], mut squeeze: impl FnMut(&mut [u8])) {
-    const CHUNK_LEN: usize = 1024;
-    let mut staging = SecretBytes::new([0; CHUNK_LEN]);
-    for dst in out.chunks_mut(CHUNK_LEN) {
+fn squeeze_output(out: &mut [MaybeUninit<u8>], squeeze: impl FnMut(&mut [u8])) {
+    match out.len() {
+        0 => {}
+        1..=128 => squeeze_chunks::<128>(out, squeeze),
+        _ => squeeze_chunks::<1024>(out, squeeze),
+    }
+}
+
+// Keep the large staging buffer off the short-output call path.
+#[inline(never)]
+fn squeeze_chunks<const N: usize>(out: &mut [MaybeUninit<u8>], mut squeeze: impl FnMut(&mut [u8])) {
+    let mut staging = SecretBytes::new([0; N]);
+    for dst in out.chunks_mut(N) {
         let bytes = &mut staging.expose_secret_mut()[..dst.len()];
         squeeze(bytes);
         copy_output(dst, bytes);
@@ -357,9 +366,27 @@ pub unsafe extern "C" fn quantaegis_zeroize(ptr: *mut u8, len: usize) {
         return;
     }
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        for offset in 0..len {
-            // SAFETY: The caller guarantees `ptr` is valid for writes of `len` bytes.
-            unsafe { ptr.add(offset).write_volatile(0) };
+        // Reach natural alignment without reading potentially uninitialized bytes.
+        const WIDTH: usize = size_of::<u64>();
+        let prefix = ptr.align_offset(align_of::<u64>()).min(len);
+        for i in 0..prefix {
+            // SAFETY: Each byte lies in the caller's writable range.
+            unsafe { ptr.add(i).write_volatile(0) };
+        }
+        let end = len - (len - prefix) % WIDTH;
+        let mut i = prefix;
+        while i < end {
+            // SAFETY: The prefix establishes alignment. Each whole word is in
+            // bounds, and all written bits are zero regardless of endianness.
+            #[allow(clippy::cast_ptr_alignment)] // align_offset above guarantees this for i < end.
+            unsafe {
+                ptr.add(i).cast::<u64>().write_volatile(0);
+            }
+            i += WIDTH;
+        }
+        for i in end..len {
+            // SAFETY: These remaining bytes are in the same writable span.
+            unsafe { ptr.add(i).write_volatile(0) };
         }
         compiler_fence(Ordering::SeqCst);
     }));
@@ -439,15 +466,17 @@ pub unsafe extern "C" fn quantaegis_shake128(
     out_len: usize,
 ) -> c_int {
     ffi_guard(|| {
-        check_buffer(out.cast_const(), out_len, true)?;
+        if out_len == 0 {
+            // An empty output may be null. Keep the input checks without absorbing it.
+            return check_buffer(input, input_len, true);
+        }
+        check_buffer(out.cast_const(), out_len, false)?;
         let mut reader = {
             let data = unsafe { input_slice(input, input_len, true)? };
-            let mut hasher = Shake128::new();
-            hasher.update(data);
-            hasher.finalize_xof()
+            Shake128::xof_reader_from_chunks(&[data])
         };
         // The input reference is dead here, so the output may cover the same bytes.
-        let dst = unsafe { output_slice(out, out_len, true)? };
+        let dst = unsafe { output_slice(out, out_len)? };
         squeeze_output(dst, |bytes| reader.squeeze(bytes));
         Ok(())
     })
@@ -468,15 +497,17 @@ pub unsafe extern "C" fn quantaegis_shake256(
     out_len: usize,
 ) -> c_int {
     ffi_guard(|| {
-        check_buffer(out.cast_const(), out_len, true)?;
+        if out_len == 0 {
+            // An empty output may be null. Keep the input checks without absorbing it.
+            return check_buffer(input, input_len, true);
+        }
+        check_buffer(out.cast_const(), out_len, false)?;
         let mut reader = {
             let data = unsafe { input_slice(input, input_len, true)? };
-            let mut hasher = Shake256::new();
-            hasher.update(data);
-            hasher.finalize_xof()
+            Shake256::xof_reader_from_chunks(&[data])
         };
         // The input reference is dead here, so the output may cover the same bytes.
-        let dst = unsafe { output_slice(out, out_len, true)? };
+        let dst = unsafe { output_slice(out, out_len)? };
         squeeze_output(dst, |bytes| reader.squeeze(bytes));
         Ok(())
     })
@@ -511,7 +542,9 @@ macro_rules! export_ml_kem_ffi {
                 let ek_dst = unsafe { exact_output::<{ $mod_path::EK_LEN }>(ek_out, ek_len)? };
                 let dk_dst = unsafe { exact_output::<{ $mod_path::DK_LEN }>(dk_out, dk_len)? };
                 let mut rng = OsRng;
-                let (ek, dk) = $kem_type::keygen(&mut rng).map_err(PqcStatus::from)?;
+                let mut ek = $mod_path::EncapsulationKey::zeroed();
+                let mut dk = $mod_path::DecapsulationKey::zeroed();
+                $kem_type::keygen_into(&mut rng, &mut ek, &mut dk).map_err(PqcStatus::from)?;
                 copy_output(ek_dst, ek.as_bytes());
                 copy_output(dk_dst, dk.expose_bytes());
                 Ok(())
@@ -542,7 +575,9 @@ macro_rules! export_ml_kem_ffi {
                 let z_arr = unsafe { exact_input::<32>(z, z_len)? };
                 let ek_dst = unsafe { exact_output::<{ $mod_path::EK_LEN }>(ek_out, ek_len)? };
                 let dk_dst = unsafe { exact_output::<{ $mod_path::DK_LEN }>(dk_out, dk_len)? };
-                let (ek, dk) = $mod_path::hazmat::keygen_internal(d_arr, z_arr);
+                let mut ek = $mod_path::EncapsulationKey::zeroed();
+                let mut dk = $mod_path::DecapsulationKey::zeroed();
+                $mod_path::hazmat::keygen_internal_into(d_arr, z_arr, &mut ek, &mut dk);
                 copy_output(ek_dst, ek.as_bytes());
                 copy_output(dk_dst, dk.expose_bytes());
                 Ok(())
@@ -568,10 +603,14 @@ macro_rules! export_ml_kem_ffi {
                 let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
                 let ct_dst = unsafe { exact_output::<{ $mod_path::CT_LEN }>(ct_out, ct_len)? };
                 let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
-                let parsed_ek =
-                    $mod_path::EncapsulationKey::from_bytes(ek_bytes).map_err(PqcStatus::from)?;
+                let parsed_ek = $mod_path::EncapsulationKeyRef::from_bytes(ek_bytes)
+                    .map_err(PqcStatus::from)?;
                 let mut rng = OsRng;
-                let (ct, ss) = $kem_type::encaps(&parsed_ek, &mut rng).map_err(PqcStatus::from)?;
+                let mut ct = $mod_path::Ciphertext::zeroed();
+                let mut ss = SharedSecret::new([0; 32]);
+                parsed_ek
+                    .encaps_into(&mut rng, &mut ct, &mut ss)
+                    .map_err(PqcStatus::from)?;
                 copy_output(ct_dst, ct.as_bytes());
                 copy_output(ss_dst, ss.expose_secret());
                 Ok(())
@@ -602,10 +641,12 @@ macro_rules! export_ml_kem_ffi {
                 let m_arr = unsafe { exact_input::<32>(m, m_len)? };
                 let ct_dst = unsafe { exact_output::<{ $mod_path::CT_LEN }>(ct_out, ct_len)? };
                 let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
-                let parsed_ek =
-                    $mod_path::EncapsulationKey::from_bytes(ek_bytes).map_err(PqcStatus::from)?;
-                let (ct, ss) = $mod_path::hazmat::encaps_internal(&parsed_ek, m_arr);
-                copy_output(ct_dst, ct.as_bytes());
+                let parsed_ek = $mod_path::EncapsulationKeyRef::from_bytes(ek_bytes)
+                    .map_err(PqcStatus::from)?;
+                let mut ct = [0u8; $mod_path::CT_LEN];
+                let mut ss = SharedSecret::new([0; 32]);
+                $mod_path::hazmat::encaps_internal_into(&parsed_ek, m_arr, &mut ct, &mut ss);
+                copy_output(ct_dst, &ct);
                 copy_output(ss_dst, ss.expose_secret());
                 Ok(())
             })
@@ -630,11 +671,9 @@ macro_rules! export_ml_kem_ffi {
                 let dk_bytes = unsafe { input_slice(dk, dk_len, false)? };
                 let ct_bytes = unsafe { input_slice(ct, ct_len, false)? };
                 let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
-                let parsed_dk =
-                    $mod_path::DecapsulationKey::from_bytes(dk_bytes).map_err(PqcStatus::from)?;
-                let parsed_ct =
-                    $mod_path::Ciphertext::from_bytes(ct_bytes).map_err(PqcStatus::from)?;
-                let ss = $kem_type::decaps(&parsed_dk, &parsed_ct).map_err(PqcStatus::from)?;
+                let mut ss = SecretBytes::new([0; 32]);
+                $kem_type::decaps_bytes_into(dk_bytes, ct_bytes, &mut ss)
+                    .map_err(PqcStatus::from)?;
                 copy_output(ss_dst, ss.expose_secret());
                 Ok(())
             })
@@ -648,8 +687,7 @@ macro_rules! export_ml_kem_ffi {
         pub unsafe extern "C" fn $fn_validate_ek(ek: *const u8, ek_len: usize) -> c_int {
             ffi_guard(|| {
                 let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
-                let _ =
-                    $mod_path::EncapsulationKey::from_bytes(ek_bytes).map_err(PqcStatus::from)?;
+                $mod_path::EncapsulationKey::validate_bytes(ek_bytes).map_err(PqcStatus::from)?;
                 Ok(())
             })
         }
@@ -662,8 +700,7 @@ macro_rules! export_ml_kem_ffi {
         pub unsafe extern "C" fn $fn_validate_dk(dk: *const u8, dk_len: usize) -> c_int {
             ffi_guard(|| {
                 let dk_bytes = unsafe { input_slice(dk, dk_len, false)? };
-                let _ =
-                    $mod_path::DecapsulationKey::from_bytes(dk_bytes).map_err(PqcStatus::from)?;
+                $mod_path::DecapsulationKey::validate_bytes(dk_bytes).map_err(PqcStatus::from)?;
                 Ok(())
             })
         }
@@ -833,8 +870,7 @@ pub unsafe extern "C" fn quantaegis_xwing_decaps(
         let ct_bytes = unsafe { input_slice(ct, ct_len, false)? };
         let ss_dst = unsafe { exact_output::<32>(ss_out, ss_len)? };
         let parsed_dk = xwing::DecapsulationKey::from_bytes(dk_bytes).map_err(PqcStatus::from)?;
-        let parsed_ct = xwing::Ciphertext::from_bytes(ct_bytes).map_err(PqcStatus::from)?;
-        let ss = XWing::decaps(&parsed_dk, &parsed_ct).map_err(PqcStatus::from)?;
+        let ss = XWing::decaps_bytes(&parsed_dk, ct_bytes).map_err(PqcStatus::from)?;
         copy_output(ss_dst, ss.expose_secret());
         Ok(())
     })
@@ -848,7 +884,7 @@ pub unsafe extern "C" fn quantaegis_xwing_decaps(
 pub unsafe extern "C" fn quantaegis_xwing_validate_ek(ek: *const u8, ek_len: usize) -> c_int {
     ffi_guard(|| {
         let ek_bytes = unsafe { input_slice(ek, ek_len, false)? };
-        let _ = xwing::EncapsulationKey::from_bytes(ek_bytes).map_err(PqcStatus::from)?;
+        xwing::EncapsulationKey::validate_bytes(ek_bytes).map_err(PqcStatus::from)?;
         Ok(())
     })
 }
@@ -879,7 +915,9 @@ macro_rules! define_ml_dsa_ffi {
                 let pk_dst = unsafe { exact_output::<{ $mod_name::PK_LEN }>(pk_out, pk_len)? };
                 let sk_dst = unsafe { exact_output::<{ $mod_name::SK_LEN }>(sk_out, sk_len)? };
                 let mut rng = OsRng;
-                let (vk, sk) = $scheme::keygen(&mut rng).map_err(PqcStatus::from)?;
+                let mut vk = $mod_name::VerifyingKey::zeroed();
+                let mut sk = $mod_name::SigningKey::zeroed();
+                $scheme::keygen_into(&mut rng, &mut vk, &mut sk).map_err(PqcStatus::from)?;
                 copy_output(pk_dst, vk.as_bytes());
                 copy_output(sk_dst, sk.expose_bytes());
                 Ok(())
@@ -904,7 +942,9 @@ macro_rules! define_ml_dsa_ffi {
                 let seed_arr = unsafe { exact_input::<{ $mod_name::SEED_LEN }>(seed, seed_len)? };
                 let pk_dst = unsafe { exact_output::<{ $mod_name::PK_LEN }>(pk_out, pk_len)? };
                 let sk_dst = unsafe { exact_output::<{ $mod_name::SK_LEN }>(sk_out, sk_len)? };
-                let (vk, sk) = $scheme::from_seed(seed_arr);
+                let mut vk = $mod_name::VerifyingKey::zeroed();
+                let mut sk = $mod_name::SigningKey::zeroed();
+                $scheme::from_seed_into(seed_arr, &mut vk, &mut sk);
                 copy_output(pk_dst, vk.as_bytes());
                 copy_output(sk_dst, sk.expose_bytes());
                 Ok(())
@@ -939,9 +979,12 @@ macro_rules! define_ml_dsa_ffi {
                 let parsed_sk =
                     $mod_name::SigningKey::from_bytes(sk_bytes).map_err(PqcStatus::from)?;
                 let mut rng = OsRng;
-                let sig = $scheme::sign(&parsed_sk, msg_bytes, ctx_bytes, &mut rng)
+                // The C output may be uninitialized. Publish only a completed signature.
+                let mut sig = [0u8; $mod_name::SIG_LEN];
+                parsed_sk
+                    .sign_into(msg_bytes, ctx_bytes, &mut rng, &mut sig)
                     .map_err(PqcStatus::from)?;
-                copy_output(sig_dst, sig.as_bytes());
+                copy_output(sig_dst, &sig);
                 Ok(())
             })
         }
@@ -973,9 +1016,12 @@ macro_rules! define_ml_dsa_ffi {
                 let sig_dst = unsafe { exact_output::<{ $mod_name::SIG_LEN }>(sig_out, sig_len)? };
                 let parsed_sk =
                     $mod_name::SigningKey::from_bytes(sk_bytes).map_err(PqcStatus::from)?;
-                let sig = $scheme::sign_deterministic(&parsed_sk, msg_bytes, ctx_bytes)
+                // The C output may be uninitialized. Publish only a completed signature.
+                let mut sig = [0u8; $mod_name::SIG_LEN];
+                parsed_sk
+                    .sign_deterministic_into(msg_bytes, ctx_bytes, &mut sig)
                     .map_err(PqcStatus::from)?;
-                copy_output(sig_dst, sig.as_bytes());
+                copy_output(sig_dst, &sig);
                 Ok(())
             })
         }
@@ -1003,9 +1049,8 @@ macro_rules! define_ml_dsa_ffi {
                 let sig_bytes = unsafe { input_slice(sig, sig_len, false)? };
                 let parsed_vk =
                     $mod_name::VerifyingKey::from_bytes(pk_bytes).map_err(PqcStatus::from)?;
-                let parsed_sig =
-                    $mod_name::Signature::from_bytes(sig_bytes).map_err(PqcStatus::from)?;
-                $scheme::verify(&parsed_vk, msg_bytes, ctx_bytes, &parsed_sig)
+                parsed_vk
+                    .verify_bytes(msg_bytes, ctx_bytes, sig_bytes)
                     .map_err(PqcStatus::from)?;
                 Ok(())
             })
@@ -1181,11 +1226,7 @@ pub unsafe extern "C" fn quantaegis_mldsa65_ed25519_verify(
         let msg_bytes = unsafe { input_slice(msg, msg_len, true)? };
         let ctx_bytes = unsafe { input_slice(ctx, ctx_len, true)? };
         let sig_bytes = unsafe { input_slice(sig, sig_len, false)? };
-        let parsed_vk =
-            mldsa65_ed25519::VerifyingKey::from_bytes(pk_bytes).map_err(PqcStatus::from)?;
-        let parsed_sig =
-            mldsa65_ed25519::Signature::from_bytes(sig_bytes).map_err(PqcStatus::from)?;
-        MlDsa65Ed25519::verify(&parsed_vk, msg_bytes, ctx_bytes, &parsed_sig)
+        mldsa65_ed25519::VerifyingKey::verify_encoded(pk_bytes, msg_bytes, ctx_bytes, sig_bytes)
             .map_err(PqcStatus::from)?;
         Ok(())
     })
@@ -1398,14 +1439,22 @@ mod tests {
             }
         }
 
+        fn check_xof<const N: usize>(msg: &[u8]) {
+            let mut expected = [0; N];
+            Shake128::xof(msg, &mut expected);
+            check(quantaegis_shake128, msg, expected);
+            Shake256::xof(msg, &mut expected);
+            check(quantaegis_shake256, msg, expected);
+        }
         let msg = b"write-only output";
         check(quantaegis_sha3_256, msg, Sha3_256::digest(msg));
         check(quantaegis_sha3_512, msg, Sha3_512::digest(msg));
-        let mut expected = [0; 2051]; // Multiple staging chunks, including a partial final chunk.
-        Shake128::xof(msg, &mut expected);
-        check(quantaegis_shake128, msg, expected);
-        Shake256::xof(msg, &mut expected);
-        check(quantaegis_shake256, msg, expected);
+        check_xof::<0>(msg);
+        check_xof::<1>(msg);
+        check_xof::<128>(msg);
+        check_xof::<129>(msg);
+        check_xof::<1024>(msg);
+        check_xof::<2051>(msg);
     }
 
     #[test]
@@ -1683,6 +1732,35 @@ mod tests {
         // Range ends saturate at the top of the address space instead of wrapping around.
         assert!(overlaps(at(usize::MAX - 4), 10, at(usize::MAX - 2), 10));
         assert!(!overlaps(at(usize::MAX - 4), usize::MAX, at(0), 16));
+    }
+
+    #[test]
+    fn overlaps_matches_half_open_ranges() {
+        // Synthetic addresses only. Compare with the original two inequalities
+        // at both ends of the address space, without dereferencing a pointer.
+        let addresses = [
+            0,
+            1,
+            2,
+            15,
+            16,
+            17,
+            usize::MAX - 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let lengths = [0, 1, 2, 15, 16, 17, MAX_SLICE_LEN, usize::MAX];
+        for a in addresses {
+            for b in addresses {
+                for n in lengths {
+                    for m in lengths {
+                        let expected =
+                            n != 0 && m != 0 && a < b.saturating_add(m) && b < a.saturating_add(n);
+                        assert_eq!(overlaps(at(a), n, at(b), m), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2045,6 +2123,20 @@ mod tests {
     }
 
     #[test]
+    fn ffi_zeroize_clears_only_the_requested_unaligned_span() {
+        for start in 1..=16 {
+            for len in 0..=129 {
+                let mut bytes = [0xa5; 146];
+                // SAFETY: Even the largest subrange ends before the last sentinel.
+                unsafe { quantaegis_zeroize(bytes.as_mut_ptr().add(start), len) };
+                assert!(bytes[..start].iter().all(|&b| b == 0xa5));
+                assert!(bytes[start..start + len].iter().all(|&b| b == 0));
+                assert!(bytes[start + len..].iter().all(|&b| b == 0xa5));
+            }
+        }
+    }
+
+    #[test]
     fn ffi_zeroize_null_and_zero_len_are_safe_noops() {
         let mut sentinel = [0xA5u8; 32];
         // SAFETY: NULL pointers and zero lengths are explicitly safe no-ops per contract.
@@ -2054,6 +2146,81 @@ mod tests {
             quantaegis_zeroize(sentinel.as_mut_ptr(), 0);
         }
         assert_eq!(sentinel, [0xA5u8; 32]);
+    }
+
+    #[test]
+    fn ffi_empty_shake_output_still_validates_input() {
+        type Xof = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> c_int;
+        for hash in [quantaegis_shake128 as Xof, quantaegis_shake256] {
+            let mut bytes = [0xa5; 32];
+            let p = bytes.as_mut_ptr();
+            // SAFETY: The array is initialized. Null and oversized inputs must
+            // be rejected before any slice creation. No output bytes are used.
+            unsafe {
+                assert_eq!(hash(ptr::null(), 0, ptr::null_mut(), 0), 0);
+                assert_eq!(hash(p, 32, ptr::null_mut(), 0), 0);
+                assert_eq!(hash(p, 32, p, 0), 0);
+                assert_eq!(hash(ptr::null(), 1, p, 0), PqcStatus::NullPointer as c_int);
+                assert_eq!(
+                    hash(p, MAX_SLICE_LEN + 1, p, 0),
+                    PqcStatus::InvalidLength as c_int
+                );
+                assert_eq!(
+                    hash(ptr::null(), usize::MAX, p, 0),
+                    PqcStatus::NullPointer as c_int
+                );
+                // Output errors still take precedence for nonempty requests.
+                assert_eq!(
+                    hash(ptr::null(), 1, p, usize::MAX),
+                    PqcStatus::InvalidLength as c_int
+                );
+                assert_eq!(
+                    hash(p, usize::MAX, ptr::null_mut(), 1),
+                    PqcStatus::NullPointer as c_int
+                );
+            }
+            assert_eq!(bytes, [0xa5; 32]);
+        }
+    }
+
+    #[test]
+    fn ffi_status_and_version_match_the_c_contract() {
+        assert_eq!(quantaegis_abi_version(), 1);
+        // SAFETY: The version is a NUL-terminated static string.
+        let version = unsafe { core::ffi::CStr::from_ptr(quantaegis_version_string()) };
+        assert_eq!(version.to_bytes(), env!("CARGO_PKG_VERSION").as_bytes());
+        for (error, code) in [
+            (
+                Error::InvalidLength {
+                    expected: 1,
+                    actual: 2,
+                },
+                -2,
+            ),
+            (
+                Error::ContextTooLong {
+                    max: 255,
+                    actual: 256,
+                },
+                -2,
+            ),
+            (Error::InvalidEncapsulationKey, -3),
+            (Error::InvalidDecapsulationKey, -4),
+            (Error::InvalidCiphertext, -5),
+            (Error::RngFailure, -6),
+            (Error::InvalidVerifyingKey, -7),
+            (Error::InvalidSigningKey, -8),
+            (Error::InvalidSignature, -9),
+            (Error::UnsupportedAlgorithm, -99),
+        ] {
+            assert_eq!(PqcStatus::from(error) as c_int, code);
+        }
+        assert_eq!(
+            check_exact::<32>(ptr::null(), 0),
+            Err(PqcStatus::NullPointer)
+        );
+        assert_eq!(check_exact::<32>(at(1), 31), Err(PqcStatus::InvalidLength));
+        assert_eq!(check_exact::<32>(at(1), 32), Ok(()));
     }
 
     #[test]

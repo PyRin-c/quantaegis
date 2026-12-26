@@ -108,7 +108,7 @@ pub enum KemKeyUsage {
 
 impl KemKeyUsage {
     #[inline]
-    const fn to_key_usage(self) -> KeyUsage {
+    pub(crate) const fn to_key_usage(self) -> KeyUsage {
         match self {
             Self::Static => KeyUsage::MlKemStatic,
             Self::Ephemeral => KeyUsage::MlKemEphemeral,
@@ -147,7 +147,8 @@ fn commit_kem_encaps_output<I: IntegrityVerifier, P: ParentRbgSource>(
     module: &mut FipsModule<I, P>,
     ct_bytes: &[u8],
     ss: &mut SharedSecret,
-    ct_out: &mut [u8],
+    ct_len: usize,
+    commit_ct: impl FnOnce(&[u8]),
     ss_out: &mut [u8; 32],
 ) -> Result<()> {
     #[cfg(test)]
@@ -159,14 +160,14 @@ fn commit_kem_encaps_output<I: IntegrityVerifier, P: ParentRbgSource>(
         ss.zeroize();
         return Err(e);
     }
-    if ct_out.len() != ct_bytes.len() {
+    if ct_len != ct_bytes.len() {
         ss.zeroize();
         return Err(Error::InvalidLength {
             expected: ct_bytes.len(),
-            actual: ct_out.len(),
+            actual: ct_len,
         });
     }
-    ct_out.copy_from_slice(ct_bytes);
+    commit_ct(ct_bytes);
     ss_out.copy_from_slice(ss.expose_secret());
     ss.zeroize();
     Ok(())
@@ -183,21 +184,28 @@ fn decaps_stored_key_into(
     ct_bytes: &[u8],
     ss_out: &mut SharedSecret,
 ) -> core::result::Result<(), DecapsError> {
+    // Keep the length check inside the ephemeral consumption closure.
+    fn ciphertext<const N: usize>(bytes: &[u8]) -> core::result::Result<&[u8; N], DecapsError> {
+        bytes.try_into().map_err(|_| {
+            DecapsError::BadCiphertextLength(Error::InvalidLength {
+                expected: N,
+                actual: bytes.len(),
+            })
+        })
+    }
+
     match stored {
-        StoredKey::MlKem512(dk) => {
-            let ct = ml_kem_512::Ciphertext::from_bytes(ct_bytes)
-                .map_err(DecapsError::BadCiphertextLength)?;
-            MlKem512::decaps_into(dk, &ct, ss_out).map_err(DecapsError::PrimitiveFatal)
+        StoredKey::MlKem512(dk, _) => {
+            MlKem512::decaps_ciphertext_into(dk, ciphertext(ct_bytes)?, ss_out)
+                .map_err(DecapsError::PrimitiveFatal)
         }
-        StoredKey::MlKem768(dk) => {
-            let ct = ml_kem_768::Ciphertext::from_bytes(ct_bytes)
-                .map_err(DecapsError::BadCiphertextLength)?;
-            MlKem768::decaps_into(dk, &ct, ss_out).map_err(DecapsError::PrimitiveFatal)
+        StoredKey::MlKem768(dk, _) => {
+            MlKem768::decaps_ciphertext_into(dk, ciphertext(ct_bytes)?, ss_out)
+                .map_err(DecapsError::PrimitiveFatal)
         }
-        StoredKey::MlKem1024(dk) => {
-            let ct = ml_kem_1024::Ciphertext::from_bytes(ct_bytes)
-                .map_err(DecapsError::BadCiphertextLength)?;
-            MlKem1024::decaps_into(dk, &ct, ss_out).map_err(DecapsError::PrimitiveFatal)
+        StoredKey::MlKem1024(dk, _) => {
+            MlKem1024::decaps_ciphertext_into(dk, ciphertext(ct_bytes)?, ss_out)
+                .map_err(DecapsError::PrimitiveFatal)
         }
         _ => Err(DecapsError::PrimitiveFatal(Error::PolicyViolation)),
     }
@@ -208,10 +216,10 @@ macro_rules! impl_ml_kem_keygen_helper {
         #[inline(never)]
         fn $fn_name<I: IntegrityVerifier, P: ParentRbgSource>(
             module: &mut FipsModule<I, P>,
-            usage: KeyUsage,
+            usage: KemKeyUsage,
             seed_kg: &mut [u8; 64],
             seed_pct: &mut [u8; 32],
-            ek_out: &mut [u8],
+            commit: impl FnOnce(&[u8]),
         ) -> Result<KeyHandle> {
             use $mod_path as M;
             #[cfg(test)]
@@ -266,9 +274,11 @@ macro_rules! impl_ml_kem_keygen_helper {
                 return Err(Error::PairwiseConsistencyFailed);
             }
 
-            let handle = guard.handles.insert(usage, StoredKey::$variant(dk))?;
+            let handle = guard
+                .handles
+                .insert(usage.to_key_usage(), StoredKey::$variant(dk, usage))?;
+            commit(ek.as_bytes());
             guard.disarm();
-            ek_out.copy_from_slice(ek.as_bytes());
             Ok(handle)
         }
     };
@@ -291,11 +301,26 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         usage: KemKeyUsage,
         ek_out: &mut [u8],
     ) -> Result<(KeyHandle, ServiceIndicator)> {
+        self.ml_kem_keygen_with(param, usage, ek_out.len(), |key| {
+            ek_out.copy_from_slice(key);
+        })
+    }
+
+    /// FIPS 203, Algorithm 19. Variant of [`Self::ml_kem_keygen`] that calls `commit` with the key
+    /// after all checks and handle registration. The callback runs once on success
+    /// and must accept exactly `ek_len` bytes. Unwinding from it locks the module.
+    pub fn ml_kem_keygen_with(
+        &mut self,
+        param: MlKemParam,
+        usage: KemKeyUsage,
+        ek_len: usize,
+        commit: impl FnOnce(&[u8]),
+    ) -> Result<(KeyHandle, ServiceIndicator)> {
         self.enter_approved_service()?;
-        if ek_out.len() != param.ek_len() {
+        if ek_len != param.ek_len() {
             return Err(Error::InvalidLength {
                 expected: param.ek_len(),
-                actual: ek_out.len(),
+                actual: ek_len,
             });
         }
         if !self.handles.has_free_slot() {
@@ -309,28 +334,27 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         self.fill_drbg_fail_closed(seed_kg.expose_secret_mut())?;
         self.fill_drbg_fail_closed(seed_pct.expose_secret_mut())?;
 
-        let key_usage = usage.to_key_usage();
         let handle = match param {
             MlKemParam::MlKem512 => ml_kem_512_keygen(
                 self,
-                key_usage,
+                usage,
                 seed_kg.expose_secret_mut(),
                 seed_pct.expose_secret_mut(),
-                ek_out,
+                commit,
             )?,
             MlKemParam::MlKem768 => ml_kem_768_keygen(
                 self,
-                key_usage,
+                usage,
                 seed_kg.expose_secret_mut(),
                 seed_pct.expose_secret_mut(),
-                ek_out,
+                commit,
             )?,
             MlKemParam::MlKem1024 => ml_kem_1024_keygen(
                 self,
-                key_usage,
+                usage,
                 seed_kg.expose_secret_mut(),
                 seed_pct.expose_secret_mut(),
-                ek_out,
+                commit,
             )?,
         };
 
@@ -355,22 +379,39 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
         ct_out: &mut [u8],
         ss_out: &mut [u8; 32],
     ) -> Result<ServiceIndicator> {
+        self.ml_kem_encaps_with(param, ek_bytes, ct_out.len(), ss_out, |ct| {
+            ct_out.copy_from_slice(ct);
+        })
+    }
+
+    /// FIPS 203, Algorithm 20. Variant of [`Self::ml_kem_encaps`] that sends the ciphertext to
+    /// `commit_ct` once the final state and length checks pass. The callback must
+    /// accept exactly `ct_len` bytes. The shared secret is written only after it returns.
+    pub fn ml_kem_encaps_with(
+        &mut self,
+        param: MlKemParam,
+        ek_bytes: &[u8],
+        ct_len: usize,
+        ss_out: &mut [u8; 32],
+        commit_ct: impl FnOnce(&[u8]),
+    ) -> Result<ServiceIndicator> {
         self.enter_approved_service()?;
-        if ct_out.len() != param.ct_len() {
+        if ct_len != param.ct_len() {
             return Err(Error::InvalidLength {
                 expected: param.ct_len(),
-                actual: ct_out.len(),
+                actual: ct_len,
             });
         }
         self.ensure_pqc_cast(param.cast_slot())?;
 
         let mut ss = SharedSecret::new([0u8; 32]);
-        match param {
-            MlKemParam::MlKem512 => {
-                let ek = ml_kem_512::EncapsulationKey::from_bytes(ek_bytes)?;
+        // Validate before drawing randomness. Keep both outputs private until the commit gate.
+        macro_rules! encapsulate {
+            ($variant:ident) => {{
+                let ek = $variant::EncapsulationKeyRef::from_bytes(ek_bytes)?;
                 let mut seed = SecretBytes::new([0u8; 32]);
                 self.fill_drbg_fail_closed(seed.expose_secret_mut())?;
-                let mut ct = ml_kem_512::Ciphertext::zeroed();
+                let mut ct = $variant::Ciphertext::zeroed();
                 {
                     let guard = FailClosedGuard::arm(
                         &mut self.state,
@@ -381,56 +422,18 @@ impl<I: IntegrityVerifier, P: ParentRbgSource> FipsModule<I, P> {
                         &mut self.ops_since_periodic,
                     );
                     let mut rng = OneShotDrbgRng::new(seed.expose_secret_mut());
-                    MlKem512::encaps_into(&ek, &mut rng, &mut ct, &mut ss)
+                    ek.encaps_into(&mut rng, &mut ct, &mut ss)
                         .map_err(|_| Error::RngFailure)?;
                     guard.disarm();
                 }
-                commit_kem_encaps_output(self, ct.as_bytes(), &mut ss, ct_out, ss_out)?;
-            }
-            MlKemParam::MlKem768 => {
-                let ek = ml_kem_768::EncapsulationKey::from_bytes(ek_bytes)?;
-                let mut seed = SecretBytes::new([0u8; 32]);
-                self.fill_drbg_fail_closed(seed.expose_secret_mut())?;
-                let mut ct = ml_kem_768::Ciphertext::zeroed();
-                {
-                    let guard = FailClosedGuard::arm(
-                        &mut self.state,
-                        &mut self.handles,
-                        &mut self.drbg,
-                        &mut self.parent_rbg,
-                        &mut self.cast_tracker,
-                        &mut self.ops_since_periodic,
-                    );
-                    let mut rng = OneShotDrbgRng::new(seed.expose_secret_mut());
-                    MlKem768::encaps_into(&ek, &mut rng, &mut ct, &mut ss)
-                        .map_err(|_| Error::RngFailure)?;
-                    guard.disarm();
-                }
-                commit_kem_encaps_output(self, ct.as_bytes(), &mut ss, ct_out, ss_out)?;
-            }
-            MlKemParam::MlKem1024 => {
-                let ek = ml_kem_1024::EncapsulationKey::from_bytes(ek_bytes)?;
-                let mut seed = SecretBytes::new([0u8; 32]);
-                self.fill_drbg_fail_closed(seed.expose_secret_mut())?;
-                let mut ct = ml_kem_1024::Ciphertext::zeroed();
-                {
-                    let guard = FailClosedGuard::arm(
-                        &mut self.state,
-                        &mut self.handles,
-                        &mut self.drbg,
-                        &mut self.parent_rbg,
-                        &mut self.cast_tracker,
-                        &mut self.ops_since_periodic,
-                    );
-                    let mut rng = OneShotDrbgRng::new(seed.expose_secret_mut());
-                    MlKem1024::encaps_into(&ek, &mut rng, &mut ct, &mut ss)
-                        .map_err(|_| Error::RngFailure)?;
-                    guard.disarm();
-                }
-                commit_kem_encaps_output(self, ct.as_bytes(), &mut ss, ct_out, ss_out)?;
-            }
+                commit_kem_encaps_output(self, ct.as_bytes(), &mut ss, ct_len, commit_ct, ss_out)?;
+            }};
         }
-
+        match param {
+            MlKemParam::MlKem512 => encapsulate!(ml_kem_512),
+            MlKemParam::MlKem768 => encapsulate!(ml_kem_768),
+            MlKemParam::MlKem1024 => encapsulate!(ml_kem_1024),
+        }
         Ok(ServiceIndicator::Approved {
             standard: "FIPS 203 / SP 800-227",
         })

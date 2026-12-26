@@ -57,26 +57,26 @@ const GAMMAS: [u16; 128] = {
     table
 };
 
+// Half-block lengths in Algorithm 9. Algorithm 10 traverses them in reverse.
+// Every 2 * len divides N. Use chunks_mut so no remainder calculation is needed.
+const LAYER_LENGTHS: [usize; 7] = [N / 2, 64, 32, 16, 8, 4, 2];
+
 /// Forward Number Theoretic Transform `NTT(f)` (FIPS 203, Algorithm 9).
 ///
 /// Transforms a polynomial `f in R_q` into its NTT representation `f_hat in T_q` in place.
 pub(crate) fn ntt(f: &mut Poly) {
-    let mut i: usize = 1;
-    let mut len: usize = 128;
-
-    while len >= 2 {
-        let mut start: usize = 0;
-        while start < N {
+    let mut i = 1;
+    for len in LAYER_LENGTHS {
+        for block in f.coeffs.chunks_mut(2 * len) {
             let zeta = ZETAS[i];
             i += 1;
-            for j in start..(start + len) {
-                let t = mul_mod(zeta, f.coeffs[j + len]);
-                f.coeffs[j + len] = sub_mod(f.coeffs[j], t);
-                f.coeffs[j] = add_mod(f.coeffs[j], t);
+            let (left, right) = block.split_at_mut(len);
+            for (a, b) in left.iter_mut().zip(right) {
+                let t = mul_mod(zeta, *b);
+                *b = sub_mod(*a, t);
+                *a = add_mod(*a, t);
             }
-            start += 2 * len;
         }
-        len >>= 1;
     }
 }
 
@@ -84,23 +84,18 @@ pub(crate) fn ntt(f: &mut Poly) {
 ///
 /// Transforms an NTT-domain polynomial `f_hat in T_q` back to standard form `f in R_q` in place.
 pub(crate) fn intt(f: &mut Poly) {
-    let mut i: usize = 127;
-    let mut len: usize = 2;
-
-    while len <= 128 {
-        let mut start: usize = 0;
-        while start < N {
+    let mut i = 127;
+    for len in LAYER_LENGTHS.into_iter().rev() {
+        for block in f.coeffs.chunks_mut(2 * len) {
             let zeta = ZETAS[i];
             i -= 1;
-            for j in start..(start + len) {
-                let t = f.coeffs[j];
-                f.coeffs[j] = add_mod(t, f.coeffs[j + len]);
-                let diff = sub_mod(f.coeffs[j + len], t);
-                f.coeffs[j + len] = mul_mod(zeta, diff);
+            let (left, right) = block.split_at_mut(len);
+            for (a, b) in left.iter_mut().zip(right) {
+                let t = *a;
+                *a = add_mod(t, *b);
+                *b = mul_mod(zeta, sub_mod(*b, t));
             }
-            start += 2 * len;
         }
-        len <<= 1;
     }
 
     for coeff in &mut f.coeffs {
@@ -140,26 +135,10 @@ pub(crate) fn multiply_ntts_acc(acc: &mut Poly, f: &Poly, g: &Poly) {
     }
 }
 
-/// Computes the NTT-domain inner product `sum_{j=0..K} a[j] * b[j]` in `T_q`.
-pub(crate) fn polyvec_dot_ntt<const K: usize>(a: &PolyVec<K>, b: &PolyVec<K>) -> Poly {
-    let mut acc = Poly::zero();
-    for j in 0..K {
-        multiply_ntts_acc(&mut acc, &a.polys[j], &b.polys[j]);
-    }
-    acc
-}
-
 /// Applies forward `NTT` to every polynomial in a vector.
 pub(crate) fn polyvec_ntt<const K: usize>(v: &mut PolyVec<K>) {
     for p in &mut v.polys {
         ntt(p);
-    }
-}
-
-/// Applies inverse `NTT^-1` to every polynomial in a vector.
-pub(crate) fn polyvec_intt<const K: usize>(v: &mut PolyVec<K>) {
-    for p in &mut v.polys {
-        intt(p);
     }
 }
 

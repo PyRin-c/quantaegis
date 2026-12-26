@@ -202,6 +202,98 @@ fn kem_trait_roundtrip_all_parameter_sets() {
 }
 
 #[test]
+fn borrowed_decapsulation_matches_typed_inputs_and_preserves_output_on_error() -> Result<()> {
+    use quantaegis_core::SharedSecret;
+
+    macro_rules! check {
+        ($kem:ident, $params:ident) => {{
+            use $params::{CT_LEN, Ciphertext, DK_LEN, DecapsulationKey, EK_LEN, EncapsulationKey};
+            let mut rng = TestShakeRng::from_seed(b"borrowed ML-KEM input");
+            let (ek, dk) = $kem::keygen(&mut rng)?;
+            let mut encaps_rng = TestShakeRng::from_seed(b"borrowed encapsulation");
+            let (ct, ss) = $kem::encaps(&ek, &mut encaps_rng)?;
+            EncapsulationKey::validate_bytes(ek.as_bytes())?;
+            DecapsulationKey::validate_bytes(dk.expose_bytes())?;
+            let mut output = SharedSecret::new([0; 32]);
+            let borrowed = $params::EncapsulationKeyRef::from_bytes(ek.as_bytes())?;
+            let mut ct_out = Ciphertext::zeroed();
+            borrowed.encaps_into(
+                &mut TestShakeRng::from_seed(b"borrowed encapsulation"),
+                &mut ct_out,
+                &mut output,
+            )?;
+            assert_eq!(ct_out.as_bytes(), ct.as_bytes());
+            assert!(output.ct_eq(&ss).into_bool());
+            assert!(matches!(
+                $params::EncapsulationKeyRef::from_bytes(&[0xff; EK_LEN]),
+                Err(Error::InvalidEncapsulationKey)
+            ));
+            assert!(matches!(
+                $params::EncapsulationKeyRef::from_bytes(&[]),
+                Err(Error::InvalidLength {
+                    expected: EK_LEN,
+                    actual: 0
+                })
+            ));
+            output = SharedSecret::new([0; 32]);
+            $kem::decaps_bytes_into(dk.expose_bytes(), ct.as_bytes(), &mut output)?;
+            assert!(output.ct_eq(&ss).into_bool());
+
+            let mut altered = *ct.as_bytes();
+            altered[CT_LEN - 1] ^= 1;
+            let typed = $kem::decaps(&dk, &Ciphertext::from_bytes(&altered)?)?;
+            $kem::decaps_ciphertext_into(&dk, &altered, &mut output)?;
+            assert!(output.ct_eq(&typed).into_bool());
+            assert_eq!(
+                $kem::decaps_ciphertext_into(&DecapsulationKey::zeroed(), &altered, &mut output),
+                Err(Error::InvalidDecapsulationKey)
+            );
+            assert!(output.ct_eq(&typed).into_bool());
+            output = SharedSecret::new([0; 32]);
+            $kem::decaps_bytes_into(dk.expose_bytes(), &altered, &mut output)?;
+            assert!(output.ct_eq(&typed).into_bool());
+
+            let mut invalid_key = *dk.expose_bytes();
+            invalid_key[DK_LEN - 64] ^= 1;
+            assert_eq!(
+                $kem::decaps_bytes_into(&invalid_key, &[], &mut output),
+                Err(Error::InvalidDecapsulationKey)
+            );
+            assert_eq!(
+                $kem::decaps_bytes_into(&[], &[], &mut output),
+                Err(Error::InvalidLength {
+                    expected: DK_LEN,
+                    actual: 0
+                })
+            );
+            for actual in [0, CT_LEN - 1, CT_LEN + 1] {
+                let bytes = [0u8; CT_LEN + 1];
+                assert_eq!(
+                    $kem::decaps_bytes_into(dk.expose_bytes(), &bytes[..actual], &mut output),
+                    Err(Error::InvalidLength {
+                        expected: CT_LEN,
+                        actual
+                    })
+                );
+                assert!(output.ct_eq(&typed).into_bool());
+            }
+            assert_eq!(
+                EncapsulationKey::validate_bytes(&[0xff; EK_LEN]),
+                Err(Error::InvalidEncapsulationKey)
+            );
+            assert_eq!(
+                DecapsulationKey::validate_bytes(&invalid_key),
+                Err(Error::InvalidDecapsulationKey)
+            );
+        }};
+    }
+    check!(MlKem512, ml_kem_512);
+    check!(MlKem768, ml_kem_768);
+    check!(MlKem1024, ml_kem_1024);
+    Ok(())
+}
+
+#[test]
 fn implicit_rejection_matches_shake256_z_concat_ct() {
     let d = [0x11u8; 32];
     let z = [0x22u8; 32];

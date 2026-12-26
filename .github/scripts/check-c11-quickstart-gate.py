@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 
 WATCH_PREFIXES = (
@@ -41,7 +42,7 @@ WATCH_FILES = {
 
 
 def path_is_watched(path: str) -> bool:
-    return path in WATCH_FILES or any(path.startswith(prefix) for prefix in WATCH_PREFIXES)
+    return path in WATCH_FILES or path.startswith(WATCH_PREFIXES)
 
 
 def evaluate_gate(
@@ -91,19 +92,22 @@ def evaluate_gate(
     if res.returncode != 0:
         return True, f"git diff {diff_range} failed ({res.returncode}); failing open"
 
+    changed = matched = 0
+    sample = []
     try:
-        changed = [
-            entry.decode("utf-8")
-            for entry in res.stdout.split(b"\x00")
-            if entry
-        ]
+        for entry in re.finditer(rb"[^\0]+", res.stdout):
+            path = entry.group().decode("utf-8")
+            changed += 1
+            if path_is_watched(path):
+                matched += 1
+                if len(sample) < 5:
+                    sample.append(path)
     except Exception as exc:
         return True, f"git diff output decode error ({exc}); failing open"
 
-    matched = [p for p in changed if path_is_watched(p)]
     if matched:
-        return True, f"matched {len(matched)} changed file(s): {', '.join(matched[:5])}"
-    return False, f"no relevant changes across {len(changed)} changed file(s)"
+        return True, f"matched {matched} changed file(s): {', '.join(sample)}"
+    return False, f"no relevant changes across {changed} changed file(s)"
 
 
 def emit(should_run: bool, reason: str) -> None:

@@ -147,7 +147,9 @@ cargo run --release -p xtask -- sbom      # サプライチェーン検証 + Cyc
 cargo run --release -p xtask -- ct-check  # dudect タイミング検定（nightly-security.yml 週次 & 手動実行）
 ```
 
-Layer 1 の署名処理はすべてスタック上で動作します（`#![no_std]`・ヒープ確保ゼロ）。ML-DSA は既定では鍵生成・署名・検証で公開行列 `A` を行単位でストリーミング展開しており、`x86_64` リリースビルドの実測スタックフレームは ML-DSA-44 / 65 / 87 の署名（`sign_mu_internal`）で約 34 / 42 / 56 KiB、鍵生成で約 18 / 24 / 30 KiB、検証で約 12 / 14 / 18 KiB です（musl / Alpine Linux の既定 128 KiB ワーカースレッドスタック内に安全に収まります）。SLH-DSA の `Signature` は署名を値で保持します（SHAKE-256f で最大 49,856 バイト、`sign_deterministic` の実測フレームは 128f / 192f / 256f で約 17 / 35 / 49 KiB）ので、スタックに制約のある組込み環境や WebAssembly では呼び出し側のバッファに書き込む `sign_into` を優先してください。
+Layer 1 の署名処理はヒープを確保しません（`#![no_std]`）。ML-DSA は既定で公開行列 `A` を行単位で展開します。`x86_64-pc-windows-msvc` のリリースビルドで、ML-DSA-44 / 65 / 87 の署名計算（`sign_mu_internal_into`）が単体で確保したスタックは約 31 / 40 / 52 KiB でした。呼び出し元や呼び出し先の分は含みません。スレッドのスタック容量を決める際は、対象環境で呼び出し経路全体を計測してください。
+
+ML-DSA と SLH-DSA では、`sign_into` と `sign_deterministic_into` が呼び出し側のバッファに署名を書き込み、`verify_bytes` が署名のスライスを借用します。これらのメソッドを使うと、SLH-DSA-SHAKE-256f で最大 49,856 バイトになる署名を一時的に値として保持する必要がありません。
 
 ### C ABI ランタイム（`crates/quantaegis-ffi`）
 動的ライブラリ（`quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib`）および静的ライブラリをビルドし、C99/C11 ヘッダ [`crates/quantaegis-ffi/include/quantaegis.h`](crates/quantaegis-ffi/include/quantaegis.h) を提供します。

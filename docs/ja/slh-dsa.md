@@ -12,4 +12,12 @@ QuantAegis は FIPS 205 の SHAKE 系を実装しています。強度ごとに�
 | SHAKE-192 | 16224 | 35664 |
 | SHAKE-256 | 29792 | 49856 |
 
-Python では署名チュートリアルの `MlDsa65` を `SlhDsaShake128f` に置き換えて同じ手順を試せます。Rust でスタック容量に制約がある場合は、呼び出し側の署名バッファを渡す `sign_into` が使えます。[署名の例](sign.md) · [言語別対応](api.md) · [Rust API](../rustdoc/quantaegis_slh_dsa/index.html) · [FIPS 205](https://doi.org/10.6028/NIST.FIPS.205)
+Python では署名チュートリアルの `MlDsa65` を `SlhDsaShake128f` に置き換えて同じ手順を試せます。
+
+## 署名用のメモリを管理する
+
+Rust でスタック容量に制約がある場合は、方式ごとの `SIG_LEN` バイトの領域を用意し、`sign_into` または `sign_deterministic_into` に渡します。検証には同じ領域を `verify_bytes` で借用できます。署名を値で返す API は署名全体の一時領域を使うことがあります。
+
+ワークスペース内の FIPS モジュールでは、出力先に書き込む `FipsModule::slh_dsa_sign` に加え、事前に確保した `Vec<u8>` を渡す `slh_dsa_sign_staged` が使えます。長さは `SlhDsaParam::sig_len()` と一致させます。モジュールは領域の所有権を受け取り、最終状態の確認後に一度だけコールバックへ署名を貸し出します。エラー時にコールバックは呼ばれません。領域は破棄時に消去されるので、必要な書き出しはコールバック内で行います。
+
+[署名の例](sign.md) · [言語別対応](api.md) · [Rust API](../rustdoc/quantaegis_slh_dsa/index.html) · [FIPS 205](https://doi.org/10.6028/NIST.FIPS.205)

@@ -22,8 +22,8 @@ const CASE4_PERSONALIZATION: &[u8] = b"quantaegis-fips-case4-rbgc-v1";
 
 /// Operational non-root `HMAC_DRBG(SHA-256)` managed exclusively by [`crate::FipsModule`].
 pub(crate) struct OperationalDrbg {
-    /// Single-element boxed slice allocated fallibly before seeding so `(K, V)` never moves.
-    drbg: Box<[HmacDrbgSha256]>,
+    /// Single-element boxed array allocated fallibly before seeding so `(K, V)` never moves.
+    drbg: Box<[HmacDrbgSha256; 1]>,
 }
 
 impl OperationalDrbg {
@@ -34,24 +34,27 @@ impl OperationalDrbg {
             .map_err(|_| Error::PolicyViolation)?;
         slot.push(HmacDrbgSha256::uninitialized());
         Ok(Self {
-            drbg: slot.into_boxed_slice(),
+            drbg: slot
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| Error::PolicyViolation)?,
         })
     }
 
     #[inline]
-    fn inner(&self) -> Option<&HmacDrbgSha256> {
-        self.drbg.first()
+    fn inner(&self) -> &HmacDrbgSha256 {
+        &self.drbg[0]
     }
 
     #[inline]
-    fn inner_mut(&mut self) -> Option<&mut HmacDrbgSha256> {
-        self.drbg.first_mut()
+    fn inner_mut(&mut self) -> &mut HmacDrbgSha256 {
+        &mut self.drbg[0]
     }
 
     /// Returns `true` iff the operational DRBG is currently initialized.
     #[inline]
     pub(crate) fn is_initialized(&self) -> bool {
-        self.inner().is_some_and(HmacDrbgSha256::is_initialized)
+        self.inner().is_initialized()
     }
 
     /// Initializes the non-root DRBG **in place** on the heap using 48 bytes (384 bits) of SSP
@@ -70,9 +73,7 @@ impl OperationalDrbg {
             Ok(written) if written == expected_len => {}
             _ => return Err(Error::RngFailure),
         }
-        let Some(drbg) = self.inner_mut() else {
-            return Err(Error::ModuleInErrorState);
-        };
+        let drbg = self.inner_mut();
         if let Err(e) =
             drbg.instantiate_rbg2_in_place(seed.expose_secret(), CASE4_PERSONALIZATION, false)
         {
@@ -99,14 +100,12 @@ impl OperationalDrbg {
         }
 
         if dest.is_empty() {
-            let needs_reseed = self.inner().is_some_and(HmacDrbgSha256::needs_reseed);
+            let needs_reseed = self.inner().needs_reseed();
             if needs_reseed && let Err(e) = self.reseed_from_parent(parent) {
                 self.zeroize();
                 return Err(e);
             }
-            let Some(drbg) = self.inner_mut() else {
-                return Err(Error::ModuleInErrorState);
-            };
+            let drbg = self.inner_mut();
             if let Err(e) = drbg.generate(&mut [], &[]) {
                 drbg.zeroize();
                 return Err(e);
@@ -116,17 +115,14 @@ impl OperationalDrbg {
 
         let mut offset = 0usize;
         while offset < dest.len() {
-            let needs_reseed = self.inner().is_some_and(HmacDrbgSha256::needs_reseed);
+            let needs_reseed = self.inner().needs_reseed();
             if needs_reseed && let Err(e) = self.reseed_from_parent(parent) {
                 self.zeroize();
                 dest.zeroize();
                 return Err(e);
             }
             let take = (dest.len() - offset).min(HmacDrbgSha256::MAX_BYTES_PER_REQUEST);
-            let Some(drbg) = self.inner_mut() else {
-                dest.zeroize();
-                return Err(Error::ModuleInErrorState);
-            };
+            let drbg = self.inner_mut();
             if let Err(e) = drbg.generate(&mut dest[offset..offset + take], &[]) {
                 drbg.zeroize();
                 dest.zeroize();
@@ -150,9 +146,7 @@ impl OperationalDrbg {
                 return Err(Error::RngFailure);
             }
         }
-        let Some(drbg) = self.inner_mut() else {
-            return Err(Error::ModuleInErrorState);
-        };
+        let drbg = self.inner_mut();
         if let Err(e) = drbg.reseed(entropy.expose_secret(), &[]) {
             drbg.zeroize();
             return Err(e);
@@ -162,16 +156,14 @@ impl OperationalDrbg {
 
     #[cfg(test)]
     pub(crate) fn bytes_since_reseed(&self) -> u64 {
-        self.inner().map_or(0, HmacDrbgSha256::bytes_since_reseed)
+        self.inner().bytes_since_reseed()
     }
 }
 
 impl Zeroize for OperationalDrbg {
     #[inline]
     fn zeroize(&mut self) {
-        if let Some(drbg) = self.inner_mut() {
-            drbg.zeroize();
-        }
+        self.inner_mut().zeroize();
     }
 }
 
@@ -304,7 +296,7 @@ mod tests {
         assert_eq!(drbg_a.fill_bytes(&mut parent_a, &mut []), Ok(()));
         assert_eq!(parent_a.calls, 1);
         assert_eq!(drbg_a.bytes_since_reseed(), 0);
-        assert_eq!(drbg_a.inner().map(HmacDrbgSha256::reseed_counter), Some(2));
+        assert_eq!(drbg_a.inner().reseed_counter(), 2);
 
         let mut out_a = [0u8; 32];
         let mut out_b = [0u8; 32];
@@ -333,10 +325,7 @@ mod tests {
             REQUIRED_PARENT_SECURITY_STRENGTH_BITS
         );
         assert_eq!(drbg_reseed.bytes_since_reseed(), 0);
-        assert_eq!(
-            drbg_reseed.inner().map(HmacDrbgSha256::reseed_counter),
-            Some(2)
-        );
+        assert_eq!(drbg_reseed.inner().reseed_counter(), 2);
         assert!(drbg_reseed.is_initialized());
 
         // 4. 0-byte fill_bytes at reseed boundary when parent RBG fails (error or short write)

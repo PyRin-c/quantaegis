@@ -11,7 +11,7 @@ use crate::encoding::{
     byte_decode_12_mod, byte_encode_12, decode_decompressed, decode_decompressed_1,
     encode_compressed, encode_compressed_1_into,
 };
-use crate::ntt::{intt, multiply_ntts_acc, polyvec_dot_ntt, polyvec_intt, polyvec_ntt};
+use crate::ntt::{intt, multiply_ntts_acc, ntt, polyvec_ntt};
 use crate::params::{POLY_BYTES, SEED_LEN};
 use crate::poly::{Poly, PolyVec};
 use crate::sampling::{sample_ntt, sample_poly_cbd};
@@ -33,57 +33,41 @@ pub(crate) fn kpke_keygen<const K: usize, const ETA1: usize>(
     let mut g_out = SecretBytes::new([0u8; 64]);
     Sha3_512::digest_chunks_into(&[d, &k_byte], g_out.expose_secret_mut());
 
-    let mut rho = [0u8; SEED_LEN];
-    let mut sigma = SecretBytes::new([0u8; SEED_LEN]);
-    rho.copy_from_slice(&g_out.expose_secret()[..SEED_LEN]);
-    sigma
-        .expose_secret_mut()
-        .copy_from_slice(&g_out.expose_secret()[SEED_LEN..]);
-    g_out.zeroize();
+    let (seeds, _) = g_out.expose_secret().as_chunks::<SEED_LEN>();
+    let (rho, sigma) = (&seeds[0], &seeds[1]);
 
-    // Algorithm 13, lines 8-15: Sample secret vector s and error vector e with FIPS 203 counter N
+    // Each row of the matrix needs all of s_hat, but only its own error polynomial.
     let mut s = PolyVec::<K>::zero();
-    let mut e = PolyVec::<K>::zero();
-    let mut domain_counter: u8 = 0;
-
-    for poly in &mut s.polys {
-        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), domain_counter);
-        domain_counter += 1;
+    for (j, poly) in s.polys.iter_mut().enumerate() {
+        *poly = sample_poly_cbd::<ETA1>(sigma, j as u8);
     }
-    for poly in &mut e.polys {
-        *poly = sample_poly_cbd::<ETA1>(sigma.expose_secret(), domain_counter);
-        domain_counter += 1;
-    }
-    sigma.zeroize();
-
-    // Algorithm 13, lines 16-17: Transform s and e to NTT domain
     polyvec_ntt(&mut s);
-    polyvec_ntt(&mut e);
 
-    // Algorithm 13, lines 2-7 & 18: Generate A_hat[i][j] = SampleNTT(rho || j || i) on the fly
-    // and compute t_hat = A_hat * s_hat + e_hat (minimizes stack RAM for no_std targets)
-    let mut t_hat = PolyVec::<K>::zero();
+    // Algorithm 13, lines 8-18: retain the specified counters 0..K and K..2*K.
     for i in 0..K {
         let mut acc = Poly::zero();
         for (j, s_j) in s.polys.iter().enumerate() {
-            let a_ij = sample_ntt(&rho, j as u8, i as u8);
+            let a_ij = sample_ntt(rho, j as u8, i as u8);
             multiply_ntts_acc(&mut acc, &a_ij, s_j);
         }
-        acc.add_assign(&e.polys[i]);
-        t_hat.polys[i] = acc;
+        let mut error = sample_poly_cbd::<ETA1>(sigma, (K + i) as u8);
+        ntt(&mut error);
+        acc.add_assign(&error);
+        error.zeroize();
+        let off = i * POLY_BYTES;
+        byte_encode_12(&acc, &mut ek_out[off..off + POLY_BYTES]);
     }
 
-    // Algorithm 13, lines 19-20: Encode ek_PKE = ByteEncode_12(t_hat) || rho, dk_PKE = ByteEncode_12(s_hat)
-    for i in 0..K {
+    // Algorithm 13, lines 19-20: finish the public key and encode the secret vector.
+    for (i, s_i) in s.polys.iter().enumerate() {
         let off = i * POLY_BYTES;
-        byte_encode_12(&t_hat.polys[i], &mut ek_out[off..off + POLY_BYTES]);
-        byte_encode_12(&s.polys[i], &mut dk_out[off..off + POLY_BYTES]);
+        byte_encode_12(s_i, &mut dk_out[off..off + POLY_BYTES]);
     }
-    ek_out[POLY_BYTES * K..].copy_from_slice(&rho);
+    ek_out[POLY_BYTES * K..].copy_from_slice(rho);
 
     // Zeroize secret intermediates
     s.zeroize();
-    e.zeroize();
+    g_out.zeroize();
 }
 
 /// `K-PKE.Encrypt(ek_PKE, m, r)` (FIPS 203, Algorithm 14).
@@ -108,67 +92,47 @@ pub(crate) fn kpke_encrypt<
     debug_assert_eq!(ek_pke.len(), POLY_BYTES * K + SEED_LEN);
     debug_assert_eq!(ct_out.len(), c1_total_bytes + c2_bytes);
 
-    // Algorithm 14, lines 2-3: Decode t_hat and extract rho
-    let mut t_hat = PolyVec::<K>::zero();
-    for (i, poly) in t_hat.polys.iter_mut().enumerate() {
-        let off = i * POLY_BYTES;
-        *poly = byte_decode_12_mod(&ek_pke[off..off + POLY_BYTES]);
-    }
-    let mut rho = [0u8; SEED_LEN];
-    rho.copy_from_slice(&ek_pke[POLY_BYTES * K..]);
-
-    // Algorithm 14, lines 9-17: Sample y, e1, e2 using randomness r and FIPS 203 counter N
+    // Only y_hat spans all rows. Defer decoding the public t_hat until its dot product.
+    let rho = &ek_pke[POLY_BYTES * K..].as_chunks::<SEED_LEN>().0[0];
     let mut y = PolyVec::<K>::zero();
-    let mut e1 = PolyVec::<K>::zero();
-    let mut domain_counter: u8 = 0;
-
-    for poly in &mut y.polys {
-        *poly = sample_poly_cbd::<ETA1>(r, domain_counter);
-        domain_counter += 1;
+    for (j, poly) in y.polys.iter_mut().enumerate() {
+        *poly = sample_poly_cbd::<ETA1>(r, j as u8);
     }
-    for poly in &mut e1.polys {
-        *poly = sample_poly_cbd::<ETA2>(r, domain_counter);
-        domain_counter += 1;
-    }
-    let mut e2 = sample_poly_cbd::<ETA2>(r, domain_counter);
-
-    // Algorithm 14, line 18: y_hat = NTT(y)
     polyvec_ntt(&mut y);
 
-    // Algorithm 14, lines 4-8 & 19: u = NTT^-1(A_hat^T * y_hat) + e1
-    // Note: (A_hat^T)[i][j] = A_hat[j][i] = SampleNTT(rho || i || j).
-    let mut u = PolyVec::<K>::zero();
-    for (i, u_i) in u.polys.iter_mut().enumerate() {
-        let mut acc = Poly::zero();
+    // Algorithm 14, lines 9-19 and 22: compute, encode and clear one row at a time.
+    // The transpose uses (i, j); e1 follows y in the counter sequence.
+    for i in 0..K {
+        let mut u = Poly::zero();
         for (j, y_j) in y.polys.iter().enumerate() {
-            let a_t_ij = sample_ntt(&rho, i as u8, j as u8);
-            multiply_ntts_acc(&mut acc, &a_t_ij, y_j);
+            let a_t_ij = sample_ntt(rho, i as u8, j as u8);
+            multiply_ntts_acc(&mut u, &a_t_ij, y_j);
         }
-        *u_i = acc;
-    }
-    polyvec_intt(&mut u);
-    u.add_assign(&e1);
-
-    // Algorithm 14, lines 20-21: mu = Decompress_1(ByteDecode_1(m)), v = NTT^-1(t_hat^T * y_hat) + e2 + mu
-    let mut mu = decode_decompressed_1(m);
-    let mut v = polyvec_dot_ntt(&t_hat, &y);
-    intt(&mut v);
-    v.add_assign(&e2);
-    v.add_assign(&mu);
-
-    // Algorithm 14, lines 22-23: c1 = ByteEncode_{du}(Compress_{du}(u)), c2 = ByteEncode_{dv}(Compress_{dv}(v))
-    for (i, u_i) in u.polys.iter().enumerate() {
+        intt(&mut u);
+        let mut e1 = sample_poly_cbd::<ETA2>(r, (K + i) as u8);
+        u.add_assign(&e1);
+        e1.zeroize();
         let off = i * c1_poly_bytes;
-        encode_compressed::<DU>(u_i, &mut ct_out[off..off + c1_poly_bytes]);
+        encode_compressed::<DU>(&u, &mut ct_out[off..off + c1_poly_bytes]);
+        u.zeroize();
     }
-    encode_compressed::<DV>(&v, &mut ct_out[c1_total_bytes..]);
 
-    // Zeroize secret encryption intermediates
+    // Algorithm 14, lines 20-23: stream the public key rows into v.
+    let mut v = Poly::zero();
+    for (j, y_j) in y.polys.iter().enumerate() {
+        let off = j * POLY_BYTES;
+        let t_j = byte_decode_12_mod(&ek_pke[off..off + POLY_BYTES]);
+        multiply_ntts_acc(&mut v, &t_j, y_j);
+    }
     y.zeroize();
-    e1.zeroize();
+    intt(&mut v);
+    let mut e2 = sample_poly_cbd::<ETA2>(r, (2 * K) as u8);
+    v.add_assign(&e2);
     e2.zeroize();
+    let mut mu = decode_decompressed_1(m);
+    v.add_assign(&mu);
     mu.zeroize();
-    u.zeroize();
+    encode_compressed::<DV>(&v, &mut ct_out[c1_total_bytes..]);
     v.zeroize();
 }
 
@@ -186,34 +150,23 @@ pub(crate) fn kpke_decrypt_into<const K: usize, const DU: usize, const DV: usize
     debug_assert_eq!(dk_pke.len(), POLY_BYTES * K);
     debug_assert_eq!(ct.len(), c1_total_bytes + c2_bytes);
 
-    // Algorithm 15, lines 1-4: Decompress u' and v' from ciphertext
-    let mut u = PolyVec::<K>::zero();
-    for (i, u_i) in u.polys.iter_mut().enumerate() {
+    // Algorithm 15, lines 1-6: consume each pair of rows before decoding the next.
+    // The order of the products and the single inverse transform are unchanged.
+    let mut inner = Poly::zero();
+    for i in 0..K {
         let off = i * c1_poly_bytes;
-        *u_i = decode_decompressed::<DU>(&ct[off..off + c1_poly_bytes]);
-    }
-    let mut v = decode_decompressed::<DV>(&ct[c1_total_bytes..]);
-
-    // Algorithm 15, line 5: Decode s_hat from dk_PKE
-    let mut s_hat = PolyVec::<K>::zero();
-    for (i, s_i) in s_hat.polys.iter_mut().enumerate() {
+        let mut u = decode_decompressed::<DU>(&ct[off..off + c1_poly_bytes]);
+        ntt(&mut u);
         let off = i * POLY_BYTES;
-        *s_i = byte_decode_12_mod(&dk_pke[off..off + POLY_BYTES]);
+        let mut s_hat = byte_decode_12_mod(&dk_pke[off..off + POLY_BYTES]);
+        multiply_ntts_acc(&mut inner, &s_hat, &u);
+        s_hat.zeroize();
+        u.zeroize();
     }
-
-    // Algorithm 15, line 6: w = v' - NTT^-1(s_hat^T * NTT(u'))
-    polyvec_ntt(&mut u);
-    let mut inner = polyvec_dot_ntt(&s_hat, &u);
     intt(&mut inner);
-    let mut w = v.sub(&inner);
-
-    // Algorithm 15, line 7: m = ByteEncode_1(Compress_1(w))
-    encode_compressed_1_into(&w, m_out);
-
-    // Zeroize secret intermediates
-    u.zeroize();
-    v.zeroize();
-    s_hat.zeroize();
+    let mut w = decode_decompressed::<DV>(&ct[c1_total_bytes..]);
+    w.sub_assign(&inner);
     inner.zeroize();
+    encode_compressed_1_into(&w, m_out);
     w.zeroize();
 }

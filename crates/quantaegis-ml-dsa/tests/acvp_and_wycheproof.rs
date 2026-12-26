@@ -6,8 +6,9 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]
 
-use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../../tests/vector_blocks.rs"]
+mod vector_blocks;
+use vector_blocks::{b64_decode, load_blocks, to_hex};
 
 use quantaegis_core::{CryptoRng, Error, Result};
 use quantaegis_ml_dsa::{ml_dsa_44, ml_dsa_65, ml_dsa_87};
@@ -27,76 +28,8 @@ impl CryptoRng for FixedRndRng<'_> {
     }
 }
 
-fn b64_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    assert_eq!(bytes.len() % 4, 0, "invalid base64 length");
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let val = |c: u8| -> u8 {
-        match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("invalid base64 char: {c}"),
-        }
-    };
-    for chunk in bytes.as_chunks::<4>().0 {
-        let a = val(chunk[0]);
-        let b = val(chunk[1]);
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]);
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]);
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    out
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[usize::from(b >> 4)] as char);
-        s.push(HEX[usize::from(b & 0x0F)] as char);
-    }
-    s
-}
-
 fn sha3_hex(bytes: &[u8]) -> String {
     to_hex(&Sha3_256::digest(bytes))
-}
-
-fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel_path);
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let mut blocks = Vec::new();
-    let mut cur = BTreeMap::new();
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').expect("expected key=value line");
-        cur.insert(k.to_owned(), v.to_owned());
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
-    blocks
 }
 
 macro_rules! dispatch_mldsa {
@@ -122,9 +55,10 @@ macro_rules! dispatch_mldsa {
 #[test]
 fn nist_acvp_fips204_all_480_non_prehash_vectors() {
     let blocks = load_blocks("tests/vectors/acvp_fips204_mldsa.txt");
-    assert_eq!(blocks.len(), 480);
+    let mut block_count = 0;
 
-    for blk in &blocks {
+    for blk in blocks {
+        block_count += 1;
         let func = blk["fn"].as_str();
         let param = blk["param"].as_str();
         let tc = blk["tc"].as_str();
@@ -150,14 +84,17 @@ fn nist_acvp_fips204_all_480_non_prehash_vectors() {
                         b64_decode(&blk["rnd"]).try_into().expect("rnd len")
                     };
 
-                    let sig = if iface == "external" {
+                    let external = (iface == "external").then(|| {
                         let msg = b64_decode(&blk["msg"]);
                         let ctx = blk.get("ctx").map(|s| b64_decode(s)).unwrap_or_default();
+                        (msg, ctx)
+                    });
+                    let sig = if let Some((msg, ctx)) = &external {
                         if det {
-                            sk.sign_deterministic(&msg, &ctx)
+                            sk.sign_deterministic(msg, ctx)
                         } else {
                             let mut rng = FixedRndRng(&rnd);
-                            sk.sign(&msg, &ctx, &mut rng)
+                            sk.sign(msg, ctx, &mut rng)
                         }
                     } else if ext_mu {
                         let mu: [u8; 64] = b64_decode(&blk["mu"]).try_into().expect("mu len");
@@ -168,9 +105,7 @@ fn nist_acvp_fips204_all_480_non_prehash_vectors() {
                     }
                     .unwrap_or_else(|e| panic!("ACVP {param} sigGen failed tc={tc}: {e}"));
 
-                    if iface == "external" {
-                        let msg = b64_decode(&blk["msg"]);
-                        let ctx = blk.get("ctx").map(|s| b64_decode(s)).unwrap_or_default();
+                    if let Some((msg, ctx)) = external {
                         let mut workspace = vec![u32::MAX; dsa::SIGNING_WORKSPACE_WORDS];
                         let mut cached = [0; dsa::SIG_LEN];
                         sk.sign_into_with_workspace(
@@ -222,6 +157,7 @@ fn nist_acvp_fips204_all_480_non_prehash_vectors() {
             }
         });
     }
+    assert_eq!(block_count, 480);
 }
 
 #[test]
@@ -237,7 +173,7 @@ fn wycheproof_v1_mldsa_fixed_size_seed_api() {
     let mut test_count = 0usize;
     let mut binding_cases = 0;
 
-    for blk in &blocks {
+    for blk in blocks {
         if blk["kind"] == "group" {
             cur_suite = blk["suite"].clone();
             cur_param = blk["param"].clone();

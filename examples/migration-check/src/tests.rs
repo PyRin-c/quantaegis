@@ -289,7 +289,9 @@ fn input_is_strict_and_count_is_bounded() -> Result<()> {
 
 #[test]
 fn line_field_and_total_limits_are_independent() {
-    let bytes = vec![b'0'; 2_300_000];
+    use std::io::Read;
+
+    let mut bytes = vec![b'0'; 2_300_000];
     let mut remaining = &bytes[..];
     assert!(
         input::scan(
@@ -302,14 +304,26 @@ fn line_field_and_total_limits_are_independent() {
         .is_err()
     );
     assert_eq!(bytes.len() - remaining.len(), 2_220_001);
-    let field = format!("- {}\n", "00".repeat(1_053_816));
-    assert!(batch(field.as_bytes()).is_err());
-    let line = format!("- {}\n", "00".repeat(1_048_576));
-    let total = line.repeat(8);
-    let mut remaining = total.as_bytes();
+    // Reuse the same zero digits for the oversized field, then a valid line.
+    bytes[..2].copy_from_slice(b"- ");
+    let field_len = 2 + 2 * 1_053_816 + 1;
+    bytes[field_len - 1] = b'\n';
+    assert!(batch(&bytes[..field_len]).is_err());
+
+    let line_len = 2 + 2 * 1_048_576 + 1;
+    bytes[line_len - 1] = b'\n';
+    let line = &bytes[..line_len];
+    // Feed eight identical lines, keeping the final slice to check exact consumption.
+    let pair = || line.chain(line);
+    let mut last = line;
+    let total = pair()
+        .chain(pair())
+        .chain(pair())
+        .chain(line)
+        .chain(&mut last);
     assert!(
         input::scan(
-            &mut remaining,
+            total,
             "qaen",
             &Keys::default(),
             &mut report::Report::default(),
@@ -317,7 +331,7 @@ fn line_field_and_total_limits_are_independent() {
         )
         .is_err()
     );
-    assert_eq!(total.len() - remaining.len(), 16 * 1024 * 1024 + 1);
+    assert_eq!(line_len * 8 - last.len(), 16 * 1024 * 1024 + 1);
 }
 
 #[test]

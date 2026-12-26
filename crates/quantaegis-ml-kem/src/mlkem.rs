@@ -17,13 +17,11 @@ use crate::params::{POLY_BYTES, SEED_LEN, SHARED_SECRET_LEN};
 /// in `ek[0..384 * K]` is strictly less than `q = 3329`.
 pub(crate) fn validate_encapsulation_key<const K: usize, const EK_LEN: usize>(
     bytes: &[u8],
-) -> Result<[u8; EK_LEN]> {
-    if bytes.len() != EK_LEN {
-        return Err(Error::InvalidLength {
-            expected: EK_LEN,
-            actual: bytes.len(),
-        });
-    }
+) -> Result<&[u8; EK_LEN]> {
+    let bytes: &[u8; EK_LEN] = bytes.try_into().map_err(|_| Error::InvalidLength {
+        expected: EK_LEN,
+        actual: bytes.len(),
+    })?;
 
     let mut valid = Choice::TRUE;
     for i in 0..K {
@@ -34,9 +32,7 @@ pub(crate) fn validate_encapsulation_key<const K: usize, const EK_LEN: usize>(
         return Err(Error::InvalidEncapsulationKey);
     }
 
-    let mut out = [0u8; EK_LEN];
-    out.copy_from_slice(bytes);
-    Ok(out)
+    Ok(bytes)
 }
 
 /// Validates a decapsulation key by reference according to **FIPS 203, Section 7.3
@@ -51,13 +47,11 @@ pub(crate) fn validate_decapsulation_key_ref<
     const DK_LEN: usize,
 >(
     bytes: &[u8],
-) -> Result<()> {
-    if bytes.len() != DK_LEN {
-        return Err(Error::InvalidLength {
-            expected: DK_LEN,
-            actual: bytes.len(),
-        });
-    }
+) -> Result<&[u8; DK_LEN]> {
+    let bytes: &[u8; DK_LEN] = bytes.try_into().map_err(|_| Error::InvalidLength {
+        expected: DK_LEN,
+        actual: bytes.len(),
+    })?;
 
     let dk_pke_len = POLY_BYTES * K;
     let ek_start = dk_pke_len;
@@ -81,7 +75,7 @@ pub(crate) fn validate_decapsulation_key_ref<
         return Err(Error::InvalidDecapsulationKey);
     }
 
-    Ok(())
+    Ok(bytes)
 }
 
 /// `ML-KEM.KeyGen_internal(d, z)` (FIPS 203, Algorithm 16), writing directly into caller-owned
@@ -134,14 +128,10 @@ pub(crate) fn mlkem_encaps_internal_into<
     ss_out
         .expose_secret_mut()
         .copy_from_slice(&g_out.expose_secret()[..SHARED_SECRET_LEN]);
-    let mut r = SecretBytes::new([0u8; SEED_LEN]);
-    r.expose_secret_mut()
-        .copy_from_slice(&g_out.expose_secret()[SHARED_SECRET_LEN..]);
+    // Borrow r from the wipe-on-drop digest instead of making a second seed.
+    let r = &g_out.expose_secret().as_chunks::<SEED_LEN>().0[1];
+    kpke_encrypt::<K, ETA1, ETA2, DU, DV>(ek, m, r, ct_out);
     g_out.zeroize();
-
-    // Algorithm 17, line 2: c <- K-PKE.Encrypt(ek, m, r)
-    kpke_encrypt::<K, ETA1, ETA2, DU, DV>(ek, m, r.expose_secret(), ct_out);
-    r.zeroize();
 }
 
 /// `ML-KEM.Decaps_internal(dk, c)` (FIPS 203, Algorithm 18), writing the selected shared secret
@@ -182,15 +172,9 @@ pub(crate) fn mlkem_decaps_internal_into<
     let mut g_out = SecretBytes::new([0u8; 64]);
     Sha3_512::digest_chunks_into(&[m_prime.expose_secret(), h], g_out.expose_secret_mut());
 
-    let mut k_prime = SecretBytes::new([0u8; SHARED_SECRET_LEN]);
-    let mut r_prime = SecretBytes::new([0u8; SEED_LEN]);
-    k_prime
-        .expose_secret_mut()
-        .copy_from_slice(&g_out.expose_secret()[..SHARED_SECRET_LEN]);
-    r_prime
-        .expose_secret_mut()
-        .copy_from_slice(&g_out.expose_secret()[SHARED_SECRET_LEN..]);
-    g_out.zeroize();
+    // Both halves stay in the same protected allocation until selection is complete.
+    let (parts, _) = g_out.expose_secret().as_chunks::<SEED_LEN>();
+    let (k_prime, r_prime) = (&parts[0], &parts[1]);
 
     // Algorithm 18, line 7: K_bar <- J(z || c) = SHAKE256(z || c, 32)
     // Uses in-place `xof_chunks` so the sponge holding `z` is never copied by value.
@@ -199,26 +183,20 @@ pub(crate) fn mlkem_decaps_internal_into<
 
     // Algorithm 18, line 8: c' <- K-PKE.Encrypt(ek_PKE, m', r')
     let mut c_prime = [0u8; CT_LEN];
-    kpke_encrypt::<K, ETA1, ETA2, DU, DV>(
-        ek_pke,
-        m_prime.expose_secret(),
-        r_prime.expose_secret(),
-        &mut c_prime,
-    );
+    kpke_encrypt::<K, ETA1, ETA2, DU, DV>(ek_pke, m_prime.expose_secret(), r_prime, &mut c_prime);
 
     // Algorithm 18, lines 9-11: Constant-time ciphertext check & implicit rejection directly into ss_out
     let is_valid = ct_eq_slice(&c_prime, ct);
     ct_select_array_into(
         k_bar.expose_secret(),
-        k_prime.expose_secret(),
+        k_prime,
         is_valid,
         ss_out.expose_secret_mut(),
     );
 
     // Explicitly zeroize all secret intermediates (Drop guards also enforce wipe on unwind).
     m_prime.zeroize();
-    k_prime.zeroize();
-    r_prime.zeroize();
+    g_out.zeroize();
     k_bar.zeroize();
     c_prime.zeroize();
 }

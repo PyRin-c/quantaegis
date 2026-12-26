@@ -9,92 +9,22 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]
 
-use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../../tests/vector_blocks.rs"]
+mod vector_blocks;
+use vector_blocks::{b64_decode, load_blocks, to_hex};
 
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use quantaegis_core::{Error, Kem as _, Signature as _};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
-fn b64_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    assert_eq!(bytes.len() % 4, 0, "invalid base64 length");
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let val = |c: u8| -> u8 {
-        match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("invalid base64 char: {c}"),
-        }
-    };
-    for chunk in bytes.as_chunks::<4>().0 {
-        let a = val(chunk[0]);
-        let b = val(chunk[1]);
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]);
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]);
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    out
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[usize::from(b >> 4)] as char);
-        s.push(HEX[usize::from(b & 0x0F)] as char);
-    }
-    s
-}
-
-fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel_path);
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let mut blocks = Vec::new();
-    let mut cur = BTreeMap::new();
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').expect("expected key=value line");
-        cur.insert(k.to_owned(), v.to_owned());
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
-    blocks
-}
-
 #[test]
 fn official_xwing_draft11_all_test_vectors() {
     let blocks = load_blocks("tests/vectors/xwing_draft11.txt");
-    assert_eq!(
-        blocks.len(),
-        3,
-        "expected all 3 official X-Wing draft-11 vectors"
-    );
+    let mut block_count = 0;
 
-    for blk in &blocks {
+    for blk in blocks {
+        block_count += 1;
         let tc = blk["tc"].as_str();
         let seed: [u8; 32] = b64_decode(&blk["seed"]).try_into().expect("seed len");
         let eseed: [u8; 64] = b64_decode(&blk["eseed"]).try_into().expect("eseed len");
@@ -136,13 +66,17 @@ fn official_xwing_draft11_all_test_vectors() {
             "X-Wing tc={tc} decaps ss"
         );
     }
+    assert_eq!(
+        block_count, 3,
+        "expected all 3 official X-Wing draft-11 vectors"
+    );
 }
 
 #[test]
 fn official_rfc10073_composite_mldsa65_ed25519_sha512_test_vectors() {
-    let blocks = load_blocks("tests/vectors/composite_rfc10073.txt");
-    assert_eq!(blocks.len(), 1);
-    let blk = &blocks[0];
+    let mut blocks = load_blocks("tests/vectors/composite_rfc10073.txt");
+    let blk = blocks.next().expect("one composite vector");
+    assert!(blocks.next().is_none());
 
     let msg = b64_decode(&blk["m"]);
     let ctx = b64_decode(&blk["ctx"]);
@@ -209,7 +143,7 @@ fn wycheproof_v1_x25519_and_ed25519_classical_components() {
     let mut x25519_count = 0usize;
     let mut ed25519_count = 0usize;
 
-    for blk in &blocks {
+    for blk in blocks {
         let alg = blk["alg"].as_str();
         let tc = blk["tc"].as_str();
         let result = blk["result"].as_str();

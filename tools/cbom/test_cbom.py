@@ -208,7 +208,8 @@ class StreamTests(unittest.TestCase):
                          (2, b"", self.INVALID))
         # A shared file offset reveals any read-ahead beyond the size probe.
         with tempfile.TemporaryFile(buffering=0) as source:
-            source.write(exact + b" " * 4096)
+            source.write(exact)
+            source.write(b" " * 4096)
             source.seek(0)
             result = subprocess.run(
                 [sys.executable, "-I", "-S", HERE / "cbom.py", "candidate", "-"],

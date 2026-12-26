@@ -4,8 +4,41 @@ use crate::address::{Adrs, TREE, WOTS_HASH};
 use crate::shake_hash::hash_h;
 use crate::wots::{wots_pk_from_sig, wots_pk_gen, wots_sign};
 
-/// Maximum XMSS subtree height `h' = h / d` across all FIPS 205 parameter sets (`9`).
-const MAX_XMSS_HP: usize = 9;
+/// Consume leaves in order, retaining one left sibling per height. A right
+/// sibling always completes its pair. The final leaf merges all the way to
+/// the root, so there is no extra stack slot for the root or height array.
+/// Both the leaf index and authentication target include the FORS tree offset.
+pub(crate) fn treehash<const N: usize, const HEIGHT: usize>(
+    pk_seed: &[u8; N],
+    adrs: &mut Adrs,
+    base_leaf: u32,
+    mut auth: Option<(u32, &mut [u8])>,
+    mut generate: impl FnMut(u32, &mut Adrs) -> [u8; N],
+) -> [u8; N] {
+    let mut left = [[0u8; N]; HEIGHT];
+    let mut node = [0u8; N];
+    for offset in 0..(1u32 << HEIGHT) {
+        let mut index = base_leaf + offset;
+        node = generate(index, adrs);
+        for (height, sibling) in left.iter_mut().enumerate() {
+            if let Some((target, path)) = &mut auth
+                && index == ((*target >> height) ^ 1)
+            {
+                path[height * N..(height + 1) * N].copy_from_slice(&node);
+            }
+            if index & 1 == 0 {
+                *sibling = node;
+                break;
+            }
+            index >>= 1;
+            #[allow(clippy::cast_possible_truncation)]
+            adrs.set_tree_height((height + 1) as u32);
+            adrs.set_tree_index(index);
+            node = hash_h(pk_seed, adrs, sibling, &node);
+        }
+    }
+    node
+}
 
 /// Single-pass iterative XMSS treehash over all `2^HP` leaves (FIPS 205 Algorithm 9 & 10).
 ///
@@ -17,74 +50,30 @@ pub(crate) fn xmss_treehash<const N: usize, const HP: usize, const WOTS_LEN: usi
     sk_seed: &[u8; N],
     pk_seed: &[u8; N],
     base_adrs: &Adrs,
-    mut sign_req: Option<(u32, &[u8; N], &mut [u8])>,
+    sign_req: Option<(u32, &[u8; N], &mut [u8])>,
 ) -> [u8; N] {
-    debug_assert!(HP <= MAX_XMSS_HP);
-    let wots_bytes = WOTS_LEN * N;
-    if let Some((_, _, ref sig_xmss)) = sign_req {
-        debug_assert_eq!(sig_xmss.len(), (WOTS_LEN + HP) * N);
-    }
-
-    let mut stack = [[0u8; N]; MAX_XMSS_HP + 1];
-    let mut heights = [0usize; MAX_XMSS_HP + 1];
-    let mut sp = 0usize;
-
+    let (mut wots, auth) = if let Some((leaf, msg, sig)) = sign_req {
+        debug_assert_eq!(sig.len(), (WOTS_LEN + HP) * N);
+        let (sig_wots, path) = sig.split_at_mut(WOTS_LEN * N);
+        (Some((leaf, msg, sig_wots)), Some((leaf, path)))
+    } else {
+        (None, None)
+    };
     let mut wots_adrs = *base_adrs;
     wots_adrs.set_type_and_clear(WOTS_HASH);
-
     let mut tree_adrs = *base_adrs;
     tree_adrs.set_type_and_clear(TREE);
-
-    let num_leaves = 1u32 << HP;
-    for leaf in 0..num_leaves {
+    treehash::<N, HP>(pk_seed, &mut tree_adrs, 0, auth, |leaf, _| {
         wots_adrs.set_key_pair_address(leaf);
-        let mut node = if let Some((target_leaf, msg, ref mut sig_xmss)) = sign_req
-            && leaf == target_leaf
+        if let Some((target, msg, sig)) = &mut wots
+            && leaf == *target
         {
-            wots_sign::<N, WOTS_LEN>(
-                msg,
-                sk_seed,
-                pk_seed,
-                &wots_adrs,
-                &mut sig_xmss[..wots_bytes],
-            );
-            wots_pk_from_sig::<N, WOTS_LEN>(&sig_xmss[..wots_bytes], msg, pk_seed, &wots_adrs)
+            wots_sign::<N, WOTS_LEN>(msg, sk_seed, pk_seed, &wots_adrs, sig);
+            wots_pk_from_sig::<N, WOTS_LEN>(sig, msg, pk_seed, &wots_adrs)
         } else {
             wots_pk_gen::<N, WOTS_LEN>(sk_seed, pk_seed, &wots_adrs)
-        };
-
-        let mut cur_h = 0usize;
-        let mut cur_idx = leaf;
-
-        loop {
-            if let Some((target_leaf, _, ref mut sig_xmss)) = sign_req
-                && cur_h < HP
-                && cur_idx == ((target_leaf >> cur_h) ^ 1)
-            {
-                let auth_off = wots_bytes + cur_h * N;
-                sig_xmss[auth_off..auth_off + N].copy_from_slice(&node);
-            }
-
-            if sp > 0 && heights[sp - 1] == cur_h {
-                sp -= 1;
-                let left = stack[sp];
-                cur_h += 1;
-                cur_idx >>= 1;
-                #[allow(clippy::cast_possible_truncation)]
-                tree_adrs.set_tree_height(cur_h as u32);
-                tree_adrs.set_tree_index(cur_idx);
-                node = hash_h(pk_seed, &tree_adrs, &left, &node);
-            } else {
-                stack[sp] = node;
-                heights[sp] = cur_h;
-                sp += 1;
-                break;
-            }
         }
-    }
-
-    debug_assert_eq!(sp, 1);
-    stack[0]
+    })
 }
 
 /// FIPS 205 Algorithm 11: `xmss_pkFromSig(idx, SIG_XMSS, M, PK.seed, ADRS)`.
@@ -108,20 +97,17 @@ pub(crate) fn xmss_pk_from_sig<const N: usize, const HP: usize, const WOTS_LEN: 
     tree_adrs.set_type_and_clear(TREE);
     let mut node_idx = idx;
 
-    for k in 0..HP {
-        let auth_off = wots_bytes + k * N;
-        let mut auth_node = [0u8; N];
-        auth_node.copy_from_slice(&sig_xmss[auth_off..auth_off + N]);
-
+    let (path, _) = sig_xmss[wots_bytes..wots_bytes + HP * N].as_chunks::<N>();
+    for (k, auth_node) in path.iter().enumerate() {
         let is_right = (node_idx & 1) != 0;
         node_idx >>= 1;
         #[allow(clippy::cast_possible_truncation)]
         tree_adrs.set_tree_height((k + 1) as u32);
         tree_adrs.set_tree_index(node_idx);
         node = if is_right {
-            hash_h(pk_seed, &tree_adrs, &auth_node, &node)
+            hash_h(pk_seed, &tree_adrs, auth_node, &node)
         } else {
-            hash_h(pk_seed, &tree_adrs, &node, &auth_node)
+            hash_h(pk_seed, &tree_adrs, &node, auth_node)
         };
     }
 
