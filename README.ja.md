@@ -208,6 +208,7 @@ const plaintext = qa.Envelope.open(secretKey, packet, {
 
 ### 実行可能なサンプル
 ユースケース別の一覧は [ユースケース別サンプル一覧ガイド](https://pyrin-c.github.io/quantaegis/ja/examples.html) を参照してください。各サンプルの詳細は以下から直接確認できます。
+- **Pure-Rust 暗号移行ツールキット（`tools/migrate/`）**: [`tools/migrate/README.ja.md`](tools/migrate/README.ja.md) — ルートワークスペースから分離した OpenSSL ゼロの独立 CLI（`quantaegis-migrate`）。`cert-check`（Chrome 2027-03-15 P-256 CA・CNSA/NIST/CRYPTREC 診断）、`tls-probe`（`quantaegis-ml-kem` による TLS 1.3 `X25519MLKEM768` 実プローブ＋証明書チェーン診断）、`scan`（静的リポジトリスキャン → SARIF 2.1.0 / CycloneDX 1.7 CBOM）、`rehearse`（`quantaegis-usage-v1` → [`tools/cbom`](tools/cbom/README.ja.md)）、`migrate`（`KemKeyring` 上書き禁止 `QAEN` v1 再封印）を収録。
 - [Rust ファイル保管 CLI](examples/rust-vault-cli/README.ja.md) で、小さなファイルに署名してから X-Wing で暗号化します。一時データで復号と署名検証を試し、ML-KEM-768 からの移行で元の署名が保たれることも確認できます。
 - **OpenSSL 3.5+ ML-DSA-65 X.509 PKI 連携**: [`examples/openssl-x509-interop/`](examples/openssl-x509-interop/README.ja.md) — Python と OpenSSL 3.5 LTS（`default` provider）によるローカル CA 構築、CSR 署名検証、CSR 拡張コピー禁止での leaf 証明書発行、厳格チェーン検証、RFC 9881 SPKI 抽出、および用途別 `ctx` 付き QuantAegis アプリ署名検証（負例自動テスト付き）。
 - **RFC 9964 純 ML-DSA-65 バックチャネル JWT・無停止鍵ローテ**: [`examples/pqc-jwt-backchannel/`](examples/pqc-jwt-backchannel/README.ja.md) — 追加依存ゼロの Python サンプル。RFC 9964 Appendix A.1 Figure 4 の JWS 検証、厳格 RFC 8725 バックチャネル JWT 検証器（`typ: "quantaegis-backchannel+jwt"`・重複キー / `b64` / `crit` / `jwk` 拒否・固定ローカル信頼表）、3 段階無停止鍵ローテーション、BFF 4 KB 不透明 `__Host-session` Cookie 境界のサイズ比較、および条件付き Node.js `>= 24.6` 相互運用を収録。

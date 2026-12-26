@@ -11,6 +11,15 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Standalone pure-Rust crypto migration toolkit CLI ([`tools/migrate/`](tools/migrate/README.md), `quantaegis-migrate`, independent Cargo workspace outside the root workspace, `#![forbid(unsafe_code)]`, zero OpenSSL, `deny.toml`-compliant) unifying Discover, Inventory, Rehearse, and Migrate workflows:
+  - `cert-check`: offline X.509 v3 PEM/DER chain parser & auditor covering Chrome 164 / Edge 2027-03-15 ECDSA P-256 CA deprecation (distinguishing CA vs leaf keys and failing closed as `UNKNOWN` on unresolved off-wire roots unless resolved via `--root-store`), CNSA 1.0/2.0, NIST IR 8547, and CRYPTREC, rejecting private-key PEM blocks immediately.
+  - `tls-probe`: pure-Rust TLS 1.3 handshake prober using `quantaegis-ml-kem` (`ML-KEM-768`) + `x25519-dalek` for live `X25519MLKEM768` (`0x11EC`) key exchange, encrypted `Certificate` flight decryption, secondary HRR PQC group probing (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `X25519Kyber768Draft00`), TLS 1.2 plaintext fallback, bounded batch concurrency, and `--deny-private-ip` SSRF guard.
+  - `scan`: offline static repository scanner covering X.509 certs, SPKI/OpenSSH public keys, Nginx/Apache/Envoy/HAProxy/OpenSSL/YAML TLS configs, Python/Rust/Go/JS/TS classical crypto usage, dependency manifests, and repo private-key boundary exposure (emitting constant non-secret diagnostics without decoding or echoing key material).
+  - `rehearse` & `migrate`: offline SDK `SecurityPolicy` transition dry-run emitting `quantaegis-usage-v1` JSON directly compatible with `tools/cbom/cbom.py`, plus safe no-clobber (`create_new`) `QAEN` v1 envelope inspection and `KemKeyring`-backed re-encryption (`ML-KEM-768` → `X-Wing`).
+  - Table, versioned JSON (`quantaegis-cert-audit-v1`, `quantaegis-scan-v1`), OASIS SARIF 2.1.0, and OWASP CycloneDX 1.7 CBOM (`certificate`, `algorithm`, `protocol` assets using non-deprecated 1.7.2 schema fields) exporters, bilingual READMEs, updated user guides, and dedicated 3-OS CI workflow (`.github/workflows/migrate-tool.yml`).
+
 ---
 
 ## [0.3.0] — 2026-12-12

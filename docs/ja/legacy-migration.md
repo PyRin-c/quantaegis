@@ -6,7 +6,7 @@
 
 ## どこを移行するか
 
-まず、保存データ、通信、署名で使っている方式と鍵を棚卸しします。データを保護する必要がある期間、鍵の管理元、バックアップから復元する方法も確認します。[NIST NCCoE の移行ガイド](https://www.nccoe.nist.gov/applied-cryptography/migration-to-pqc) · [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final)
+まず、保存データ、通信、署名で使っている方式と鍵を棚卸しします。データを保護する必要がある期間、鍵の管理元、バックアップから復元する方法も確認します。切り替え計画の前に、独立 CLI [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.ja.md)（`cert-check` / `tls-probe` / `scan`）を使って X.509/TLS チェーンやリポジトリを診断し、CycloneDX 1.7 CBOM や SARIF 2.1.0 レポートを出力できます。[NIST NCCoE の移行ガイド](https://www.nccoe.nist.gov/applied-cryptography/migration-to-pqc) · [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final)
 
 | 現在の構成 | 移行する箇所 |
 | --- | --- |

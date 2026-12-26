@@ -4,6 +4,7 @@ QuantAegis includes runnable examples under the repository's `examples/` directo
 
 | Use case | Stack | Example |
 | --- | --- | --- |
+| Audit X.509/TLS chains (Chrome 2027-03-15 P-256 CA & `X25519MLKEM768`), scan repos to CycloneDX 1.7 CBOM / SARIF, rehearse policies, and reseal `QAEN` v1 envelopes | Rust (`tools/migrate`, pure Rust, zero OpenSSL) | [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/tree/main/tools/migrate) · [README](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.md) |
 | Sign, seal and migrate small files without overwriting existing output | Rust (`quantaegis-sdk = "=0.3.0"`) | [Rust vault CLI](https://github.com/PyRin-c/quantaegis/tree/main/examples/rust-vault-cli) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.md) |
 | Bridge existing X.509 PKI (CA / CSR / leaf verification) with QuantAegis ML-DSA-65 application signatures | Python + OpenSSL 3.5 LTS (`default` provider) | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.md) |
 | Issue and strictly verify RFC 9964 pure `ML-DSA-65` backchannel JWTs with 3-stage key rotation and a BFF 4 KB cookie boundary | Python (`quantaegis` + stdlib; optional Node `>= 24.6` interop peer) | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.md) |
@@ -12,6 +13,16 @@ QuantAegis includes runnable examples under the repository's `examples/` directo
 | Migrate RSA-protected stored records to X-Wing | Python (`cryptography` + `quantaegis`) | [Migrate from classical cryptography](legacy-migration.md) |
 | Migrate existing QuantAegis envelopes, rotate signing keys, or import SPKI keys | Python / Rust SDK | [Use the SDK](sdk.md) |
 | Call the C11 shared library across all core and hybrid primitives | C11 (`libquantaegis_ffi`) | [C ABI guide](c.md) · [`smoke.c`](../reference/smoke.c) |
+
+## Crypto Migration Toolkit (`tools/migrate/`)
+
+Use [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/tree/main/tools/migrate) for an offline-capable, pure-Rust CLI (`quantaegis-migrate`) covering the full **Discover → Inventory → Rehearse → Migrate** workflow without adding dependencies to the core crates:
+
+- **`cert-check` & `tls-probe`**: Audits local PEM/DER chains and live TLS endpoints for the Chrome 164 / Edge 2027-03-15 ECDSA P-256 CA deprecation, CNSA 1.0/2.0, NIST IR 8547, and CRYPTREC, plus pure-Rust TLS 1.3 `X25519MLKEM768` hybrid key-exchange probing backed by `quantaegis-ml-kem`.
+- **`scan`**: Recursively inventories X.509 certificates, SPKI/OpenSSH public keys, TLS server configurations, classical crypto source usage, and legacy dependencies, exporting Table, JSON, SARIF 2.1.0, or CycloneDX 1.7 CBOM.
+- **`rehearse` & `migrate`**: Dry-runs SDK `SecurityPolicy` cutovers (emitting `quantaegis-usage-v1` JSON directly compatible with [`tools/cbom/cbom.py`](https://github.com/PyRin-c/quantaegis/blob/main/tools/cbom/README.md)) and re-seals legacy `QAEN` v1 envelopes via `KemKeyring` without overwriting existing files.
+
+Read the full CLI usage, exit codes, and scope boundaries in the [English README](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.md) ([日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.ja.md)).
 
 ## Signed small files with the Rust vault CLI
 
