@@ -2,6 +2,7 @@
 /target/
 /examples/rust-vault-cli/target/
 /tests/interop/rustcrypto/target/
+/tools/migrate/target/
 **/*.rs.bk
 
 # Lockfile policy:

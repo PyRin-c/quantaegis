@@ -4,6 +4,7 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 
 | やりたいこと（ユースケース） | 構成 | サンプル |
 | --- | --- | --- |
+| X.509/TLS チェーン診断（Chrome 2027-03-15 P-256 CA・`X25519MLKEM768`）、静的スキャン＋CycloneDX 1.7 CBOM/SARIF、ポリシー試算、`QAEN` v1 再封印を一括実行する | Rust（`tools/migrate`・Pure Rust・OpenSSL ゼロ） | [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/tree/main/tools/migrate) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.ja.md) |
 | 既存の出力を上書きせず、小さなファイルの署名・暗号化・移行を試す | Rust（`quantaegis-sdk = "=0.3.0"`） | [Rust ファイル保管 CLI](https://github.com/PyRin-c/quantaegis/tree/main/examples/rust-vault-cli) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/rust-vault-cli/README.ja.md) |
 | 既存の X.509 PKI（CA / CSR / leaf 証明書検証）と QuantAegis の ML-DSA-65 アプリ署名を連携する | Python + OpenSSL 3.5 LTS（`default` provider） | [`examples/openssl-x509-interop/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/openssl-x509-interop) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/openssl-x509-interop/README.ja.md) |
 | RFC 9964 純 `ML-DSA-65` バックチャネル JWT の厳格検証・3 段階無停止鍵ローテ・BFF 4 KB Cookie 境界を試す | Python（`quantaegis` + 標準ライブラリ、任意で Node `>= 24.6` 相互運用） | [`examples/pqc-jwt-backchannel/`](https://github.com/PyRin-c/quantaegis/tree/main/examples/pqc-jwt-backchannel) · [README（日本語）](https://github.com/PyRin-c/quantaegis/blob/main/examples/pqc-jwt-backchannel/README.ja.md) |
@@ -12,6 +13,16 @@ QuantAegis は、このガイド内に埋め込んだ短いチュートリアル
 | RSA などで保護した保存データを X-Wing へ段階移行する | Python（`cryptography` + `quantaegis`） | [従来の暗号からポスト量子暗号へ移行する](legacy-migration.md) |
 | 既存の QuantAegis エンベロープ移行・署名鍵ローテーション・SPKI 公開鍵の取り込みを行う | Python / Rust SDK | [SDK を使う](sdk.md) |
 | C11 共有ライブラリから主要アルゴリズムを一通り呼び出す | C11（`libquantaegis_ffi`） | [C ABI ガイド](c.md) · [`smoke.c`](../reference/smoke.c) |
+
+## 暗号移行ツールキット（`tools/migrate/`）
+
+コア暗号クレートの依存関係を増やさずに **Discover（診断）→ Inventory（CBOM 可視化）→ Rehearse（ポリシー試算）→ Migrate（段階移行）** を一気通貫で実行する場合は、独立 Pure-Rust CLI の [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/tree/main/tools/migrate)（`quantaegis-migrate`）を参照してください。
+
+- **`cert-check` / `tls-probe`**: ローカル PEM/DER チェーンおよびライブ TLS エンドポイントに対し、Chrome 164 / Edge の 2027年3月15日 ECDSA P-256 CA 廃止・CNSA 1.0/2.0・NIST IR 8547・CRYPTREC 適合を判定し、`quantaegis-ml-kem` を使った TLS 1.3 `X25519MLKEM768` 実プローブも実行します。
+- **`scan`**: リポジトリ内の証明書・SPKI/OpenSSH 公開鍵・TLS 設定・古典暗号コード・旧依存をオフライン棚卸しし、Table / JSON / SARIF 2.1.0 / CycloneDX 1.7 CBOM で出力します。
+- **`rehearse` / `migrate`**: SDK の `SecurityPolicy` 切替影響を試算（[`tools/cbom/cbom.py`](https://github.com/PyRin-c/quantaegis/blob/main/tools/cbom/README.ja.md) 互換の `quantaegis-usage-v1` 出力）し、`KemKeyring` を使って既存ファイルを上書きせず `QAEN` v1 エンベロープを `X-Wing` へ再封印します。
+
+詳しいコマンド例・終了コード・検証境界は [日本語 README](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.ja.md)（[English README](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.md)）を参照してください。
 
 ## Rust ファイル保管 CLI で小さなファイルに署名する
 

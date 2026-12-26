@@ -6,7 +6,7 @@ During the transition, **use your existing cryptography library to read the old 
 
 ## Decide what to migrate
 
-Inventory the algorithms and keys used for stored data, network traffic, and signatures. Record how long the data must remain protected, who manages the keys, and how backups are restored. [NIST NCCoE migration guidance](https://www.nccoe.nist.gov/applied-cryptography/migration-to-pqc) · [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final)
+Inventory the algorithms and keys used for stored data, network traffic, and signatures. Record how long the data must remain protected, who manages the keys, and how backups are restored. You can run the standalone [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/blob/main/tools/migrate/README.md) CLI (`cert-check`, `tls-probe`, `scan`) to audit X.509/TLS chains and repositories and export CycloneDX 1.7 CBOM or SARIF 2.1.0 reports before planning the cutover. [NIST NCCoE migration guidance](https://www.nccoe.nist.gov/applied-cryptography/migration-to-pqc) · [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final)
 
 | Current setup | What to change |
 | --- | --- |

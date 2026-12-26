@@ -1,0 +1,70 @@
+name: Crypto migration toolkit
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/migrate-tool.yml"
+      - "tools/migrate/**"
+      - "tools/cbom/**"
+      - "crates/**"
+      - "deny.toml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/migrate-tool.yml"
+      - "tools/migrate/**"
+      - "tools/cbom/**"
+      - "crates/**"
+      - "deny.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  migrate-tool:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --manifest-path tools/migrate/Cargo.toml -- --check
+      - name: Clippy check
+        run: cargo clippy --manifest-path tools/migrate/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Unit & integration tests (offline mock TLS 1.3 X25519MLKEM768, X.509, scan, rehearse, migrate)
+        run: cargo test --manifest-path tools/migrate/Cargo.toml --all-targets --locked
+
+  deny-and-cbom-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Enforce deny.toml on tools/migrate
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ./tools/migrate/Cargo.toml
+          arguments: --all-features --locked --config ./deny.toml
+      - name: Build tools/migrate and validate CycloneDX 1.7.2 CBOM & tools/cbom interop
+        run: |
+          cargo build --manifest-path tools/migrate/Cargo.toml --locked
+          python -m pip install --require-hashes --only-binary=:all: -r .github/requirements/requirements-cbom.txt
+          python -I -S tools/cbom/prepare_schemas.py
+          python tools/migrate/scripts/validate_cbom.py --strict-jsonschema
