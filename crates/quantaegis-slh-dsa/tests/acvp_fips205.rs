@@ -14,7 +14,9 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../../tests/vector_blocks.rs"]
+mod vector_blocks;
+use vector_blocks::{b64_decode, load_blocks, to_hex};
 
 use quantaegis_core::{CryptoRng, Error, Result};
 use quantaegis_sha3::Sha3_256;
@@ -36,76 +38,8 @@ impl CryptoRng for FixedRndRng<'_> {
     }
 }
 
-fn b64_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    assert_eq!(bytes.len() % 4, 0, "invalid base64 length");
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let val = |c: u8| -> u8 {
-        match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("invalid base64 char: {c}"),
-        }
-    };
-    for chunk in bytes.as_chunks::<4>().0 {
-        let a = val(chunk[0]);
-        let b = val(chunk[1]);
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]);
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]);
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    out
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[usize::from(b >> 4)] as char);
-        s.push(HEX[usize::from(b & 0x0F)] as char);
-    }
-    s
-}
-
 fn sha3_hex(bytes: &[u8]) -> String {
     to_hex(&Sha3_256::digest(bytes))
-}
-
-fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel_path);
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let mut blocks = Vec::new();
-    let mut cur = BTreeMap::new();
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').expect("expected key=value line");
-        cur.insert(k.to_owned(), v.to_owned());
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
-    blocks
 }
 
 macro_rules! dispatch_slh {
@@ -145,7 +79,7 @@ fn run_keygen(max_per_param: Option<usize>) -> usize {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut count = 0usize;
 
-    for blk in &blocks {
+    for blk in blocks {
         if blk["fn"] != "keyGen" {
             continue;
         }
@@ -190,7 +124,7 @@ fn run_siggen(want_small: bool, max_per_group: Option<usize>) -> usize {
     let mut seen: BTreeMap<(String, String, bool), usize> = BTreeMap::new();
     let mut count = 0usize;
 
-    for blk in &blocks {
+    for blk in blocks {
         if blk["fn"] != "sigGen" {
             continue;
         }
@@ -216,8 +150,8 @@ fn run_siggen(want_small: bool, max_per_group: Option<usize>) -> usize {
         dispatch_slh!(param, slh => {
             let sk = slh::SigningKey::from_bytes(&sk_bytes)
                 .unwrap_or_else(|e| panic!("ACVP {param} sigGen sk failed tc={tc}: {e}"));
-            let mut sig_out = vec![0u8; slh::SIG_LEN];
-            if iface == "external" {
+            let digest = if iface == "external" {
+                let mut sig_out = vec![0u8; slh::SIG_LEN];
                 let sig_arr: &mut [u8; slh::SIG_LEN] = sig_out.as_mut_slice().try_into().expect("sig len");
                 if det {
                     sk.sign_deterministic_into(&msg, &ctx, sig_arr)
@@ -228,6 +162,7 @@ fn run_siggen(want_small: bool, max_per_group: Option<usize>) -> usize {
                     sk.sign_into(&msg, &ctx, &mut rng, sig_arr)
                         .unwrap_or_else(|e| panic!("ACVP {param} sigGen ext hedged failed tc={tc}: {e}"));
                 }
+                sha3_hex(&sig_out)
             } else {
                 let opt_rand: Option<[u8; slh::N]> = if det {
                     None
@@ -241,11 +176,11 @@ fn run_siggen(want_small: bool, max_per_group: Option<usize>) -> usize {
                     )
                 };
                 let sig = slh::hazmat::sign_internal(&sk, &msg, opt_rand.as_ref());
-                sig_out.copy_from_slice(sig.as_bytes());
-            }
+                sha3_hex(sig.as_bytes())
+            };
 
             assert_eq!(
-                sha3_hex(&sig_out),
+                digest,
                 blk["sig_sha3"],
                 "ACVP {param} sigGen mismatch tc={tc} iface={iface} det={det}"
             );
@@ -280,9 +215,10 @@ fn nist_acvp_fips205_all_84_shake_small_siggen_vectors() {
 
 fn run_sigver_file(rel_path: &str, expected_count: usize) {
     let blocks = load_blocks(rel_path);
-    assert_eq!(blocks.len(), expected_count);
+    let mut block_count = 0;
 
-    for blk in &blocks {
+    for blk in blocks {
+        block_count += 1;
         let param = blk["param"].as_str();
         let tc = blk["tc"].as_str();
         let iface = blk["iface"].as_str();
@@ -308,6 +244,7 @@ fn run_sigver_file(rel_path: &str, expected_count: usize) {
             );
         });
     }
+    assert_eq!(block_count, expected_count);
 }
 
 #[test]

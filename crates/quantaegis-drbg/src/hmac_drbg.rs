@@ -38,10 +38,17 @@ pub struct HmacDrbgSha256 {
     key: [u8; Self::OUT_LEN],
     val: [u8; Self::OUT_LEN],
     reseed_counter: u64,
-    bytes_since_reseed: u64,
+    bytes_since_reseed: u32,
     prediction_resistance: bool,
     initialized: bool,
 }
+
+// A request can cross the cumulative limit once. The next request must
+// reseed before producing more output. Keep the public count as u64.
+const _: () = assert!(
+    HmacDrbgSha256::SP800_90C_RESEED_BYTES - 1 + HmacDrbgSha256::MAX_BYTES_PER_REQUEST as u64
+        <= u32::MAX as u64
+);
 
 impl HmacDrbgSha256 {
     /// Maximum supported DRBG security strength in bits (`256`, SP 800-90A Rev. 1 Table 2).
@@ -120,7 +127,7 @@ impl HmacDrbgSha256 {
             return Err(Error::DrbgInvalidRequest);
         }
 
-        self.key.fill(0x00);
+        // self.zeroize() above already installed the all-zero key.
         self.val.fill(0x01);
         self.update(&[entropy, nonce, personalization]);
         self.reseed_counter = 1;
@@ -149,7 +156,7 @@ impl HmacDrbgSha256 {
             return Err(Error::DrbgInvalidRequest);
         }
 
-        self.key.fill(0x00);
+        // self.zeroize() above already installed the all-zero key.
         self.val.fill(0x01);
         self.update(&[entropy, personalization]);
         self.reseed_counter = 1;
@@ -244,13 +251,9 @@ impl HmacDrbgSha256 {
         entropy: &[u8],
         additional_input: &[u8],
     ) -> Result<()> {
-        if !self.initialized
-            || !self.prediction_resistance
-            || out.len() > Self::MAX_BYTES_PER_REQUEST
-            || entropy.len() < Self::MIN_ENTROPY_LEN
-            || entropy.len() > Self::MAX_INPUT_LEN
-            || additional_input.len() > Self::MAX_INPUT_LEN
-        {
+        // Check the request before reseed can change the state. Reseed
+        // validates initialization, entropy and additional input itself.
+        if !self.prediction_resistance || out.len() > Self::MAX_BYTES_PER_REQUEST {
             return Err(Error::DrbgInvalidRequest);
         }
 
@@ -276,7 +279,7 @@ impl HmacDrbgSha256 {
     /// Returns the cumulative number of bytes generated since instantiation or the last reseed.
     #[inline]
     pub const fn bytes_since_reseed(&self) -> u64 {
-        self.bytes_since_reseed
+        self.bytes_since_reseed as u64
     }
 
     /// Returns `true` if the DRBG is uninitialized or must be reseeded before calling
@@ -285,7 +288,7 @@ impl HmacDrbgSha256 {
     pub const fn needs_reseed(&self) -> bool {
         !self.initialized
             || self.reseed_counter > Self::MAX_RESEED_INTERVAL
-            || self.bytes_since_reseed >= Self::SP800_90C_RESEED_BYTES
+            || self.bytes_since_reseed() >= Self::SP800_90C_RESEED_BYTES
     }
 
     /// Returns whether this instance enforces prediction resistance on every generate call.
@@ -298,7 +301,7 @@ impl HmacDrbgSha256 {
     ///
     /// Reuses a single in-place [`HmacSha256`] slot without allocating or moving key-derived states.
     fn update(&mut self, provided_chunks: &[&[u8]]) {
-        let has_data = provided_chunks.iter().any(|c| !c.is_empty());
+        let mut has_data = false;
         let mut mac = HmacSha256::uninitialized();
 
         // Step 1: K = HMAC(K, V || 0x00 || provided_data)
@@ -307,6 +310,7 @@ impl HmacDrbgSha256 {
         mac.update(&[0x00u8]);
         for &chunk in provided_chunks {
             if !chunk.is_empty() {
+                has_data = true;
                 mac.update(chunk);
             }
         }
@@ -347,17 +351,7 @@ impl HmacDrbgSha256 {
         }
 
         // Step 4: While len(temp) < requested_number_of_bits: V = HMAC(K, V); temp = temp || V.
-        let mut mac = HmacSha256::uninitialized();
-        let mut offset = 0usize;
-        while offset < out.len() {
-            mac.init_into(&self.key);
-            mac.update(&self.val);
-            mac.finalize_into(&mut self.val);
-
-            let take = (out.len() - offset).min(Self::OUT_LEN);
-            out[offset..offset + take].copy_from_slice(&self.val[..take]);
-            offset += take;
-        }
+        HmacSha256::generate_blocks(&self.key, &mut self.val, out);
 
         // Step 6: (K, V) = HMAC_DRBG_Update(additional_input, K, V) for backtracking resistance.
         if additional_input.is_empty() {
@@ -370,7 +364,7 @@ impl HmacDrbgSha256 {
         self.reseed_counter = self.reseed_counter.saturating_add(1);
         self.bytes_since_reseed = self
             .bytes_since_reseed
-            .saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX));
+            .saturating_add(u32::try_from(out.len()).unwrap_or(u32::MAX));
     }
 
     /// Executes the **FIPS 140-3 / SP 800-90A Rev. 1 Section 11.3** DRBG self-test (CAST +
@@ -730,7 +724,8 @@ mod tests {
         assert_ne!(out_a, out_b);
 
         // 0-byte generate still enforces reseed preconditions when needs_reseed() is true.
-        drbg_a.bytes_since_reseed = HmacDrbgSha256::SP800_90C_RESEED_BYTES;
+        drbg_a.bytes_since_reseed =
+            u32::try_from(HmacDrbgSha256::SP800_90C_RESEED_BYTES).expect("reseed threshold fits");
         let k_locked = drbg_a.key;
         let v_locked = drbg_a.val;
         let c_locked = drbg_a.reseed_counter();

@@ -40,21 +40,23 @@ macro_rules! ml_dsa_case {
             // Untrusted verifying-key parsing.
             let _ = $m::VerifyingKey::from_bytes(payload);
 
-            let candidate: Vec<u8> = if xor_into_valid {
+            // Only the masked case needs a private, writable copy of the fixture.
+            let mut sig;
+            let candidate = if xor_into_valid {
                 let Some((offset, mask)) = payload.split_first_chunk::<2>() else {
                     return;
                 };
                 let start = usize::from(u16::from_be_bytes(*offset)) * valid_sig.len() / 65536;
-                let mut sig = valid_sig.clone();
+                sig = valid_sig.clone();
                 for (byte, mask) in sig[start..].iter_mut().zip(mask) {
                     *byte ^= mask;
                 }
-                sig
+                sig.as_slice()
             } else {
-                payload.to_vec()
+                payload
             };
 
-            check_signature(valid_sig, &candidate, |msg, ctx, bytes| verify(vk, msg, ctx, bytes));
+            check_signature(valid_sig, candidate, |msg, ctx, bytes| verify(vk, msg, ctx, bytes));
         }
     };
 }

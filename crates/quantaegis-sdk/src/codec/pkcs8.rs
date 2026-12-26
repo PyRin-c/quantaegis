@@ -35,8 +35,7 @@ const MAX_DER_CONTENT_LEN: usize = 0xFF_FFFF;
 /// Largest complete DER element, including a tag and its length field.
 pub(crate) const MAX_DER_LEN: usize = MAX_DER_CONTENT_LEN + 5;
 
-/// Length in bytes of the DER tag + definite length header for `content_len` content bytes
-/// (same length forms as [`crate::rfc9935::encode_der_tlv`]).
+/// Length in bytes of the DER tag + definite length header for `content_len` content bytes.
 #[inline]
 pub(crate) const fn der_header_len(content_len: usize) -> Result<usize> {
     match content_len {

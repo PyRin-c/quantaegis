@@ -9,8 +9,9 @@
     clippy::cast_sign_loss
 )]
 
+#[cfg(test)]
 use crate::field::add_mod;
-use crate::params::{D, GAMMA2_44, GAMMA2_65_87, Q};
+use crate::params::{D, GAMMA2_44, GAMMA2_65_87, N, Q};
 
 /// FIPS 204 Algorithm 35: `Power2Round(r)`.
 ///
@@ -74,11 +75,11 @@ pub(crate) const fn low_bits<const GAMMA2: u32>(r: u32) -> i32 {
 
 /// FIPS 204 Algorithm 39: `MakeHint(z, r)` (constant-time).
 ///
-/// Returns `1` if `HighBits(r) != HighBits((r + z) mod q)`, else `0`.
+/// Takes canonical `r` and `(r + z) mod q` directly. Both are available to the signer.
 #[inline]
-pub(crate) const fn make_hint<const GAMMA2: u32>(z: u32, r: u32) -> u8 {
+pub(crate) const fn make_hint<const GAMMA2: u32>(r: u32, r_plus_z: u32) -> u8 {
     let r1 = high_bits::<GAMMA2>(r);
-    let v1 = high_bits::<GAMMA2>(add_mod(r, z));
+    let v1 = high_bits::<GAMMA2>(r_plus_z);
     let diff = r1 ^ v1;
     // Non-zero -> 1, zero -> 0 without branching.
     (((diff | diff.wrapping_neg()) >> 31) & 1) as u8
@@ -103,9 +104,54 @@ pub(crate) const fn use_hint<const GAMMA2: u32>(h: u8, r: u32) -> u32 {
     }
 }
 
+/// Applies public, strictly increasing indices validated by `hint_bit_unpack`.
+/// Process the gaps as zero hints without constructing a dense hint row.
+#[inline]
+pub(crate) fn apply_hints<const GAMMA2: u32>(coeffs: &mut [u32; N], indices: &[u8]) {
+    let mut start = 0;
+    for &index in indices {
+        let end = usize::from(index);
+        for c in &mut coeffs[start..end] {
+            *c = high_bits::<GAMMA2>(*c);
+        }
+        coeffs[end] = use_hint::<GAMMA2>(1, coeffs[end]);
+        start = end + 1;
+    }
+    for c in &mut coeffs[start..] {
+        *c = high_bits::<GAMMA2>(*c);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_hints_match_dense_rows() {
+        for indices in [
+            &[][..],
+            &[0],
+            &[255],
+            &[0, 1, 32, 33, 254, 255],
+            &[7, 80, 200],
+        ] {
+            let mut hints = [0u8; N];
+            for &index in indices {
+                hints[usize::from(index)] = 1;
+            }
+            for first in [0, GAMMA2_44, GAMMA2_65_87, Q - 1] {
+                let row = core::array::from_fn(|i| (first + i as u32 * 32_723) % Q);
+                let mut r44 = row;
+                let mut r65 = row;
+                apply_hints::<GAMMA2_44>(&mut r44, indices);
+                apply_hints::<GAMMA2_65_87>(&mut r65, indices);
+                for i in 0..N {
+                    assert_eq!(r44[i], use_hint::<GAMMA2_44>(hints[i], row[i]));
+                    assert_eq!(r65[i], use_hint::<GAMMA2_65_87>(hints[i], row[i]));
+                }
+            }
+        }
+    }
 
     fn decompose_ref(r: u32, gamma2: u32) -> (u32, i32) {
         let alpha = 2 * gamma2;
@@ -165,13 +211,13 @@ mod tests {
         ] {
             for &delta in &[-50_000i32, -1, 0, 1, 50_000] {
                 let z = crate::field::from_signed_small(delta);
-                let h44 = make_hint::<GAMMA2_44>(z, r);
+                let h44 = make_hint::<GAMMA2_44>(r, add_mod(r, z));
                 assert_eq!(
                     use_hint::<GAMMA2_44>(h44, r),
                     high_bits::<GAMMA2_44>(add_mod(r, z))
                 );
 
-                let h65 = make_hint::<GAMMA2_65_87>(z, r);
+                let h65 = make_hint::<GAMMA2_65_87>(r, add_mod(r, z));
                 assert_eq!(
                     use_hint::<GAMMA2_65_87>(h65, r),
                     high_bits::<GAMMA2_65_87>(add_mod(r, z))

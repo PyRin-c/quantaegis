@@ -85,6 +85,38 @@ def test_rotation_keeps_both_wire_keys_of_the_same_algorithm() -> None:
         AgileSignature.verify_with_keyring([new_vk], b"release", sig, ctx=b"rotation", policy=CRYPTREC)
 
 
+def test_envelope_keyring_validates_keys_past_the_attempt_limit() -> None:
+    pk, key = Envelope.generate_keypair("ml-kem-768", policy=CRYPTREC)
+    _, other = Envelope.generate_keypair("ml-kem-768", policy=CRYPTREC)
+    _, unrelated = Envelope.generate_keypair("x-wing", policy=HYBRID)
+    env = Envelope.seal(pk, b"rotation", aad=AAD, policy=CRYPTREC)
+    ring = [unrelated] + [other] * 63 + [key]
+    assert Envelope.open_with_keyring(ring, env, aad=AAD, policy=CRYPTREC) == b"rotation"
+    with pytest.raises(DecryptionError):
+        Envelope.open_with_keyring([other] * 64 + [key], env, aad=AAD, policy=CRYPTREC)
+    # A valid wire header with a truncated payload must still fail before any decryption.
+    with pytest.raises(InvalidKeyError):
+        Envelope.open_with_keyring([key] * 64 + [key[:-1]], env, aad=AAD, policy=CRYPTREC)
+
+
+def test_signature_keyring_checks_the_tail_and_counts_only_matching_keys() -> None:
+    vk, sk = AgileSignature.generate_keypair("ml-dsa-65", CRYPTREC)
+    other, _ = AgileSignature.generate_keypair("ml-dsa-65", CRYPTREC)
+    unrelated, _ = AgileSignature.generate_keypair("ml-dsa-87", CRYPTREC)
+    sig = AgileSignature.sign(sk, b"data", ctx=AAD, policy=CRYPTREC)
+    ring = [unrelated] + [other] * 63 + [vk]
+    assert AgileSignature.verify_with_keyring(
+        ring, b"data", sig, ctx=AAD, policy=CRYPTREC
+    ) == "ML-DSA-65"
+    for keys in ([], [other] * 64 + [vk]):
+        with pytest.raises(VerificationError):
+            AgileSignature.verify_with_keyring(keys, b"data", sig, ctx=AAD, policy=CRYPTREC)
+    with pytest.raises(InvalidKeyError):
+        AgileSignature.verify_with_keyring(
+            [vk] * 64 + [vk[:-1]], b"data", sig, ctx=AAD, policy=CRYPTREC
+        )
+
+
 def test_envelope_keyring_ignores_legacy_keys_of_other_algorithms() -> None:
     legacy_pk, legacy_sk = Envelope.generate_keypair("ml-kem-768", policy=CRYPTREC)
     new_pk, new_sk = Envelope.generate_keypair("x-wing", policy=HYBRID)
@@ -573,9 +605,11 @@ def test_pkcs8_version1_keys_with_public_key_are_imported() -> None:
 )
 def test_shake_output_length_is_bounded(xof, reference) -> None:
     assert xof(b"x", 0) == b""
+    for n in (262143, 262144, 262145, 524315):
+        assert xof(b"x", n) == reference(b"x").digest(n)
     out = xof(b"x", MAX_XOF_OUTPUT)
     assert len(out) == MAX_XOF_OUTPUT
-    assert out[:64] == reference(b"x").digest(64)
+    assert out == reference(b"x").digest(MAX_XOF_OUTPUT)
 
     with pytest.raises(QuantAegisError):
         xof(b"x", MAX_XOF_OUTPUT + 1)

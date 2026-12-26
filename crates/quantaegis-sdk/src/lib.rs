@@ -36,7 +36,7 @@ pub use keyring::{
 };
 pub use policy::SecurityPolicy;
 pub use signature_agility::{
-    AgileSignature, AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey,
+    AgileSignature, AgileSignatureRef, AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey,
 };
 
 #[cfg(feature = "os-rng")]
@@ -50,5 +50,75 @@ pub(crate) struct OsRng;
 impl CryptoRng for OsRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
         getrandom::fill(dest).map_err(|_| Error::RngFailure)
+    }
+}
+
+#[cfg(test)]
+mod test_rng {
+    use quantaegis_core::{CryptoRng, Result};
+    use quantaegis_sha3::{Shake128, Shake128Reader};
+
+    // Reproducible key fixtures for codec tests, including builds without os-rng.
+    pub(crate) struct TestRng(Shake128Reader);
+
+    impl TestRng {
+        pub(crate) fn new() -> Self {
+            Self(Shake128::new().finalize_xof())
+        }
+    }
+
+    impl CryptoRng for TestRng {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+            self.0.squeeze(dest);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn boxed_key_generation_propagates_partial_rng_failure() {
+        use super::{
+            AgileKeyPair, AgileSigningKeyPair, KemAlgorithm, SecurityPolicy, SignatureAlgorithm,
+        };
+        use quantaegis_core::Error;
+        struct FailOn(usize);
+        impl CryptoRng for FailOn {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+                self.0 -= 1;
+                let len = if self.0 == 0 {
+                    dest.len() / 2
+                } else {
+                    dest.len()
+                };
+                dest[..len].fill(0x19);
+                if self.0 == 0 {
+                    Err(Error::RngFailure)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let p = SecurityPolicy::Permissive;
+        for alg in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+        ] {
+            for fail_at in [1, 2] {
+                assert_eq!(
+                    AgileKeyPair::generate_with_rng(p, alg, &mut FailOn(fail_at)).err(),
+                    Some(Error::RngFailure)
+                );
+            }
+        }
+        for alg in [
+            SignatureAlgorithm::MlDsa44,
+            SignatureAlgorithm::MlDsa65,
+            SignatureAlgorithm::MlDsa87,
+        ] {
+            assert_eq!(
+                AgileSigningKeyPair::generate_with_rng(p, alg, &mut FailOn(1)).err(),
+                Some(Error::RngFailure)
+            );
+        }
     }
 }

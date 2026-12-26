@@ -51,7 +51,8 @@ static int test_ml_kem_768(void) {
     quantaegis_status_t rc = quantaegis_ml_kem_768_keygen(ek, sizeof(ek), dk, sizeof(dk));
     if (rc != QUANTAEGIS_OK) {
         fprintf(stderr, "ML-KEM-768 keygen failed: %s\n", quantaegis_status_message(rc));
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
 
     rc = quantaegis_ml_kem_768_encaps(ek, sizeof(ek), ct, sizeof(ct), ss_enc, sizeof(ss_enc));
@@ -99,7 +100,8 @@ static int test_xwing(void) {
     quantaegis_status_t rc = quantaegis_xwing_keygen(ek, sizeof(ek), dk, sizeof(dk));
     if (rc != QUANTAEGIS_OK) {
         fprintf(stderr, "X-Wing keygen failed: %s\n", quantaegis_status_message(rc));
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
 
     rc = quantaegis_xwing_encaps(ek, sizeof(ek), ct, sizeof(ct), ss_enc, sizeof(ss_enc));
@@ -145,7 +147,8 @@ static int test_ml_dsa_65(void) {
     quantaegis_status_t rc = quantaegis_ml_dsa_65_keygen(pk, sizeof(pk), sk, sizeof(sk));
     if (rc != QUANTAEGIS_OK) {
         fprintf(stderr, "ML-DSA-65 keygen failed: %s\n", quantaegis_status_message(rc));
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
 
     rc = quantaegis_ml_dsa_65_sign(
@@ -203,7 +206,8 @@ static int test_mldsa65_ed25519(void) {
     quantaegis_status_t rc = quantaegis_mldsa65_ed25519_keygen(pk, sizeof(pk), sk, sizeof(sk));
     if (rc != QUANTAEGIS_OK) {
         fprintf(stderr, "MLDSA65-Ed25519 keygen failed: %s\n", quantaegis_status_message(rc));
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
 
     rc = quantaegis_mldsa65_ed25519_sign(
@@ -282,8 +286,8 @@ static int test_slh_dsa_shake_128f(void) {
     quantaegis_status_t rc = quantaegis_slh_dsa_shake_128f_keygen(pk, sizeof(pk), sk, sizeof(sk));
     if (rc != QUANTAEGIS_OK) {
         fprintf(stderr, "SLH-DSA-SHAKE-128f keygen failed: %s\n", quantaegis_status_message(rc));
-        free(sig);
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
 
     rc = quantaegis_slh_dsa_shake_128f_sign(

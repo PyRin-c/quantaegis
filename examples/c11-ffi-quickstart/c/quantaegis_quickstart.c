@@ -187,7 +187,6 @@ static int read_file_bounded(
     uint8_t *buf = NULL;
     size_t cap = 0u;
     size_t total = 0u;
-    uint8_t chunk[4096];
     int status = -1;
 
     *out_buf = NULL;
@@ -204,44 +203,42 @@ static int read_file_bounded(
     }
 
     for (;;) {
-        size_t remaining_plus_one = (max_bytes - total) + 1u;
-        size_t req = remaining_plus_one < sizeof(chunk) ? remaining_plus_one : sizeof(chunk);
-        size_t n = fread(chunk, 1u, req, fp);
-
-        if (n > 0u) {
-            if (n > max_bytes - total) {
+        if (total == cap) {
+            /* Probe before growing. At the limit, read exactly one more byte. */
+            int next = fgetc(fp);
+            if (next == EOF) {
+                if (ferror(fp)) {
+                    goto cleanup;
+                }
+                break;
+            }
+            if (total == max_bytes) {
                 *out_too_large = 1;
                 status = 1;
                 goto cleanup;
             }
-            if (total + n > cap) {
-                size_t new_cap = cap == 0u ? 256u : cap;
-                while (new_cap < total + n) {
-                    if (new_cap >= max_bytes) {
-                        new_cap = max_bytes;
-                        break;
-                    }
-                    if (new_cap > max_bytes / 2u) {
-                        new_cap = max_bytes;
-                    } else {
-                        new_cap *= 2u;
-                    }
+            size_t new_cap = max_bytes;
+            if (cap == 0u) {
+                if (new_cap > 256u) {
+                    new_cap = 256u;
                 }
-                uint8_t *grown = (uint8_t *)realloc(buf, new_cap);
-                if (grown == NULL) {
-                    status = -1;
-                    goto cleanup;
-                }
-                buf = grown;
-                cap = new_cap;
+            } else if (cap <= max_bytes / 2u) {
+                new_cap = cap * 2u;
             }
-            memcpy(buf + total, chunk, n);
-            total += n;
+            uint8_t *grown = (uint8_t *)realloc(buf, new_cap);
+            if (grown == NULL) {
+                goto cleanup;
+            }
+            buf = grown;
+            cap = new_cap;
+            buf[total++] = (uint8_t)next;
         }
 
-        if (n < req) {
+        if (total < cap) {
+            /* Read directly into the unused tail of the bounded allocation. */
+            size_t n = fread(buf + total, 1u, cap - total, fp);
+            total += n;
             if (ferror(fp)) {
-                status = -1;
                 goto cleanup;
             }
             if (feof(fp)) {
@@ -599,17 +596,17 @@ cleanup:
     return exit_code;
 }
 
-static int print_hex_lower_checked(const uint8_t *data, size_t len) {
+/* Reuse the line buffer before the first input read. Only the public EK is printed. */
+static int print_hex_lower_checked(const uint8_t *data, size_t len, char *line, size_t capacity) {
     static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0u; i < len; ++i) {
-        if (putchar(hex[(data[i] >> 4) & 0x0Fu]) == EOF) {
-            return 1;
-        }
-        if (putchar(hex[data[i] & 0x0Fu]) == EOF) {
-            return 1;
-        }
+    if (len > capacity / 2u) {
+        return 1;
     }
-    return 0;
+    for (size_t i = 0u; i < len; ++i) {
+        line[2u * i] = hex[data[i] >> 4];
+        line[2u * i + 1u] = hex[data[i] & 0x0Fu];
+    }
+    return fwrite(line, 1u, 2u * len, stdout) == 2u * len ? 0 : 1;
 }
 
 static int flush_stdout_checked(void) {
@@ -694,7 +691,7 @@ static int cmd_xwing_responder(void) {
     }
 
     if (printf("EK ") < 0
-        || print_hex_lower_checked(ek, sizeof(ek)) != 0
+        || print_hex_lower_checked(ek, sizeof(ek), line, sizeof(line)) != 0
         || putchar('\n') == EOF
         || flush_stdout_checked() != 0) {
         fprintf(stderr, "[stage:kem] failed writing public ek to stdout\n");
@@ -789,7 +786,7 @@ static int cmd_xwing_harness(void) {
     }
 
     if (printf("EK ") < 0
-        || print_hex_lower_checked(ek, sizeof(ek)) != 0
+        || print_hex_lower_checked(ek, sizeof(ek), line, sizeof(line)) != 0
         || putchar('\n') == EOF
         || flush_stdout_checked() != 0) {
         fprintf(stderr, "[stage:kem] failed writing public ek to stdout\n");

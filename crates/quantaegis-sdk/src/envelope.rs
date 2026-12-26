@@ -16,22 +16,23 @@
 //! - Supports zero-downtime migration via [`Envelope::open_with_keyring`].
 
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{AeadInOut, KeyInit, inout::InOutBuf};
 use chacha20poly1305::ChaCha20Poly1305;
-use quantaegis_core::{CryptoRng, Error, Result, SecretBytes};
+use quantaegis_core::{CryptoRng, Error, Result, SecretBytes, Zeroize};
 use quantaegis_sha3::Shake256;
 
 #[cfg(feature = "os-rng")]
 use crate::OsRng;
 use crate::agility::{AgilePublicKey, AgileSecretKey};
 use crate::algorithm::{AeadAlgorithm, KemAlgorithm};
+use crate::codec::SecretVec;
 use crate::keyring::DEFAULT_MAX_KEYRING_ATTEMPTS;
 use crate::policy::SecurityPolicy;
 
 const ENVELOPE_MAGIC: &[u8; 4] = b"QAEN";
 const ENVELOPE_VERSION: u8 = 0x01;
 const KDF_DOMAIN: &[u8] = b"quantaegis-sdk-envelope-v1";
-const FIXED_HEADER_LEN: usize = 10; // 4 (magic) + 1 (ver) + 2 (kem) + 1 (aead) + 2 (ct_len)
+pub(crate) const FIXED_HEADER_LEN: usize = 10; // 4 (magic) + 1 (ver) + 2 (kem) + 1 (aead) + 2 (ct_len)
 
 /// Parsed envelope header metadata (inspectable before decryption for routing / CBOM telemetry).
 ///
@@ -118,45 +119,54 @@ impl Envelope {
         associated_data: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>> {
-        let (kem_ct, ss) = recipient.encaps_with_rng(policy, rng)?;
-        let ct_len_u16 = u16::try_from(kem_ct.len()).map_err(|_| Error::EncryptionFailed)?;
+        let ((mut packet, packet_len), ss) =
+            recipient.encaps_with_output(policy, rng, |kem_ct| {
+                let ct_len_u16 =
+                    u16::try_from(kem_ct.len()).map_err(|_| Error::EncryptionFailed)?;
 
-        let mut header = Vec::with_capacity(FIXED_HEADER_LEN + kem_ct.len());
-        header.extend_from_slice(ENVELOPE_MAGIC);
-        header.push(ENVELOPE_VERSION);
-        header.extend_from_slice(&recipient.algorithm().wire_id().to_be_bytes());
-        header.push(aead.wire_id());
-        header.extend_from_slice(&ct_len_u16.to_be_bytes());
-        header.extend_from_slice(&kem_ct);
-
-        let bound_aad = build_bound_aad(&header, associated_data);
-        let (key, nonce) = derive_aead_key_and_nonce(&header, ss.expose_secret());
+                // QAEN v1 stores the tag after the ciphertext. Reserve the complete packet
+                // before key derivation so the payload never needs a second allocation.
+                let header_len = FIXED_HEADER_LEN + kem_ct.len();
+                let packet_len = header_len
+                    .checked_add(plaintext.len())
+                    .and_then(|n| n.checked_add(aead.tag_len()))
+                    .ok_or(Error::EncryptionFailed)?;
+                let mut packet = Vec::new();
+                packet
+                    .try_reserve_exact(packet_len)
+                    .map_err(|_| Error::EncryptionFailed)?;
+                packet.extend_from_slice(ENVELOPE_MAGIC);
+                packet.push(ENVELOPE_VERSION);
+                packet.extend_from_slice(&recipient.algorithm().wire_id().to_be_bytes());
+                packet.push(aead.wire_id());
+                packet.extend_from_slice(&ct_len_u16.to_be_bytes());
+                packet.extend_from_slice(kem_ct);
+                Ok((packet, packet_len))
+            })?;
+        let header_len = packet.len();
+        let bound_aad = build_bound_aad(&packet, associated_data);
+        let (key, nonce) = derive_aead_key_and_nonce(&packet, ss.expose_secret());
         drop(ss);
-        let payload = Payload {
-            msg: plaintext,
-            aad: &bound_aad,
-        };
 
-        let aead_ct = match aead {
+        // Keep the input borrowed and wipe any partial output on failure.
+        packet.resize(packet_len, 0);
+        let mut packet = SecretVec::from_vec(packet);
+        let (ciphertext, tag_out) = packet[header_len..].split_at_mut(plaintext.len());
+        let io = InOutBuf::new(plaintext, ciphertext).map_err(|_| Error::EncryptionFailed)?;
+        let tag = match aead {
             AeadAlgorithm::Aes256Gcm => {
                 let cipher = Aes256Gcm::new(key.expose_secret().into());
-                cipher
-                    .encrypt(nonce.expose_secret().into(), payload)
-                    .map_err(|_| Error::EncryptionFailed)?
+                cipher.encrypt_inout_detached(nonce.expose_secret().into(), &bound_aad, io)
             }
             AeadAlgorithm::ChaCha20Poly1305 => {
                 let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
-                cipher
-                    .encrypt(nonce.expose_secret().into(), payload)
-                    .map_err(|_| Error::EncryptionFailed)?
+                cipher.encrypt_inout_detached(nonce.expose_secret().into(), &bound_aad, io)
             }
-        };
-
+        }
+        .map_err(|_| Error::EncryptionFailed)?;
         drop((key, nonce));
-
-        let mut out = header;
-        out.extend_from_slice(&aead_ct);
-        Ok(out)
+        tag_out.copy_from_slice(&tag);
+        Ok(packet.into_vec())
     }
 
     /// Encrypts `plaintext` for `recipient` under `policy`, binding optional `associated_data`.
@@ -203,7 +213,6 @@ impl Envelope {
         }
 
         let header_bytes = &envelope[..header_end];
-        let kem_ct = &envelope[FIXED_HEADER_LEN..header_end];
         let aead_ct = &envelope[header_end..];
         let bound_aad = build_bound_aad(header_bytes, aad);
 
@@ -212,17 +221,17 @@ impl Envelope {
             recipient_secret,
             hdr.aead,
             header_bytes,
-            kem_ct,
             aead_ct,
             &bound_aad,
+            &mut None,
         )
     }
 
     /// Attempts decryption across a keyring of active/previous keys for zero-downtime key rotation
     /// and algorithm migration (e.g., transitioning from `ML-KEM-768` to `X-Wing` or `ML-KEM-1024`).
     ///
-    /// Parses the envelope header and builds the bound AAD once, filters to keys matching the
-    /// envelope's KEM algorithm, and tries at most [`DEFAULT_MAX_KEYRING_ATTEMPTS`] matching keys.
+    /// Parses the envelope header once and builds the bound AAD on the first matching key.
+    /// Tries at most [`DEFAULT_MAX_KEYRING_ATTEMPTS`] keys matching the envelope's KEM algorithm.
     /// For indexed multi-algorithm storage, unknown-frame tolerance, and configurable attempt
     /// budgets, use [`crate::KemKeyring`].
     pub fn open_with_keyring(
@@ -243,27 +252,22 @@ impl Envelope {
         }
 
         let header_bytes = &envelope[..header_end];
-        let kem_ct = &envelope[FIXED_HEADER_LEN..header_end];
         let aead_ct = &envelope[header_end..];
-        let bound_aad = build_bound_aad(header_bytes, aad);
-
-        let mut attempts = 0usize;
-        for key in keyring {
-            if key.algorithm() != hdr.kem {
-                continue;
-            }
-            if attempts >= DEFAULT_MAX_KEYRING_ATTEMPTS {
-                break;
-            }
-            attempts += 1;
+        let mut bound_aad = None;
+        let mut spare = None;
+        for key in keyring
+            .iter()
+            .filter(|key| key.algorithm() == hdr.kem)
+            .take(DEFAULT_MAX_KEYRING_ATTEMPTS)
+        {
             if let Ok(pt) = decrypt_with_key(
                 policy,
                 key,
                 hdr.aead,
                 header_bytes,
-                kem_ct,
                 aead_ct,
-                &bound_aad,
+                bound_aad.get_or_insert_with(|| build_bound_aad(header_bytes, aad)),
+                &mut spare,
             ) {
                 return Ok(pt);
             }
@@ -277,29 +281,42 @@ pub(crate) fn decrypt_with_key(
     recipient_secret: &AgileSecretKey,
     aead: AeadAlgorithm,
     header_bytes: &[u8],
-    kem_ct: &[u8],
     aead_ct: &[u8],
     bound_aad: &[u8],
+    spare: &mut Option<SecretVec>,
 ) -> Result<Vec<u8>> {
-    let ss = recipient_secret.decaps(policy, kem_ct)?;
+    let ss = recipient_secret.decaps(policy, &header_bytes[FIXED_HEADER_LEN..])?;
     let (key, nonce) = derive_aead_key_and_nonce(header_bytes, ss.expose_secret());
     drop(ss);
-    let payload = Payload {
-        msg: aead_ct,
-        aad: bound_aad,
-    };
 
-    match aead {
+    // QAEN v1 appends a 16-byte tag for both algorithms. Borrow the ciphertext
+    // and allocate only the plaintext, after successful KEM validation.
+    let (ciphertext, tag) = aead_ct
+        .split_last_chunk::<16>()
+        .ok_or(Error::InvalidCiphertext)?;
+    let mut plaintext = spare
+        .take()
+        .unwrap_or_else(|| SecretVec::zeroed(ciphertext.len()));
+    let io = InOutBuf::new(ciphertext, &mut plaintext).map_err(|_| Error::AuthenticationFailed)?;
+    let verified = match aead {
         AeadAlgorithm::Aes256Gcm => {
             let cipher = Aes256Gcm::new(key.expose_secret().into());
-            cipher.decrypt(nonce.expose_secret().into(), payload)
+            cipher.decrypt_inout_detached(nonce.expose_secret().into(), bound_aad, io, tag.into())
         }
         AeadAlgorithm::ChaCha20Poly1305 => {
             let cipher = ChaCha20Poly1305::new(key.expose_secret().into());
-            cipher.decrypt(nonce.expose_secret().into(), payload)
+            cipher.decrypt_inout_detached(nonce.expose_secret().into(), bound_aad, io, tag.into())
         }
+    };
+    drop((key, nonce));
+    if verified.is_err() {
+        // Do not rely on either cipher leaving its output untouched on failure.
+        // Only a cleared buffer may survive until the next attempt on this packet.
+        plaintext.zeroize();
+        *spare = Some(plaintext);
+        return Err(Error::AuthenticationFailed);
     }
-    .map_err(|_| Error::AuthenticationFailed)
+    Ok(plaintext.into_vec())
 }
 
 pub(crate) fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
@@ -339,14 +356,126 @@ pub(crate) fn build_bound_aad_pub(header_bytes: &[u8], caller_aad: &[u8]) -> Vec
     build_bound_aad(header_bytes, caller_aad)
 }
 
-pub(crate) const fn fixed_header_len() -> usize {
-    FIXED_HEADER_LEN
-}
-
 #[cfg(all(test, feature = "os-rng"))]
 mod tests {
     use super::*;
     use crate::agility::AgileKeyPair;
+    use aes_gcm::aead::{Aead, Payload};
+
+    #[test]
+    fn only_cleared_storage_is_reused_between_key_attempts() -> Result<()> {
+        let policy = SecurityPolicy::Permissive;
+        let pair = AgileKeyPair::generate(policy, KemAlgorithm::MlKem768)?;
+        let other = AgileKeyPair::generate(policy, KemAlgorithm::MlKem768)?;
+        for alg in [AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305] {
+            let msg = [0x77; 257];
+            let packet = Envelope::seal(policy, &pair.public, alg, &msg, b"bound")?;
+            let (_, end) = parse_header(&packet)?;
+            let (header, sealed) = packet.split_at(end);
+            let aad = build_bound_aad(header, b"bound");
+            // An implementation may leave its destination untouched on failure.
+            // Start with nonzero bytes so this also tests the SDK's own wipe.
+            let storage = SecretVec::from_vec(vec![0xa5; msg.len()]);
+            let address = storage.as_ptr();
+            let mut spare = Some(storage);
+            for _ in 0..2 {
+                assert_eq!(
+                    decrypt_with_key(policy, &other.secret, alg, header, sealed, &aad, &mut spare),
+                    Err(Error::AuthenticationFailed)
+                );
+                let cleared = spare.as_mut().ok_or(Error::AuthenticationFailed)?;
+                assert_eq!(cleared.as_ptr(), address);
+                assert!(cleared.iter().all(|&b| b == 0));
+                cleared.fill(0x5a);
+            }
+            let result =
+                decrypt_with_key(policy, &pair.secret, alg, header, sealed, &aad, &mut spare)?;
+            assert_eq!(result.as_ptr(), address);
+            assert_eq!(result, msg);
+            assert!(spare.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seal_and_encaps_validate_policy_before_drawing_randomness() -> Result<()> {
+        struct Fail(usize);
+        impl CryptoRng for Fail {
+            fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<()> {
+                self.0 += 1;
+                bytes.fill(0xee);
+                Err(Error::RngFailure)
+            }
+        }
+        let policy = SecurityPolicy::Permissive;
+        for kem in [
+            KemAlgorithm::MlKem512,
+            KemAlgorithm::MlKem768,
+            KemAlgorithm::MlKem1024,
+            KemAlgorithm::XWing,
+        ] {
+            let pair = AgileKeyPair::generate(policy, kem)?;
+            for p in [SecurityPolicy::HybridRequired, policy] {
+                let mut rng = Fail(0);
+                let (expected, calls) = if p.validate_kem(kem).is_err() {
+                    (Error::PolicyViolation, 0)
+                } else {
+                    (Error::RngFailure, 1)
+                };
+                assert_eq!(
+                    pair.public.encaps_with_rng(p, &mut rng).err(),
+                    Some(expected)
+                );
+                assert_eq!(rng.0, calls);
+                assert_eq!(
+                    Envelope::seal_with_rng(
+                        p,
+                        &pair.public,
+                        AeadAlgorithm::Aes256Gcm,
+                        b"",
+                        b"",
+                        &mut rng
+                    ),
+                    Err(expected)
+                );
+                assert_eq!(rng.0, calls * 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seal_matches_combined_aead_at_block_boundaries() -> Result<()> {
+        let policy = SecurityPolicy::Permissive;
+        let kp = AgileKeyPair::generate(policy, KemAlgorithm::MlKem768)?;
+        let aad = b"\0order=42";
+        for aead in [AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305] {
+            for len in [0, 1, 15, 16, 17, 63, 64, 65, 65_536] {
+                let msg = vec![0xa5; len];
+                let packet = Envelope::seal(policy, &kp.public, aead, &msg, aad)?;
+                let header_len = FIXED_HEADER_LEN + kp.public.algorithm().ciphertext_len();
+                let (header, sealed) = packet.split_at(header_len);
+                let ss = kp.secret.decaps(policy, &header[FIXED_HEADER_LEN..])?;
+                let (key, nonce) = derive_aead_key_and_nonce(header, ss.expose_secret());
+                let bound = build_bound_aad(header, aad);
+                let payload = Payload {
+                    msg: &msg,
+                    aad: &bound,
+                };
+                let expected = match aead {
+                    AeadAlgorithm::Aes256Gcm => Aes256Gcm::new(key.expose_secret().into())
+                        .encrypt(nonce.expose_secret().into(), payload),
+                    AeadAlgorithm::ChaCha20Poly1305 => {
+                        ChaCha20Poly1305::new(key.expose_secret().into())
+                            .encrypt(nonce.expose_secret().into(), payload)
+                    }
+                }
+                .map_err(|_| Error::EncryptionFailed)?;
+                assert_eq!(sealed, expected);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn envelope_roundtrip_all_kems_and_aeads() {
@@ -458,6 +587,15 @@ mod tests {
 
         // Zero-downtime keyring accepts both under CRYPTREC Category 3+ policy
         let ring = [&new_kp.secret, &old_kp.secret];
+        assert_eq!(
+            Envelope::open_with_keyring(
+                SecurityPolicy::CryptrecCategory3Plus,
+                &[&new_kp.secret],
+                &env_old,
+                b"ctx",
+            ),
+            Err(Error::AuthenticationFailed)
+        );
         assert_eq!(
             Envelope::open_with_keyring(
                 SecurityPolicy::CryptrecCategory3Plus,

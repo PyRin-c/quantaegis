@@ -10,41 +10,46 @@ use crate::shake_hash::{finish_t_l, hash_f, init_t_l, prf};
 /// FIPS 205 Algorithm 4: `base_2b(X, b, out_len)` for `1 <= b <= 16`.
 ///
 /// Extracts `out_len` big-endian `b`-bit integers from `x`.
-pub(crate) fn base_2b(x: &[u8], b: usize, out: &mut [u32]) {
+pub(crate) fn base_2b(x: &[u8], b: usize, out_len: usize) -> impl Iterator<Item = u32> {
     let mut in_idx = 0usize;
     let mut bits = 0usize;
     let mut total = 0u32;
     let mask = (1u32 << b) - 1;
-    for dst in out.iter_mut() {
+    (0..out_len).map(move |_| {
         while bits < b {
             total = (total << 8) | u32::from(x[in_idx]);
             in_idx += 1;
             bits += 8;
         }
         bits -= b;
-        *dst = (total >> bits) & mask;
-    }
+        (total >> bits) & mask
+    })
 }
 
 /// Computes all `WOTS_LEN = 2*N + 3` base-16 message + checksum digits for an `N`-byte message.
-fn wots_message_digits<const N: usize, const WOTS_LEN: usize>(msg: &[u8; N]) -> [u32; WOTS_LEN] {
+fn wots_message_digits<const N: usize, const WOTS_LEN: usize>(msg: &[u8; N]) -> [u8; WOTS_LEN] {
     let len1 = 2 * N;
     debug_assert_eq!(WOTS_LEN, len1 + LEN2);
 
-    let mut digits = [0u32; WOTS_LEN];
-    base_2b(msg, 4, &mut digits[..len1]);
-
-    let mut csum = 0u32;
-    for &d in &digits[..len1] {
+    // Each base-16 digit fits in one byte. Sum the checksum as we unpack.
+    let mut digits = [0u8; WOTS_LEN];
+    let (message, checksum) = digits.split_at_mut(len1);
+    let mut csum = 0u16;
+    for (dst, d) in message.iter_mut().zip(base_2b(msg, 4, len1)) {
         #[allow(clippy::cast_possible_truncation)]
         {
-            csum += (W as u32 - 1) - d;
+            *dst = d as u8;
+            csum += (W - 1) as u16 - u16::from(*dst);
         }
     }
-    // For lg_w = 4, len_2 = 3: shift left by (8 - ((3 * 4) % 8)) % 8 = 4 bits into 2 bytes.
-    #[allow(clippy::cast_possible_truncation)]
-    let csum_bytes = ((csum << 4) as u16).to_be_bytes();
-    base_2b(&csum_bytes, 4, &mut digits[len1..]);
+    // Align the three checksum digits to the most significant 12 bits.
+    let csum_bytes = (csum << 4).to_be_bytes();
+    for (dst, d) in checksum.iter_mut().zip(base_2b(&csum_bytes, 4, LEN2)) {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *dst = d as u8;
+        }
+    }
     digits
 }
 
@@ -127,7 +132,7 @@ pub(crate) fn wots_sign<const N: usize, const WOTS_LEN: usize>(
         sk_adrs.set_chain_address(chain_idx);
         let mut sk_i = prf(pk_seed, sk_seed, &sk_adrs);
         hash_adrs.set_chain_address(chain_idx);
-        let sig_i = chain(&sk_i, 0, steps, pk_seed, &mut hash_adrs);
+        let sig_i = chain(&sk_i, 0, u32::from(steps), pk_seed, &mut hash_adrs);
         sk_i.zeroize();
         sig_out[i * N..(i + 1) * N].copy_from_slice(&sig_i);
     }
@@ -152,14 +157,15 @@ pub(crate) fn wots_pk_from_sig<const N: usize, const WOTS_LEN: usize>(
     let mut t_l = Shake256::new();
     init_t_l(&mut t_l, pk_seed, &pk_adrs);
 
-    for (i, &d) in digits.iter().enumerate() {
+    // Use the fixed span so wasm32 never divides a dynamic length by 24.
+    let (nodes, _) = sig[..WOTS_LEN * N].as_chunks::<N>();
+    for (i, &digit) in digits.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         let chain_idx = i as u32;
         hash_adrs.set_chain_address(chain_idx);
-        let mut sig_i = [0u8; N];
-        sig_i.copy_from_slice(&sig[i * N..(i + 1) * N]);
+        let d = u32::from(digit);
         #[allow(clippy::cast_possible_truncation)]
-        let end_node = chain(&sig_i, d, (W as u32 - 1) - d, pk_seed, &mut hash_adrs);
+        let end_node = chain(&nodes[i], d, (W as u32 - 1) - d, pk_seed, &mut hash_adrs);
         t_l.update(&end_node);
     }
 
@@ -173,13 +179,9 @@ mod tests {
 
     #[test]
     fn base_2b_matches_fips_205_examples() {
-        let mut out = [0u32; 4];
-        base_2b(&[0x12, 0x34], 4, &mut out);
-        assert_eq!(out, [1, 2, 3, 4]);
+        assert!(base_2b(&[0x12, 0x34], 4, 4).eq([1, 2, 3, 4]));
 
-        let mut out6 = [0u32; 4];
-        base_2b(&[0xFC, 0x0F, 0xC0], 6, &mut out6);
-        assert_eq!(out6, [63, 0, 63, 0]);
+        assert!(base_2b(&[0xFC, 0x0F, 0xC0], 6, 4).eq([63, 0, 63, 0]));
     }
 
     #[test]

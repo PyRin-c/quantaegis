@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
@@ -259,7 +260,7 @@ test("WASM loader supports Response and Promise<Response> with fallback", async 
   );
 });
 
-test("SHAKE256 validates the wasm32 slice limit before allocation or narrowing", async () => {
+test("SHAKE256 and key conversions validate the wasm32 slice limit before allocation or narrowing", async () => {
   const allocs = [];
   const { glue } = await initWithExports(() => ({
     quantaegis_wasm_abi_version: () => 2,
@@ -277,6 +278,10 @@ test("SHAKE256 validates the wasm32 slice limit before allocation or narrowing",
     () => glue.shake256("", max),
     (err) => err instanceof QuantAegisWasmError && err.code === -99,
   );
+  // Simulate the length without reserving 2 GiB. The frame also needs its length and header.
+  const huge = Object.defineProperty(new Uint8Array(), "length", { value: max });
+  assert.throws(() => glue.AgileKem.secretFromRaw("xwing", huge), { code: -99 });
+  assert.throws(() => glue.AgileKem.publicToRaw(huge), { code: -99 });
   assert.deepEqual(allocs, [max]);
 });
 
@@ -303,15 +308,17 @@ test("WASM raw hashes preserve null and oversized-length status codes", async ()
  * release. `tracker.reset(n)` makes the n-th allocation (1-based; 0 = never) return null, exactly
  * as `quantaegis_wasm_alloc` does when the Rust allocator is out of memory.
  */
-async function createTrackedInstance() {
+async function createTrackedInstance({ growAfterAlloc = false } = {}) {
   const tracker = {
     failAt: 0,
     allocCalls: 0,
+    scrubs: 0,
     /** @type {{ ptr: number, len: number }[]} */ allocs: [],
     /** @type {{ ptr: number, len: number, zeroized: boolean }[]} */ frees: [],
     reset(failAt = 0) {
       this.failAt = failAt;
       this.allocCalls = 0;
+      this.scrubs = 0;
       this.allocs = [];
       this.frees = [];
     },
@@ -321,11 +328,16 @@ async function createTrackedInstance() {
     const real = instance.exports;
     return {
       ...real,
+      quantaegis_wasm_scrub_stack() {
+        tracker.scrubs += 1;
+        real.quantaegis_wasm_scrub_stack();
+      },
       quantaegis_wasm_alloc(len) {
         tracker.allocCalls += 1;
         if (tracker.allocCalls === tracker.failAt) return 0;
         const ptr = real.quantaegis_wasm_alloc(len);
         if (ptr !== 0) tracker.allocs.push({ ptr: ptr >>> 0, len });
+        if (growAfterAlloc && ptr !== 0) real.memory.grow(1);
         return ptr;
       },
       quantaegis_wasm_free(ptr, len) {
@@ -361,6 +373,120 @@ function assertReleasedOnce(tracker, kinds, label) {
   assert.equal(tracker.frees.length, tracker.allocs.length, `${label}: released an unknown region`);
 }
 
+test("WASM key lengths and envelope fields survive linear memory growth", async () => {
+  const { glue, tracker } = await createTrackedInstance({ growAfterAlloc: true });
+  const pair = glue.Envelope.generateKeypair({ algorithm: "ml-kem-768" });
+  assert.deepEqual(tracker.allocs.map((a) => a.len), [8 + pair.publicKey.length + pair.secretKey.length]);
+  assertReleasedOnce(tracker, [SECRET], "keypair lengths");
+
+  const packet = qa.Envelope.seal(pair.publicKey, "metadata");
+  tracker.reset();
+  assert.deepEqual(glue.Envelope.inspect(packet), qa.Envelope.inspect(packet));
+  assert.deepEqual(tracker.allocs.map((a) => a.len), [packet.length, 16]);
+  assertReleasedOnce(tracker, [PUBLIC, PUBLIC], "envelope fields");
+});
+
+test("WASM hash buffers cover both input and output across memory growth", async () => {
+  const { glue, tracker } = await createTrackedInstance({ growAfterAlloc: true });
+  for (const len of [0, 1, 31, 32, 33, 135, 136, 137, 65536]) {
+    const data = Uint8Array.from({ length: len }, (_, i) => i + 1);
+    const original = data.slice();
+    for (const out of [null, 0, 1, len, len + 1]) {
+      tracker.reset();
+      const expected = out === null ? createHash("sha3-256") : createHash("shake256", { outputLength: out });
+      const result = out === null ? glue.sha3_256(data) : glue.shake256(data, out);
+      assert.deepEqual(result, new Uint8Array(expected.update(original).digest()));
+      assert.deepEqual(data, original);
+      const size = Math.max(len, out ?? 32);
+      assert.deepEqual(tracker.allocs.map((a) => a.len), size ? [size] : []);
+      assertReleasedOnce(tracker, size ? [SECRET] : [], "hash scratch");
+      assert.equal(tracker.scrubs, 1);
+    }
+  }
+});
+
+test("WASM key conversions keep one region and independent JS results for all KEMs", async () => {
+  const { glue, tracker } = await createTrackedInstance({ growAfterAlloc: true });
+  const options = { policy: "PERMISSIVE" };
+  for (const [algorithm, api] of [
+    ["ML_KEM_512", glue.MlKem512], ["Ml-Kem-768", glue.MlKem768],
+    ["ML_KEM_1024", glue.MlKem1024], ["XWING", glue.XWing],
+  ]) {
+    tracker.reset();
+    const { ek, dk } = api.keygen();
+    assert.notEqual(ek.buffer, dk.buffer);
+    assertReleasedOnce(tracker, [SECRET], algorithm);
+    assert.equal(tracker.scrubs, 1);
+    for (const [kind, raw] of [[PUBLIC, ek], [SECRET, dk]]) {
+      const original = raw.slice();
+      tracker.reset();
+      const wire = glue.AgileKem[kind + "FromRaw"](algorithm, raw, options);
+      assert.deepEqual(raw, original);
+      assert.deepEqual(wire.slice(7), original);
+      assert.deepEqual(tracker.allocs.map((a) => a.len), [raw.length + 11]);
+      assertReleasedOnce(tracker, [kind], "wrap");
+      assert.equal(tracker.scrubs, Number(kind === SECRET));
+      const saved = wire.slice();
+      tracker.reset();
+      const result = glue.AgileKem[kind + "ToRaw"](wire, options);
+      assert.deepEqual(result, original);
+      assert.deepEqual(wire, saved);
+      assert.notEqual(wire.buffer, result.buffer);
+      assert.deepEqual(tracker.allocs.map((a) => a.len), [wire.length + 4]);
+      assertReleasedOnce(tracker, [kind], "unwrap");
+      assert.equal(tracker.scrubs, Number(kind === SECRET));
+    }
+  }
+});
+
+test("WASM key conversion errors preserve codes and cleanup", async () => {
+  const { glue, tracker } = await createTrackedInstance();
+  const opts = { policy: "permissive" };
+  const pair = qa.AgileKem.generateKeypair({ ...opts, algorithm: "ml-kem-512" });
+  for (const kind of [PUBLIC, SECRET]) {
+    const wire = pair[kind + "Key"];
+    const decode = glue.AgileKem[kind + "ToRaw"];
+    for (const [input, policy, code] of [
+      [wire.slice(0, 0), opts, kind === SECRET ? -4 : -3],
+      [wire.slice(0, -1), opts, -2],
+      [wire, undefined, -11],
+    ]) {
+      tracker.reset();
+      assert.throws(() => decode(input, policy), { name: "QuantAegisWasmError", code });
+      assertReleasedOnce(tracker, [kind], "invalid wire");
+      assert.equal(tracker.scrubs, Number(kind === SECRET));
+    }
+    tracker.reset();
+    assert.throws(() => glue.AgileKem[kind + "FromRaw"]("ml-kem-512", new Uint8Array(), opts), { code: -2 });
+    assertReleasedOnce(tracker, [kind], "empty raw");
+    assert.equal(tracker.scrubs, Number(kind === SECRET));
+  }
+});
+
+test("WASM failure labels retain the export prefix and operation", async () => {
+  const { glue } = await initWithExports(async (imports, instantiate) => {
+    const { instance } = await instantiate.call(WebAssembly, wasmBytes, imports);
+    return { ...instance.exports, quantaegis_wasm_ml_kem_512_keygen: () => -6 };
+  });
+  assert.throws(() => glue.MlKem512.keygen(), {
+    name: "QuantAegisWasmError",
+    code: -6,
+    message: "quantaegis_wasm_ml_kem_512.keygen failed: WebCrypto CSPRNG failure",
+  });
+});
+
+test("WASM policy and wire IDs reject out-of-range values before narrowing", async () => {
+  const { instance: { exports: raw } } = await WebAssembly.instantiate(wasmBytes, {
+    env: { quantaegis_host_random_bytes: () => -6 },
+  });
+  const validate = raw.quantaegis_wasm_policy_validate_kem;
+  assert.equal(validate(0, 0x0101), 0);
+  assert.equal(validate(3, 0x0101), -11);
+  assert.equal(validate(4, 0x0101), -12);
+  assert.equal(validate(0, 0x10101), -12);
+  assert.equal(raw.quantaegis_wasm_envelope_seal(0, 0, 0, 0x101, 0, 0, 0, 0, 0, 0, 0), -12);
+});
+
 test("WASM glue releases every region exactly once when an allocation fails", async (t) => {
   const { glue, tracker } = await createTrackedInstance();
   const msg = "allocation failure injection";
@@ -370,15 +496,15 @@ test("WASM glue releases every region exactly once when an allocation fails", as
 
   // [label, operation, kind of each linear-memory allocation in the order the glue makes them]
   const scenarios = [
-    ["sha3_256", (q) => q.sha3_256("abc"), [S, S]],
-    ["shake256", (q) => q.shake256("abc", 64), [S, S]],
+    ["sha3_256", (q) => q.sha3_256("abc"), [S]],
+    ["shake256", (q) => q.shake256("abc", 64), [S]],
   ];
   for (const name of ["MlKem512", "MlKem768", "MlKem1024", "XWing"]) {
     const { ek, dk } = qa[name].keygen();
     const { ct } = qa[name].encaps(ek);
     scenarios.push(
-      [`${name}.keygen`, (q) => q[name].keygen(), [P, S]],
-      [`${name}.encaps`, (q) => q[name].encaps(ek), [P, P, S]],
+      [`${name}.keygen`, (q) => q[name].keygen(), [S]],
+      [`${name}.encaps`, (q) => q[name].encaps(ek), [P, S]],
       [`${name}.decaps`, (q) => q[name].decaps(dk, ct), [S, P, S]],
       [`${name}.validateEk`, (q) => q[name].validateEk(ek), [P]],
     );
@@ -403,12 +529,12 @@ test("WASM glue releases every region exactly once when an allocation fails", as
     [
       "AgileKem.generateKeypair",
       (q) => q.AgileKem.generateKeypair({ algorithm: "x-wing", policy: SecurityPolicy.HYBRID_REQUIRED }),
-      [P, P, S, P],
+      [S],
     ],
     [
       "AgileKem.encaps",
       (q) => q.AgileKem.encaps(agileKp.publicKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
-      [P, P, P, S],
+      [P, S],
     ],
     [
       "AgileKem.decaps",
@@ -423,27 +549,27 @@ test("WASM glue releases every region exactly once when an allocation fails", as
     [
       "AgileKem.publicFromRaw",
       (q) => q.AgileKem.publicFromRaw("x-wing", rawXw.ek, { policy: SecurityPolicy.HYBRID_REQUIRED }),
-      [P, P, P],
+      [P],
     ],
     [
       "AgileKem.secretFromRaw",
       (q) => q.AgileKem.secretFromRaw("x-wing", rawXw.dk, { policy: SecurityPolicy.HYBRID_REQUIRED }),
-      [S, S, P],
+      [S],
     ],
     [
       "AgileKem.publicToRaw",
       (q) => q.AgileKem.publicToRaw(agileKp.publicKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
-      [P, P, P],
+      [P],
     ],
     [
       "AgileKem.secretToRaw",
       (q) => q.AgileKem.secretToRaw(agileKp.secretKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
-      [S, S, P],
+      [S],
     ],
     [
       "Envelope.inspect",
       (q) => q.Envelope.inspect(agileEnv),
-      [P, P, P, P, P],
+      [P, P],
     ],
     [
       "Envelope.seal",
@@ -469,8 +595,8 @@ test("WASM glue releases every region exactly once when an allocation fails", as
   const eseed = new Uint8Array(64).fill(0x3e);
   const xwingEk = qa.hazmat.XWing.keygenDerand(skSeed).ek;
   scenarios.push(
-    ["hazmat.XWing.keygenDerand", (q) => q.hazmat.XWing.keygenDerand(skSeed), [S, P, S]],
-    ["hazmat.XWing.encapsDerand", (q) => q.hazmat.XWing.encapsDerand(xwingEk, eseed), [P, S, P, S]],
+    ["hazmat.XWing.keygenDerand", (q) => q.hazmat.XWing.keygenDerand(skSeed), [S, S]],
+    ["hazmat.XWing.encapsDerand", (q) => q.hazmat.XWing.encapsDerand(xwingEk, eseed), [P, S, S]],
   );
   for (const name of [
     "MlDsa44",
@@ -484,14 +610,14 @@ test("WASM glue releases every region exactly once when an allocation fails", as
     const { pk, sk } = qa[name].keygen();
     const sig = qa[name].signDeterministic(sk, msg, ctx);
     scenarios.push(
-      [`${name}.keygen`, (q) => q[name].keygen(), [P, S]],
+      [`${name}.keygen`, (q) => q[name].keygen(), [S]],
       [`${name}.sign`, (q) => q[name].sign(sk, msg, ctx), [S, P, P, P]],
       [`${name}.signDeterministic`, (q) => q[name].signDeterministic(sk, msg, ctx), [S, P, P, P]],
       [`${name}.verify`, (q) => q[name].verify(pk, msg, sig, ctx), [P, P, P, P]],
     );
     if (qa[name].SEED_LEN !== undefined) {
       const seed = new Uint8Array(qa[name].SEED_LEN).fill(0x42);
-      scenarios.push([`${name}.fromSeed`, (q) => q[name].fromSeed(seed), [S, P, S]]);
+      scenarios.push([`${name}.fromSeed`, (q) => q[name].fromSeed(seed), [S, S]]);
     }
   }
 
@@ -504,11 +630,13 @@ test("WASM glue releases every region exactly once when an allocation fails", as
           (err) => err instanceof QuantAegisWasmError && err.code === -99,
           `${label}: allocation #${failAt} failure must surface as QuantAegisWasmError(-99)`,
         );
+        if (kinds.includes(S)) assert.equal(tracker.scrubs, 1, label);
         assert.equal(tracker.allocCalls, failAt, `${label}: allocated after a failed allocation`);
         assertReleasedOnce(tracker, kinds.slice(0, failAt - 1), `${label} [allocation #${failAt} fails]`);
       }
       tracker.reset();
       run(glue);
+      if (kinds.includes(S)) assert.equal(tracker.scrubs, 1, label);
       assert.equal(tracker.allocCalls, kinds.length, `${label}: unexpected number of allocations`);
       assertReleasedOnce(tracker, kinds, `${label} [no failure]`);
     });
@@ -532,7 +660,7 @@ test("WASM glue releases a region whose copy-in fails via the matching free path
 
   frees.length = 0;
   assert.throws(() => glue.sha3_256("abc"), RangeError);
-  assert.deepEqual(frees, [{ ptr: OUT_OF_BOUNDS, len: 3, zeroized: true }]);
+  assert.deepEqual(frees, [{ ptr: OUT_OF_BOUNDS, len: 32, zeroized: true }]);
 });
 
 test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", async (t) => {
@@ -578,10 +706,11 @@ test("WASM glue treats i32 pointers at or above 2 GiB as unsigned addresses", as
   const { ek, dk } = glue.MlKem512.keygen();
   assert.deepEqual(ek, new Uint8Array(glue.MlKem512.EK_LEN).fill(0xaa));
   assert.deepEqual(dk, new Uint8Array(glue.MlKem512.DK_LEN).fill(0x55));
-  // SHAKE input/output and the decapsulation key are wiped at their unsigned addresses.
+  // Both combined allocations are wiped at their unsigned addresses.
+  assert.deepEqual(allocs.map(({ len }) => len), [data.length, ek.length + dk.length]);
   assert.deepEqual(
     frees,
-    allocs.map(({ ptr, len }, i) => ({ ptr, len, zeroized: i !== 2 })),
+    allocs.map(({ ptr, len }) => ({ ptr, len, zeroized: true })),
   );
 
   // The host CSPRNG import receives its `usize` pointer and length as signed i32 as well.
@@ -1105,9 +1234,9 @@ test("WASM empty-input sentinel is allocated lazily once, never freed, and skipp
   );
   assert.deepEqual(
     tracker.allocs.map((a) => a.len),
-    [4, 4, 4, 4],
+    [16],
   );
-  assert.equal(tracker.frees.length, 4);
+  assertReleasedOnce(tracker, [PUBLIC], "empty inspect metadata");
   assert.equal(
     tracker.frees.some((f) => f.ptr === sentinelPtr),
     false,
@@ -1265,6 +1394,26 @@ test("WASM Envelope.openWithKeyring validates maxAttempts, secretKeys, kemCtLen,
         policy: SecurityPolicy.HYBRID_REQUIRED,
         maxAttempts: 0,
       }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -14,
+  );
+
+  // Even after filling the budget a malformed tail takes precedence over a valid key.
+  const opts = { aad: "aad", policy: SecurityPolicy.HYBRID_REQUIRED };
+  for (const maxAttempts of [0, 1, 64]) {
+    const keys = [...Array(64).fill(hybrid.secretKey), new Uint8Array()];
+    assert.throws(
+      () => qa.Envelope.openWithKeyring(keys.values(), envHybrid, { ...opts, maxAttempts }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -4,
+    );
+  }
+  const other = qa.Envelope.generateKeypair({ algorithm: "x-wing", policy: opts.policy });
+  const ring = [...Array(63).fill(other.secretKey), hybrid.secretKey];
+  assert.equal(
+    new TextDecoder().decode(qa.Envelope.openWithKeyring(ring.values(), envHybrid, opts)),
+    "keyring-boundary",
+  );
+  assert.throws(
+    () => qa.Envelope.openWithKeyring([other.secretKey, ...ring], envHybrid, opts),
     (err) => err instanceof QuantAegisWasmError && err.code === -14,
   );
 

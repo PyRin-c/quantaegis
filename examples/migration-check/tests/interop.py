@@ -38,10 +38,19 @@ def flip(data: bytes) -> bytes:
 
 
 def public_vector(filename: str, case: int) -> dict[str, str]:
-    for block in (VECTORS / filename).read_text("utf-8").split("\n\n"):
-        lines = block.splitlines()
-        if f"tc={case}" in lines:
-            return dict(line.split("=", 1) for line in lines if not line.startswith("#"))
+    target = f"tc={case}"
+    lines = []
+    with (VECTORS / filename).open(encoding="utf-8") as source:
+        for raw in source:
+            line = raw.rstrip("\n")
+            if not line:
+                if target in lines:
+                    break
+                lines.clear()
+            elif not line.startswith("#"):
+                lines.append(line)
+    if target in lines:
+        return dict(line.split("=", 1) for line in lines)
     raise AssertionError(f"missing test vector {filename} tc={case}")
 
 

@@ -451,7 +451,7 @@ def extract_cert_spki_pem(
     return proc.stdout
 
 
-def _read_der_tlv(data: bytes, offset: int) -> tuple[int, int, int, int]:
+def _read_der_tlv(data: bytes | bytearray, offset: int) -> tuple[int, int, int, int]:
     """Read one ASN.1 DER TLV at `offset` -> (tag, value_start, value_end, next_offset)."""
     if offset >= len(data):
         raise ValueError("Truncated DER element")
@@ -485,7 +485,7 @@ def tamper_csr_signature_bit(csr_pem: str, bit_offset_from_end: int = 1) -> str:
     ]
     der = bytearray(base64.b64decode("".join(lines), validate=True))
 
-    outer_tag, seq_start, seq_end, next_off = _read_der_tlv(bytes(der), 0)
+    outer_tag, seq_start, seq_end, next_off = _read_der_tlv(der, 0)
     if outer_tag != 0x30 or next_off != len(der):
         raise ValueError("CSR DER must be a single outer SEQUENCE")
 
@@ -494,9 +494,9 @@ def tamper_csr_signature_bit(csr_pem: str, bit_offset_from_end: int = 1) -> str:
     #   signatureAlgorithm       AlgorithmIdentifier (SEQUENCE),
     #   signature                BIT STRING
     # }
-    tag1, _, _, pos = _read_der_tlv(bytes(der), seq_start)
-    tag2, _, _, pos = _read_der_tlv(bytes(der), pos)
-    tag3, sig_val_start, sig_val_end, end_pos = _read_der_tlv(bytes(der), pos)
+    tag1, _, _, pos = _read_der_tlv(der, seq_start)
+    tag2, _, _, pos = _read_der_tlv(der, pos)
+    tag3, sig_val_start, sig_val_end, end_pos = _read_der_tlv(der, pos)
     if tag1 != 0x30 or tag2 != 0x30 or tag3 != 0x03 or end_pos != seq_end:
         raise ValueError("Unexpected PKCS#10 CertificationRequest ASN.1 structure")
 
@@ -512,7 +512,7 @@ def tamper_csr_signature_bit(csr_pem: str, bit_offset_from_end: int = 1) -> str:
         raise ValueError("bit_offset_from_end out of range for signature payload")
     der[target_index] ^= 0x01
 
-    b64 = base64.b64encode(bytes(der)).decode("ascii")
+    b64 = base64.b64encode(der).decode("ascii")
     wrapped = "\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
     return f"-----BEGIN CERTIFICATE REQUEST-----\n{wrapped}\n-----END CERTIFICATE REQUEST-----\n"
 

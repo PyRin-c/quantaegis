@@ -76,6 +76,18 @@ mod tests {
         assert!(s1.ct_eq(&s2).into_bool());
         assert!(!s1.ct_eq(&s3).into_bool());
 
+        for pos in 0..32 {
+            s1.expose_secret_mut()[pos] ^= 1;
+            assert!(!s1.ct_eq(&s2).into_bool());
+            s1.expose_secret_mut()[pos] ^= 1;
+        }
+        assert!(s1.ct_eq(&s2).into_bool());
+        assert!(
+            SecretBytes::new([])
+                .ct_eq(&SecretBytes::new([]))
+                .into_bool()
+        );
+
         s1.zeroize();
         assert_eq!(s1.expose_secret(), &[0u8; 32]);
     }

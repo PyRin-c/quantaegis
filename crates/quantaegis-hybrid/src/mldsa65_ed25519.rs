@@ -87,23 +87,26 @@ pub struct VerifyingKey {
     bytes: [u8; PK_LEN],
 }
 
+fn exact_encoding<const N: usize>(bytes: &[u8]) -> Result<&[u8; N]> {
+    bytes.try_into().map_err(|_| Error::InvalidLength {
+        expected: N,
+        actual: bytes.len(),
+    })
+}
+
 impl VerifyingKey {
+    fn parse_ed_key(bytes: &[u8; PK_LEN]) -> Result<ed25519_dalek::VerifyingKey> {
+        let (_, ed_key) = bytes
+            .split_last_chunk::<32>()
+            .ok_or(Error::InvalidVerifyingKey)?;
+        ed25519_dalek::VerifyingKey::from_bytes(ed_key).map_err(|_| Error::InvalidVerifyingKey)
+    }
+
     /// Parses and validates a 1,984-byte composite verifying key (checks Ed25519 point encoding).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != PK_LEN {
-            return Err(Error::InvalidLength {
-                expected: PK_LEN,
-                actual: bytes.len(),
-            });
-        }
-        let mut ed_pk = [0u8; 32];
-        ed_pk.copy_from_slice(&bytes[ml_dsa_65::PK_LEN..]);
-        let _ = ed25519_dalek::VerifyingKey::from_bytes(&ed_pk)
-            .map_err(|_| Error::InvalidVerifyingKey)?;
-
-        let mut arr = [0u8; PK_LEN];
-        arr.copy_from_slice(bytes);
-        Ok(Self { bytes: arr })
+        let bytes = exact_encoding(bytes)?;
+        Self::parse_ed_key(bytes)?;
+        Ok(Self { bytes: *bytes })
     }
 
     /// Returns the canonical 1,984-byte composite public key.
@@ -114,23 +117,31 @@ impl VerifyingKey {
 
     /// Verifies `sig` over `msg` and `ctx` — requires **both** ML-DSA-65 and Ed25519 to succeed.
     pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &Signature) -> Result<()> {
+        Self::verify_encoded(self.as_bytes(), msg, ctx, sig.as_bytes())
+    }
+
+    /// Verifies borrowed composite key and signature encodings without copying
+    /// either into an owned object. Checks the key, signature length, and context
+    /// in that order. Both signature components must verify.
+    pub fn verify_encoded(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Result<()> {
+        let pk = exact_encoding::<PK_LEN>(pk)?;
+        let ed_pub = Self::parse_ed_key(pk)?;
+        let sig = exact_encoding::<SIG_LEN>(sig)?;
         let (m_prime_buf, m_prime_len) = build_m_prime(msg, ctx)?;
         let m_prime = &m_prime_buf[..m_prime_len];
 
-        // 1. Verify Ed25519 component strictly (fast reject on invalid classical component).
-        let mut ed_pk_bytes = [0u8; 32];
-        ed_pk_bytes.copy_from_slice(&self.bytes[ml_dsa_65::PK_LEN..]);
-        let ed_pub = ed25519_dalek::VerifyingKey::from_bytes(&ed_pk_bytes)
-            .map_err(|_| Error::InvalidVerifyingKey)?;
-        let mut ed_sig_bytes = [0u8; 64];
-        ed_sig_bytes.copy_from_slice(&sig.bytes[ml_dsa_65::SIG_LEN..]);
-        let ed_sig = EdSignature::from_bytes(&ed_sig_bytes);
+        let (pq_sig, ed_bytes) = sig
+            .split_last_chunk::<64>()
+            .ok_or(Error::InvalidSignature)?;
+        let ed_sig = EdSignature::from_bytes(ed_bytes);
         let classical_valid = ed_pub.verify_strict(m_prime, &ed_sig).is_ok();
-
-        // 2. Verify ML-DSA-65 component with internal context `LABEL`.
-        let pq_pub = ml_dsa_65::VerifyingKey::from_bytes(&self.bytes[..ml_dsa_65::PK_LEN])?;
-        let mldsa_sig = ml_dsa_65::Signature::from_bytes(&sig.bytes[..ml_dsa_65::SIG_LEN])?;
-        let pq_valid = MlDsa65::verify(&pq_pub, m_prime, LABEL, &mldsa_sig).is_ok();
+        let pq_valid = ml_dsa_65::VerifyingKey::verify_encoded(
+            &pk[..ml_dsa_65::PK_LEN],
+            m_prime,
+            LABEL,
+            pq_sig,
+        )
+        .is_ok();
 
         if classical_valid && pq_valid {
             Ok(())
@@ -142,7 +153,8 @@ impl VerifyingKey {
 
 impl fmt::Debug for VerifyingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MlDsa65Ed25519::VerifyingKey([{PK_LEN} bytes])")
+        const { assert!(PK_LEN == 1984) };
+        f.write_str("MlDsa65Ed25519::VerifyingKey([1984 bytes])")
     }
 }
 
@@ -162,11 +174,14 @@ impl SigningKey {
                 actual: bytes.len(),
             });
         }
-        let mut arr = [0u8; SK_LEN];
-        arr.copy_from_slice(bytes);
-        let seed = SecretBytes::new(arr);
-        arr.zeroize();
+        let mut seed = SecretBytes::new([0u8; SK_LEN]);
+        seed.expose_secret_mut().copy_from_slice(bytes);
         Ok(Self { seed })
+    }
+
+    fn seeds(&self) -> (&[u8; 32], &[u8; 32]) {
+        let (halves, _) = self.seed.expose_secret().as_chunks::<32>();
+        (&halves[0], &halves[1])
     }
 
     /// Exposes the raw 64-byte composite seed (handle with extreme care!).
@@ -177,21 +192,17 @@ impl SigningKey {
 
     /// Derives the corresponding 1,984-byte composite verifying key.
     pub fn verifying_key(&self) -> VerifyingKey {
-        let mut mldsa_seed = [0u8; 32];
-        let mut ed_seed = [0u8; 32];
-        mldsa_seed.copy_from_slice(&self.seed.expose_secret()[..32]);
-        ed_seed.copy_from_slice(&self.seed.expose_secret()[32..]);
-
-        let (pq_pub, mut pq_sec) = MlDsa65::from_seed(&mldsa_seed);
-        let ed_sec = EdSigningKey::from_bytes(&ed_seed);
+        let (mldsa_seed, ed_seed) = self.seeds();
+        let mut pq_pub = ml_dsa_65::VerifyingKey::zeroed();
+        let mut pq_sec = ml_dsa_65::SigningKey::zeroed();
+        MlDsa65::from_seed_into(mldsa_seed, &mut pq_pub, &mut pq_sec);
+        let ed_sec = EdSigningKey::from_bytes(ed_seed);
         let ed_pub = ed_sec.verifying_key();
 
         let mut pk = [0u8; PK_LEN];
         pk[..ml_dsa_65::PK_LEN].copy_from_slice(pq_pub.as_bytes());
         pk[ml_dsa_65::PK_LEN..].copy_from_slice(ed_pub.as_bytes());
 
-        mldsa_seed.zeroize();
-        ed_seed.zeroize();
         pq_sec.zeroize();
         VerifyingKey { bytes: pk }
     }
@@ -203,63 +214,42 @@ impl SigningKey {
         ctx: &[u8],
         rng: &mut R,
     ) -> Result<Signature> {
-        let (m_prime_buf, m_prime_len) = build_m_prime(msg, ctx)?;
-        let m_prime = &m_prime_buf[..m_prime_len];
-
-        let (_, mut mldsa_sk) = {
-            let mut mldsa_seed = SecretBytes::new([0u8; 32]);
-            mldsa_seed
-                .expose_secret_mut()
-                .copy_from_slice(&self.seed.expose_secret()[..32]);
-            MlDsa65::from_seed(mldsa_seed.expose_secret())
-        };
-        let mldsa_sig_res = MlDsa65::sign(&mldsa_sk, m_prime, LABEL, rng);
-        mldsa_sk.zeroize();
-        let mldsa_sig = mldsa_sig_res?;
-
-        let ed_sk = {
-            let mut ed_seed = SecretBytes::new([0u8; 32]);
-            ed_seed
-                .expose_secret_mut()
-                .copy_from_slice(&self.seed.expose_secret()[32..]);
-            EdSigningKey::from_bytes(ed_seed.expose_secret())
-        };
-        let ed_sig = ed_sk.sign(m_prime);
-
-        let mut out = [0u8; SIG_LEN];
-        out[..ml_dsa_65::SIG_LEN].copy_from_slice(mldsa_sig.as_bytes());
-        out[ml_dsa_65::SIG_LEN..].copy_from_slice(&ed_sig.to_bytes());
-        Ok(Signature { bytes: out })
+        self.sign_with(msg, ctx, |sk, m_prime, out| {
+            sk.sign_into(m_prime, LABEL, rng, out)
+        })
     }
 
     /// Signs `msg` with context `ctx` deterministically (deterministic ML-DSA-65 + RFC 8032 Ed25519).
     pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Signature> {
+        self.sign_with(msg, ctx, |sk, m_prime, out| {
+            sk.sign_deterministic_into(m_prime, LABEL, out)
+        })
+    }
+
+    // Keep expanded keys out of dispatchers that handle multiple schemes.
+    #[inline(never)]
+    fn sign_with(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+        sign_pq: impl FnOnce(&ml_dsa_65::SigningKey, &[u8], &mut [u8]) -> Result<()>,
+    ) -> Result<Signature> {
         let (m_prime_buf, m_prime_len) = build_m_prime(msg, ctx)?;
         let m_prime = &m_prime_buf[..m_prime_len];
-
-        let (_, mut mldsa_sk) = {
-            let mut mldsa_seed = SecretBytes::new([0u8; 32]);
-            mldsa_seed
-                .expose_secret_mut()
-                .copy_from_slice(&self.seed.expose_secret()[..32]);
-            MlDsa65::from_seed(mldsa_seed.expose_secret())
-        };
-        let mldsa_sig_res = MlDsa65::sign_deterministic(&mldsa_sk, m_prime, LABEL);
-        mldsa_sk.zeroize();
-        let mldsa_sig = mldsa_sig_res?;
-
-        let ed_sk = {
-            let mut ed_seed = SecretBytes::new([0u8; 32]);
-            ed_seed
-                .expose_secret_mut()
-                .copy_from_slice(&self.seed.expose_secret()[32..]);
-            EdSigningKey::from_bytes(ed_seed.expose_secret())
-        };
-        let ed_sig = ed_sk.sign(m_prime);
-
+        let (mldsa_seed, ed_seed) = self.seeds();
         let mut out = [0u8; SIG_LEN];
-        out[..ml_dsa_65::SIG_LEN].copy_from_slice(mldsa_sig.as_bytes());
-        out[ml_dsa_65::SIG_LEN..].copy_from_slice(&ed_sig.to_bytes());
+        {
+            let mut mldsa_sk = ml_dsa_65::SigningKey::zeroed();
+            MlDsa65::from_seed_into(
+                mldsa_seed,
+                &mut ml_dsa_65::VerifyingKey::zeroed(),
+                &mut mldsa_sk,
+            );
+            // Drop the expanded signing key (including on error) before signing with Ed25519.
+            sign_pq(&mldsa_sk, m_prime, &mut out[..ml_dsa_65::SIG_LEN])?;
+        }
+        let ed_sk = EdSigningKey::from_bytes(ed_seed);
+        out[ml_dsa_65::SIG_LEN..].copy_from_slice(&ed_sk.sign(m_prime).to_bytes());
         Ok(Signature { bytes: out })
     }
 }
@@ -273,7 +263,7 @@ impl Zeroize for SigningKey {
 
 impl fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MlDsa65Ed25519::SigningKey([REDACTED])")
+        f.write_str("MlDsa65Ed25519::SigningKey([REDACTED])")
     }
 }
 
@@ -286,15 +276,9 @@ pub struct Signature {
 impl Signature {
     /// Parses a 3,373-byte composite signature.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != SIG_LEN {
-            return Err(Error::InvalidLength {
-                expected: SIG_LEN,
-                actual: bytes.len(),
-            });
-        }
-        let mut arr = [0u8; SIG_LEN];
-        arr.copy_from_slice(bytes);
-        Ok(Self { bytes: arr })
+        Ok(Self {
+            bytes: *exact_encoding(bytes)?,
+        })
     }
 
     /// Returns the canonical 3,373-byte signature representation.
@@ -306,7 +290,8 @@ impl Signature {
 
 impl fmt::Debug for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MlDsa65Ed25519::Signature([{SIG_LEN} bytes])")
+        const { assert!(SIG_LEN == 3373) };
+        f.write_str("MlDsa65Ed25519::Signature([3373 bytes])")
     }
 }
 
@@ -381,6 +366,29 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_keeps_fixed_lengths_and_redacts_secrets() -> Result<()> {
+        extern crate std;
+
+        for value in [0x31, 0xa5] {
+            let (pk, sk) = MlDsa65Ed25519::from_seed(&[value; SK_LEN]);
+            let sig = Signature::from_bytes(&[value; SIG_LEN])?;
+            assert_eq!(
+                std::format!("{pk:?}"),
+                std::format!("MlDsa65Ed25519::VerifyingKey([{PK_LEN} bytes])")
+            );
+            assert_eq!(
+                std::format!("{sk:#?}"),
+                "MlDsa65Ed25519::SigningKey([REDACTED])"
+            );
+            assert_eq!(
+                std::format!("{sig:?}"),
+                std::format!("MlDsa65Ed25519::Signature([{SIG_LEN} bytes])")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mldsa65_ed25519_matches_independent_go_stdlib_kat() {
         let mut seed = [0u8; SK_LEN];
         for i in 0..32 {
@@ -451,6 +459,33 @@ mod tests {
         assert_eq!(
             MlDsa65Ed25519::verify(&vk, msg, b"wrong", &sig),
             Err(Error::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn encoded_verify_checks_key_before_signature_before_context() {
+        let long = &[0; MAX_CTX_LEN + 1];
+        let (pk, _) = MlDsa65Ed25519::from_seed(&[0; SK_LEN]);
+        assert_eq!(
+            VerifyingKey::verify_encoded(&[], b"", long, &[]),
+            Err(Error::InvalidLength {
+                expected: PK_LEN,
+                actual: 0
+            })
+        );
+        assert_eq!(
+            VerifyingKey::verify_encoded(pk.as_bytes(), b"", long, &[]),
+            Err(Error::InvalidLength {
+                expected: SIG_LEN,
+                actual: 0
+            })
+        );
+        assert_eq!(
+            VerifyingKey::verify_encoded(pk.as_bytes(), b"", long, &[0; SIG_LEN]),
+            Err(Error::ContextTooLong {
+                max: MAX_CTX_LEN,
+                actual: long.len()
+            })
         );
     }
 

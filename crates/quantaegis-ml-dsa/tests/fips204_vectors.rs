@@ -53,6 +53,11 @@ macro_rules! verify_go_kats {
         fn $test_name() {
             let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
             let (vk, sk) = $scheme::from_seed(&seed);
+            // Overwrite a different key pair, including the complete secret key.
+            let (mut vk_out, mut sk_out) = $scheme::from_seed(&[0xa5; 32]);
+            $scheme::from_seed_into(&seed, &mut vk_out, &mut sk_out);
+            assert_eq!(vk_out.as_bytes(), vk.as_bytes());
+            assert!(sk_out.expose_bytes() == sk.expose_bytes());
             let msg = b"Post-Quantum Cryptography FIPS 204 ML-DSA KAT message";
 
             let sig_empty = $scheme::sign_deterministic(&sk, msg, b"").expect("sign empty ctx");
@@ -61,6 +66,24 @@ macro_rules! verify_go_kats {
             let ctx = b"pqc-rs-phase4-context";
             let sig_ctx = $scheme::sign_deterministic(&sk, msg, ctx).expect("sign with ctx");
             assert_eq!($scheme::verify(&vk, msg, ctx, &sig_ctx), Ok(()));
+            let mut output = [0xa5; $mod_name::SIG_LEN];
+            sk.sign_deterministic_into(msg, ctx, &mut output)
+                .expect("sign into caller buffer");
+            assert_eq!(&output, sig_ctx.as_bytes());
+            assert_eq!(vk.verify_bytes(msg, ctx, &output), Ok(()));
+            assert_eq!(
+                $mod_name::VerifyingKey::verify_encoded(vk.as_bytes(), msg, ctx, &output),
+                Ok(())
+            );
+            output[0] ^= 1;
+            assert_eq!(
+                $mod_name::VerifyingKey::verify_encoded(vk.as_bytes(), msg, ctx, &output),
+                Err(Error::InvalidSignature)
+            );
+            assert_eq!(
+                vk.verify_bytes(msg, ctx, &output),
+                Err(Error::InvalidSignature)
+            );
 
             assert_eq!(to_hex(&Sha3_256::digest(vk.as_bytes())), $exp_pk);
             assert_eq!(
@@ -110,6 +133,112 @@ macro_rules! verify_go_kats {
             assert_eq!(to_hex(&acc_digest), $exp_acc25);
         }
     };
+}
+
+#[test]
+fn borrowed_signature_checks_lengths_first_and_preserves_output() {
+    let (vk, sk) = MlDsa65::from_seed(&[0x11; 32]);
+    let ctx = [0; 256];
+    let expected = ml_dsa_65::SIG_LEN;
+    for actual in [0, expected - 1, expected, expected + 1] {
+        let mut out = vec![0xa5; actual];
+        let error = if actual == expected {
+            Error::ContextTooLong {
+                max: 255,
+                actual: ctx.len(),
+            }
+        } else {
+            Error::InvalidLength { expected, actual }
+        };
+        assert_eq!(sk.sign_deterministic_into(b"", &ctx, &mut out), Err(error));
+        assert!(out.iter().all(|&b| b == 0xa5));
+        assert_eq!(vk.verify_bytes(b"", &ctx, &out), Err(error));
+        assert_eq!(
+            ml_dsa_65::VerifyingKey::verify_encoded(vk.as_bytes(), b"", &ctx, &out),
+            Err(error)
+        );
+        assert_eq!(
+            ml_dsa_65::VerifyingKey::verify_encoded(&[], b"", &ctx, &out),
+            Err(Error::InvalidLength {
+                expected: ml_dsa_65::PK_LEN,
+                actual: 0
+            })
+        );
+    }
+}
+
+#[test]
+fn keygen_consumes_one_seed_and_preserves_outputs_on_failure() {
+    struct Seed {
+        calls: usize,
+        fail: bool,
+    }
+    impl CryptoRng for Seed {
+        fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<()> {
+            assert_eq!(out.len(), 32);
+            self.calls += 1;
+            out.fill(0x43);
+            if self.fail {
+                Err(Error::RngFailure)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    macro_rules! check {
+        ($alg:ident) => {{
+            let mut rng = Seed {
+                calls: 0,
+                fail: true,
+            };
+            assert!(matches!($alg::keygen(&mut rng), Err(Error::RngFailure)));
+            assert_eq!(rng.calls, 1);
+            let (mut vk, mut sk) = $alg::from_seed(&[0x21; 32]);
+            let previous = (
+                Sha3_256::digest(vk.as_bytes()),
+                Sha3_256::digest(sk.expose_bytes()),
+            );
+            assert_eq!(
+                $alg::keygen_into(&mut rng, &mut vk, &mut sk),
+                Err(Error::RngFailure)
+            );
+            assert_eq!(rng.calls, 2);
+            assert_eq!(Sha3_256::digest(vk.as_bytes()), previous.0);
+            assert_eq!(Sha3_256::digest(sk.expose_bytes()), previous.1);
+            rng.fail = false;
+            let (actual_pk, actual_sk) = $alg::keygen(&mut rng).expect("rng");
+            assert_eq!(rng.calls, 3);
+            $alg::from_seed_into(&[0x43; 32], &mut vk, &mut sk);
+            assert_eq!(actual_pk.as_bytes(), vk.as_bytes());
+            assert_eq!(actual_sk.expose_bytes(), sk.expose_bytes());
+        }};
+    }
+    check!(MlDsa44);
+    check!(MlDsa65);
+    check!(MlDsa87);
+}
+
+#[test]
+fn expanded_key_validation_checks_each_encoded_polynomial() {
+    macro_rules! check {
+        ($scheme:ident, $variant:ident, $count:expr, $width:expr) => {{
+            let (_, sk) = $scheme::from_seed(&[0x19; 32]);
+            let encoded = sk.expose_bytes();
+            let parsed = $variant::SigningKey::from_bytes(encoded).expect("valid key");
+            assert_eq!(parsed.expose_bytes(), encoded);
+            for row in 0..$count {
+                let mut invalid = *encoded;
+                invalid[128 + (row + 1) * $width - 1] = 0xff;
+                assert!(matches!(
+                    $variant::SigningKey::from_bytes(&invalid),
+                    Err(Error::InvalidSigningKey)
+                ));
+            }
+        }};
+    }
+    check!(MlDsa44, ml_dsa_44, 8, 96);
+    check!(MlDsa65, ml_dsa_65, 11, 128);
+    check!(MlDsa87, ml_dsa_87, 15, 96);
 }
 
 verify_go_kats! {

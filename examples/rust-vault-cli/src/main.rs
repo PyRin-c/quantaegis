@@ -27,9 +27,11 @@ const fn max_envelope(kem: KemAlgorithm) -> usize {
 }
 
 fn seal(id: &[u8], input: &Path, recipient: &Path, signing: &Path, output: &Path) -> Result<()> {
-    let key = AgileSigningKey::from_wire_bytes(HYBRID, &files::read(signing, MAX_KEY)?)?;
-    let plaintext = files::read(input, frame::MAX_PLAINTEXT)?;
-    let signed = frame::sign(id, &plaintext, &key)?;
+    let signed = {
+        let key = AgileSigningKey::from_wire_bytes(HYBRID, &files::read(signing, MAX_KEY)?)?;
+        let plaintext = files::read(input, frame::MAX_PLAINTEXT)?;
+        frame::sign(id, &plaintext, &key)?
+    };
     encrypt(id, &signed, recipient, output)
 }
 
@@ -72,6 +74,9 @@ fn decrypt(
     // The SDK authenticates the header and AAD and requires a matching KEM.
     // Anybody with the public key can seal. Authenticate the sender separately.
     let frame = Zeroizing::new(Envelope::open(policy, &key, &envelope, id)?);
+    // Release the old input and recipient key before verifying or re-encrypting.
+    drop(envelope);
+    drop(key);
     let plaintext = frame::verify(id, &frame, &verifier)?;
     match op {
         Operation::Open => files::publish(output, plaintext)?,

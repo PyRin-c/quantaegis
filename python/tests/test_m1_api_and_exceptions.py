@@ -22,6 +22,7 @@ from quantaegis import (
     MlDsaMuHasher,
     MlKem512,
     MlKem768,
+    MlKem1024,
     PolicyViolationError,
     QuantAegisError,
     SecurityPolicy,
@@ -119,6 +120,23 @@ def test_composite_seed_length_constant() -> None:
     assert len(pk) == MlDsa65Ed25519.PK_LEN and sk == seed
     with pytest.raises(InvalidKeyError):
         MlDsa65Ed25519.from_seed(seed[:-1])
+
+
+@pytest.mark.parametrize("kem", [MlKem512, MlKem768, MlKem1024])
+def test_borrowed_decapsulation_preserves_exception_order(kem) -> None:
+    ek, dk = kem.keygen()
+    ct, expected = kem.encaps(ek)
+    assert kem.decaps(dk, ct) == expected
+    bad_key = bytearray(dk)
+    bad_key[-64] ^= 1
+    for invalid in (dk[:-1], dk + b"\0", bytes(bad_key)):
+        with pytest.raises(InvalidKeyError):
+            kem.validate_dk(invalid)
+        with pytest.raises(InvalidKeyError):
+            kem.decaps(invalid, ct[:-1])
+    for invalid in (ct[:-1], ct + b"\0"):
+        with pytest.raises(InvalidCiphertextError):
+            kem.decaps(dk, invalid)
 
 
 def test_exception_hierarchy_and_exact_subclass_mapping() -> None:
@@ -593,12 +611,50 @@ def test_ml_dsa_mu_hasher_from_signing_key_and_errors(dsa, alg_name: str) -> Non
     with pytest.raises(InvalidKeyError):
         MlDsaMuHasher.from_signing_key(alg_name, sk + b"\x00", ctx=ctx)
 
+    # The key is checked before the context, including for a full-size invalid key.
+    long_ctx = bytes(256)
+    for bad in (sk[:-1], b"\xff" * len(sk)):
+        with pytest.raises(InvalidKeyError):
+            MlDsaMuHasher.from_signing_key(alg_name, bad, ctx=long_ctx)
+        with pytest.raises(InvalidKeyError):
+            dsa.mu_hasher_from_sk(bad, ctx=long_ctx)
+    with pytest.raises(InvalidKeyError):
+        MlDsaMuHasher.from_verifying_key(alg_name, pk[:-1], ctx=long_ctx)
+    with pytest.raises(QuantAegisError) as caught:
+        MlDsaMuHasher.from_signing_key(alg_name, sk, ctx=long_ctx)
+    assert type(caught.value) is QuantAegisError
+
     # Non-ML-DSA and unknown algorithms raise UnsupportedAlgorithmError
     for bad_alg in ("slh-dsa-shake-128f", "mldsa65-ed25519-sha512", "rsa-2048"):
         with pytest.raises(UnsupportedAlgorithmError):
             MlDsaMuHasher.from_signing_key(bad_alg, sk, ctx=ctx)
         with pytest.raises(UnsupportedAlgorithmError):
             MlDsaMuHasher.from_verifying_key(bad_alg, pk, ctx=ctx)
+
+
+def test_case_insensitive_aliases_preserve_name_and_separator_rules() -> None:
+    kem, signatures = KemKeyring(), SignatureKeyring()
+    for level in ("512", "768", "1024"):
+        assert kem.len_for(f"mL-KeM-{level}") == kem.len_for(f"ML_KEM_{level}") == 0
+    assert kem.len_for("XwInG") == kem.len_for("X-Wing") == 0
+    for level in ("44", "65", "87"):
+        for name in (f"ML_DSA_{level}", f"Ml-DSA-{level}", f"mldsa{level}"):
+            assert signatures.len_for(name) == 0
+    for level in ("128s", "128f", "192s", "192f", "256s", "256f"):
+        for name in (f"SLH_DSA_SHAKE_{level}", f"Slh-DSA-Shake-{level}"):
+            assert signatures.len_for(name) == 0
+    for name in ("MLDSA65-Ed25519-SHA512", "MlDSA65-Ed25519", "ML_DSA_65_ED25519"):
+        assert signatures.len_for(name) == 0
+    for bad in ("ML-KEM_512", "XL", "X-Wing ", "x\x00wing", "\u212aEM"):
+        with pytest.raises(UnsupportedAlgorithmError) as caught:
+            kem.len_for(bad)
+        assert str(caught.value) == f"unknown KEM algorithm: {bad}"
+    pk, sk = AgileKem.generate_keypair("XwInG", policy="PeRmIsSiVe")
+    for policy in ("PERMISSIVE", "Nist_Post_2030", "CRYPTREC_Category3_Plus", "Hybrid_Required"):
+        assert AgileKem.inspect_public_key(pk, policy=policy) == "X-Wing"
+    for aead in ("AES_256_GCM", "AeS-256-gCm", "Chacha20_Poly1305", "CHACHA20-POLY1305"):
+        envelope = Envelope.seal(pk, b"test", aead=aead)
+        assert Envelope.open(sk, envelope) == b"test"
 
 
 def test_envelope_default_kem_selection_and_unknown_aead_error() -> None:

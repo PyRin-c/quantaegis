@@ -96,7 +96,6 @@ const K: [u32; 64] = [
 pub struct Sha256 {
     state: [u32; 8],
     block: [u8; Self::BLOCK_LEN],
-    block_len: usize,
     total_bytes: u64,
     finalized: bool,
     overflowed: bool,
@@ -119,23 +118,41 @@ impl Sha256 {
         Self {
             state: H0,
             block: [0u8; Self::BLOCK_LEN],
-            block_len: 0,
             total_bytes: 0,
             finalized: false,
             overflowed: false,
         }
     }
 
+    /// An empty slot that rejects input until reset by its HMAC owner.
+    pub(super) const fn inactive() -> Self {
+        let mut ctx = Self::new();
+        ctx.finalized = true;
+        ctx
+    }
+
     /// Resets this hasher in place to FIPS 180-4 Section 5.3.3 `H^(0)` after zeroizing prior state.
     pub fn reset(&mut self) {
-        self.zeroize();
+        // A finalized slot was either wiped by zeroize() or constructed
+        // inactive. Live and overflowed contexts still require a full wipe.
+        if !self.finalized {
+            self.zeroize();
+        }
         self.state = H0;
         self.finalized = false;
         self.overflowed = false;
     }
 
+    // Only the low six bits are needed, including on 32-bit targets.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn buffered_len(&self) -> usize {
+        self.total_bytes as usize & (Self::BLOCK_LEN - 1)
+    }
+
     /// Absorbs `data` into the SHA-256 compression state, checking post-finalize misuse and the
     /// FIPS 180-4 Section 5.1.1 `< 2^64` bits (`MAX_MESSAGE_BYTES`) ceiling.
+    #[inline]
     pub fn try_update(&mut self, mut data: &[u8]) -> Result<()> {
         if self.finalized || self.overflowed {
             return Err(Error::DrbgInvalidRequest);
@@ -153,18 +170,18 @@ impl Sha256 {
             self.overflowed = true;
             return Err(Error::DrbgInvalidRequest);
         }
+        let buffered = self.buffered_len();
         self.total_bytes = new_total;
 
-        if self.block_len > 0 {
-            let take = (Self::BLOCK_LEN - self.block_len).min(data.len());
-            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
-            self.block_len += take;
-            data = &data[take..];
-
-            if self.block_len == Self::BLOCK_LEN {
-                compress_block(&mut self.state, &self.block);
-                self.block_len = 0;
+        if buffered > 0 {
+            let space = Self::BLOCK_LEN - buffered;
+            if data.len() < space {
+                self.block[buffered..buffered + data.len()].copy_from_slice(data);
+                return Ok(());
             }
+            self.block[buffered..].copy_from_slice(&data[..space]);
+            compress_block(&mut self.state, &self.block);
+            data = &data[space..];
         }
 
         let (full_blocks, remainder) = data.as_chunks::<{ Self::BLOCK_LEN }>();
@@ -174,7 +191,6 @@ impl Sha256 {
 
         if !remainder.is_empty() {
             self.block[..remainder.len()].copy_from_slice(remainder);
-            self.block_len = remainder.len();
         }
         Ok(())
     }
@@ -188,6 +204,23 @@ impl Sha256 {
         let _ = self.try_update(data);
     }
 
+    // The HMAC pad fills exactly one block. Only the chaining words are
+    // needed for a new message. The working context is wiped on finalization
+    // and on drop, while the pad context stays owned by the caller.
+    pub(super) fn finish_after_pad(
+        &self,
+        suffix: &[u8; Self::DIGEST_LEN],
+        out: &mut [u8; Self::DIGEST_LEN],
+    ) {
+        debug_assert_eq!(self.total_bytes, Self::BLOCK_LEN as u64);
+        debug_assert!(!self.finalized && !self.overflowed);
+        let mut work = Self::new();
+        work.state = self.state;
+        work.total_bytes = Self::BLOCK_LEN as u64;
+        work.update(suffix);
+        work.finalize_into(out);
+    }
+
     /// Finalizes the digest directly into `out`, zeroizes internal state, and marks the hasher
     /// finalized so subsequent updates or double-finalizations fail until [`Self::reset`].
     pub fn try_finalize_into(&mut self, out: &mut [u8; Self::DIGEST_LEN]) -> Result<()> {
@@ -197,17 +230,18 @@ impl Sha256 {
         let bit_len = self.total_bytes << 3;
 
         // Append 0x80 marker byte.
-        self.block[self.block_len] = 0x80;
-        self.block_len += 1;
+        let mut used = self.buffered_len();
+        self.block[used] = 0x80;
+        used += 1;
 
         // If fewer than 8 bytes remain for the 64-bit length field, pad and compress now.
-        if self.block_len > Self::BLOCK_LEN - 8 {
-            self.block[self.block_len..].fill(0);
+        if used > Self::BLOCK_LEN - 8 {
+            self.block[used..].fill(0);
             compress_block(&mut self.state, &self.block);
-            self.block_len = 0;
+            used = 0;
         }
 
-        self.block[self.block_len..Self::BLOCK_LEN - 8].fill(0);
+        self.block[used..Self::BLOCK_LEN - 8].fill(0);
         self.block[Self::BLOCK_LEN - 8..].copy_from_slice(&bit_len.to_be_bytes());
         compress_block(&mut self.state, &self.block);
 
@@ -215,7 +249,6 @@ impl Sha256 {
             *chunk = word.to_be_bytes();
         }
         self.zeroize();
-        self.finalized = true;
         Ok(())
     }
 
@@ -311,7 +344,6 @@ impl Zeroize for Sha256 {
     fn zeroize(&mut self) {
         self.state.zeroize();
         self.block.zeroize();
-        self.block_len = 0;
         self.total_bytes = 0;
         self.finalized = true;
     }
@@ -334,19 +366,11 @@ impl fmt::Debug for Sha256 {
 #[inline(never)]
 #[allow(clippy::many_single_char_names)]
 pub(crate) fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+    // Only the last 16 schedule words are live (FIPS 180-4, section 6.2.2).
+    let mut w = [0u32; 16];
+    for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
         *slot = u32::from_be_bytes(*chunk);
     }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-
     let mut a = state[0];
     let mut b = state[1];
     let mut c = state[2];
@@ -356,14 +380,25 @@ pub(crate) fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut g = state[6];
     let mut h = state[7];
 
-    for i in 0..64 {
+    for (i, &k) in K.iter().enumerate() {
+        let slot = i & 15;
+        if i >= 16 {
+            let x = w[(i - 15) & 15];
+            let y = w[(i - 2) & 15];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[slot] = w[slot]
+                .wrapping_add(s0)
+                .wrapping_add(w[(i - 7) & 15])
+                .wrapping_add(s1);
+        }
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
         let temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
+            .wrapping_add(k)
+            .wrapping_add(w[slot]);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let temp2 = s0.wrapping_add(maj);
@@ -397,6 +432,49 @@ pub(crate) fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_split_with_empty_update_and_reset() {
+        let data: [u8; 129] = core::array::from_fn(|i| i.to_le_bytes()[0]);
+        let mut h = Sha256::default();
+        for len in 0..=data.len() {
+            let expected = Sha256::digest(&data[..len]);
+            let mut contiguous = Sha256::new();
+            contiguous.update(&data[..len]);
+            for split in 0..=len {
+                h.reset();
+                h.update(&data[..split]);
+                h.update(&[]);
+                h.update(&data[split..len]);
+                // All splits must leave the same live state. Bytes beyond the
+                // buffered prefix are overwritten during finalization.
+                let used = contiguous.buffered_len();
+                assert_eq!(h.total_bytes, contiguous.total_bytes);
+                assert_eq!(h.state, contiguous.state, "len {len} split {split}");
+                assert_eq!(h.block[..used], contiguous.block[..used]);
+                assert!(!h.finalized && !h.overflowed);
+                // Interpret finalization and the wipe once per length in Miri.
+                // Native runs also check the digest and wipe after every split.
+                if cfg!(miri) && split != len / 2 {
+                    continue;
+                }
+                let mut out = [0; 32];
+                assert_eq!(h.try_finalize_into(&mut out), Ok(()));
+                assert_eq!(out, expected, "len {len} split {split}");
+                assert_eq!(h.state, [0; 8]);
+                assert_eq!(h.block, [0; 64]);
+                assert_eq!(h.total_bytes, 0);
+            }
+        }
+        h.reset();
+        h.update(&data[..79]);
+        h.reset();
+        assert_eq!(h.block, [0; 64]);
+        h.total_bytes = Sha256::MAX_MESSAGE_BYTES;
+        assert_eq!(h.try_update(&[1]), Err(Error::DrbgInvalidRequest));
+        h.reset();
+        assert_eq!(h.finalize(), Sha256::digest(&[]));
+    }
 
     fn to_hex(bytes: &[u8; 32]) -> [u8; 64] {
         const HEX: &[u8; 16] = b"0123456789abcdef";

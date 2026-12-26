@@ -142,7 +142,7 @@ mod proc_maps {
     /// non-UTF-8 mappings).
     #[allow(clippy::struct_excessive_bools)]
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub(crate) struct ProcMapEntry<'a> {
+    struct ProcMapEntry {
         pub(crate) start: usize,
         pub(crate) end: usize,
         pub(crate) readable: bool,
@@ -153,7 +153,6 @@ mod proc_maps {
         pub(crate) dev_major: u32,
         pub(crate) dev_minor: u32,
         pub(crate) inode: u64,
-        pub(crate) pathname: &'a [u8],
     }
 
     /// Canonical file identity extracted from `/proc/self/maps` after validating all read-only
@@ -214,7 +213,7 @@ mod proc_maps {
     }
 
     /// Parses one raw byte line of Linux `/proc/self/maps`.
-    pub(crate) fn parse_proc_maps_line(mut line: &[u8]) -> Option<ProcMapEntry<'_>> {
+    fn parse_proc_maps_line(mut line: &[u8]) -> Option<(ProcMapEntry, &[u8])> {
         while let Some(&last) = line.last() {
             if last == b'\n' || last == b'\r' {
                 line = &line[..line.len() - 1];
@@ -273,19 +272,21 @@ mod proc_maps {
 
         let pathname = trim_ascii_ws_start(rest);
 
-        Some(ProcMapEntry {
-            start,
-            end,
-            readable,
-            writable,
-            executable,
-            shared,
-            file_offset,
-            dev_major,
-            dev_minor,
-            inode,
+        Some((
+            ProcMapEntry {
+                start,
+                end,
+                readable,
+                writable,
+                executable,
+                shared,
+                file_offset,
+                dev_major,
+                dev_minor,
+                inode,
+            },
             pathname,
-        })
+        ))
     }
 
     fn is_valid_canonical_map_path(pathname: &[u8]) -> bool {
@@ -295,13 +296,76 @@ mod proc_maps {
             && !pathname.contains(&0)
     }
 
+    const MAX_PROC_MAPS_BYTES: usize = 16 * 1024 * 1024;
+
+    // Count every byte before parsing, including blank lines and unrelated
+    // mappings. At the exact limit we must still read once more to confirm EOF.
+    pub(super) fn read_maps_chunks(
+        mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+        scratch: &mut [u8],
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if scratch.is_empty() {
+            return Err(Error::SelfTestFailed);
+        }
+        let mut remaining = MAX_PROC_MAPS_BYTES;
+        loop {
+            let n = read(scratch)?;
+            if n == 0 {
+                return Ok(());
+            }
+            remaining = remaining.checked_sub(n).ok_or(Error::SelfTestFailed)?;
+            visit(scratch.get(..n).ok_or(Error::SelfTestFailed)?)?;
+        }
+    }
+
+    // Borrow complete lines from scratch and keep only the unfinished line
+    // across reads. A final line without a newline is also visited.
+    fn read_maps_lines(
+        read: impl FnMut(&mut [u8]) -> Result<usize>,
+        scratch: &mut [u8],
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = Vec::new();
+        read_maps_chunks(read, scratch, |chunk| {
+            for part in chunk.split_inclusive(|&b| b == b'\n') {
+                let complete = part.last() == Some(&b'\n');
+                if pending.is_empty() && complete {
+                    visit(part)?;
+                    continue;
+                }
+                pending
+                    .try_reserve(part.len())
+                    .map_err(|_| Error::SelfTestFailed)?;
+                pending.extend_from_slice(part);
+                if complete {
+                    visit(&pending)?;
+                    pending.clear();
+                }
+            }
+            Ok(())
+        })?;
+        if !pending.is_empty() {
+            visit(&pending)?;
+        }
+        Ok(())
+    }
+
+    impl RoLoadSegment {
+        fn end(&self) -> Result<usize> {
+            let len = usize::try_from(self.filesz).map_err(|_| Error::SelfTestFailed)?;
+            self.mem_start.checked_add(len).ok_or(Error::SelfTestFailed)
+        }
+    }
+
     /// Validates raw `/proc/self/maps` bytes against all read-only `PT_LOAD` segments, optional
     /// `PT_GNU_RELRO` page range, and the 64-byte integrity blob address, rejecting deleted/memfd/
     /// relative paths, file-offset mismatches, gaps, writable RELRO pages, overlapping writable
     /// VMAs, and any `MAP_SHARED | PROT_WRITE` alias of the mapped `.so`.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn validate_mapped_object(
-        maps_bytes: &[u8],
+        read: impl FnMut(&mut [u8]) -> Result<usize>,
+        scratch: &mut [u8],
         ro_segments: &[RoLoadSegment],
         relro_range: Option<(usize, usize)>,
         blob_addr: usize,
@@ -314,28 +378,64 @@ mod proc_maps {
             .checked_add(INTEGRITY_BLOB_SIZE)
             .ok_or(Error::SelfTestFailed)?;
 
+        // Every line must parse. Retain only rows needed for coverage, plus
+        // shared writable aliases anywhere in the process, even before the
+        // first matching segment. Do not assume the rows arrive in order.
         let mut entries = Vec::new();
-        for raw_line in maps_bytes.split(|&b| b == b'\n') {
-            if raw_line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
-                continue;
+        let mut path = Vec::new();
+        read_maps_lines(read, scratch, |line| {
+            if line
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                return Ok(());
             }
-            let entry = parse_proc_maps_line(raw_line).ok_or(Error::SelfTestFailed)?;
+            let (entry, pathname) = parse_proc_maps_line(line).ok_or(Error::SelfTestFailed)?;
+            let overlaps = |start, end| entry.start < end && start < entry.end;
+            let mut file_backed = overlaps(blob_addr, blob_end);
+            for seg in ro_segments {
+                if overlaps(seg.mem_start, seg.end()?) {
+                    if entry.writable {
+                        return Err(Error::SelfTestFailed);
+                    }
+                    file_backed |= seg.filesz != 0;
+                }
+            }
+            if file_backed {
+                // All file-backed segments and the blob must name the same
+                // canonical file. Compare the raw bytes before reusing scratch.
+                if !is_valid_canonical_map_path(pathname) {
+                    return Err(Error::SelfTestFailed);
+                }
+                if path.is_empty() {
+                    path.try_reserve_exact(pathname.len() + 1)
+                        .map_err(|_| Error::SelfTestFailed)?;
+                    path.extend_from_slice(pathname);
+                } else if path != pathname {
+                    return Err(Error::SelfTestFailed);
+                }
+            } else if !(entry.writable && entry.shared
+                || relro_range.is_some_and(|(start, end)| start < end && overlaps(start, end)))
+            {
+                return Ok(());
+            }
+            entries.try_reserve(1).map_err(|_| Error::SelfTestFailed)?;
             entries.push(entry);
-        }
+            Ok(())
+        })?;
 
-        let mut identity: Option<(u32, u32, u64, &[u8])> = None;
-
+        let mut identity = None;
+        // Only one range is checked at a time. Retain capacity within this call only.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        spans
+            .try_reserve_exact(entries.len())
+            .map_err(|_| Error::SelfTestFailed)?;
         for seg in ro_segments {
-            let seg_len = usize::try_from(seg.filesz).map_err(|_| Error::SelfTestFailed)?;
-            if seg_len == 0 {
+            if seg.filesz == 0 {
                 continue;
             }
-            let seg_end = seg
-                .mem_start
-                .checked_add(seg_len)
-                .ok_or(Error::SelfTestFailed)?;
-
-            let mut spans: Vec<(usize, usize)> = Vec::new();
+            let seg_end = seg.end()?;
+            spans.clear();
             for entry in &entries {
                 if entry.end <= seg.mem_start || entry.start >= seg_end {
                     continue;
@@ -343,15 +443,7 @@ mod proc_maps {
                 if !entry.readable || entry.writable || entry.shared || entry.inode == 0 {
                     return Err(Error::SelfTestFailed);
                 }
-                if !is_valid_canonical_map_path(entry.pathname) {
-                    return Err(Error::SelfTestFailed);
-                }
-                let cur_id = (
-                    entry.dev_major,
-                    entry.dev_minor,
-                    entry.inode,
-                    entry.pathname,
-                );
+                let cur_id = (entry.dev_major, entry.dev_minor, entry.inode);
                 match identity {
                     None => identity = Some(cur_id),
                     Some(prev) if prev == cur_id => {}
@@ -381,7 +473,7 @@ mod proc_maps {
 
             spans.sort_unstable_by_key(|&(s, _)| s);
             let mut covered = seg.mem_start;
-            for (s, e) in spans {
+            for &(s, e) in &spans {
                 if s > covered {
                     return Err(Error::SelfTestFailed);
                 }
@@ -394,9 +486,9 @@ mod proc_maps {
             }
         }
 
-        let (dev_major, dev_minor, inode, pathname) = identity.ok_or(Error::SelfTestFailed)?;
+        let (dev_major, dev_minor, inode) = identity.ok_or(Error::SelfTestFailed)?;
 
-        let mut blob_spans: Vec<(usize, usize)> = Vec::new();
+        spans.clear();
         for entry in &entries {
             if entry.end <= blob_addr || entry.start >= blob_end {
                 continue;
@@ -408,7 +500,6 @@ mod proc_maps {
                 || entry.dev_major != dev_major
                 || entry.dev_minor != dev_minor
                 || entry.inode != inode
-                || entry.pathname != pathname
             {
                 return Err(Error::SelfTestFailed);
             }
@@ -428,11 +519,11 @@ mod proc_maps {
             if map_foff != expected_foff {
                 return Err(Error::SelfTestFailed);
             }
-            blob_spans.push((ov_start, ov_end));
+            spans.push((ov_start, ov_end));
         }
-        blob_spans.sort_unstable_by_key(|&(s, _)| s);
+        spans.sort_unstable_by_key(|&(s, _)| s);
         let mut blob_covered = blob_addr;
-        for (s, e) in blob_spans {
+        for &(s, e) in &spans {
             if s > blob_covered {
                 return Err(Error::SelfTestFailed);
             }
@@ -447,7 +538,7 @@ mod proc_maps {
         if let Some((relro_start, relro_end)) = relro_range
             && relro_start < relro_end
         {
-            let mut relro_spans: Vec<(usize, usize)> = Vec::new();
+            spans.clear();
             for entry in &entries {
                 if entry.end <= relro_start || entry.start >= relro_end {
                     continue;
@@ -455,11 +546,11 @@ mod proc_maps {
                 if !entry.readable || entry.writable || entry.executable || entry.shared {
                     return Err(Error::SelfTestFailed);
                 }
-                relro_spans.push((entry.start.max(relro_start), entry.end.min(relro_end)));
+                spans.push((entry.start.max(relro_start), entry.end.min(relro_end)));
             }
-            relro_spans.sort_unstable_by_key(|&(s, _)| s);
+            spans.sort_unstable_by_key(|&(s, _)| s);
             let mut covered = relro_start;
-            for (s, e) in relro_spans {
+            for (s, e) in spans {
                 if s > covered {
                     return Err(Error::SelfTestFailed);
                 }
@@ -494,11 +585,7 @@ mod proc_maps {
                 return Err(Error::SelfTestFailed);
             }
             for seg in ro_segments {
-                let seg_len = usize::try_from(seg.filesz).map_err(|_| Error::SelfTestFailed)?;
-                let seg_end = seg
-                    .mem_start
-                    .checked_add(seg_len)
-                    .ok_or(Error::SelfTestFailed)?;
+                let seg_end = seg.end()?;
                 if entry.start < seg_end && seg.mem_start < entry.end {
                     return Err(Error::SelfTestFailed);
                 }
@@ -509,7 +596,7 @@ mod proc_maps {
             dev_major,
             dev_minor,
             inode,
-            pathname: pathname.to_vec(),
+            pathname: path,
         })
     }
 }
@@ -623,7 +710,6 @@ mod linux_verifier {
     const DF_TEXTREL: u64 = 0x04;
 
     const MAX_RO_LOAD_SEGMENTS: usize = 16;
-    const MAX_PROC_MAPS_BYTES: usize = 16 * 1024 * 1024;
     const MAX_DYNAMIC_BYTES: usize = 1024 * 1024;
     const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -924,7 +1010,9 @@ mod linux_verifier {
 
         // Copy live PT_DYNAMIC bytes through kernel-mediated `SYS_process_vm_readv` (fault-safe)
         // and verify DT_NULL terminator + absence of DT_TEXTREL / DF_TEXTREL.
-        let mut dyn_bytes = vec![0u8; scan.dyn_len];
+        let mut dyn_bytes = Vec::new();
+        dyn_bytes.try_reserve_exact(scan.dyn_len).map_err(|_| ())?;
+        dyn_bytes.resize(scan.dyn_len, 0u8);
         read_self_memory_exact(scan.dyn_addr, &mut dyn_bytes).map_err(|_| ())?;
         let mut saw_null = false;
         let mut off = 0usize;
@@ -947,6 +1035,9 @@ mod linux_verifier {
         if !saw_null {
             return Err(());
         }
+        // Release the transient dynamic table before allocating the two
+        // process-lifetime snapshot buffers.
+        drop(dyn_bytes);
 
         let mut dl_info = DlInfo {
             dli_fname: ptr::null(),
@@ -966,18 +1057,26 @@ mod linux_verifier {
             return Err(());
         }
         // SAFETY: `dladdr` returned non-zero with a non-null NUL-terminated `dli_fname`.
-        let dli_fname_nul = unsafe { CStr::from_ptr(dl_info.dli_fname) }
-            .to_bytes_with_nul()
-            .to_vec();
-        if dli_fname_nul.len() <= 1 {
+        let name = unsafe { CStr::from_ptr(dl_info.dli_fname) }.to_bytes_with_nul();
+        if name.len() <= 1 {
             return Err(());
         }
+        let mut dli_fname_nul = Vec::new();
+        dli_fname_nul
+            .try_reserve_exact(name.len())
+            .map_err(|_| ())?;
+        dli_fname_nul.extend_from_slice(name);
         let dli_fname_is_absolute = dli_fname_nul[0] == b'/';
+        let mut ro_segments = Vec::new();
+        ro_segments
+            .try_reserve_exact(scan.ro_count)
+            .map_err(|_| ())?;
+        ro_segments.extend_from_slice(&scan.ro_segments[..scan.ro_count]);
 
         Ok(LoadedSelfSnapshot {
             blob_addr,
             blob_file_off: scan.blob_file_off,
-            ro_segments: scan.ro_segments[..scan.ro_count].to_vec(),
+            ro_segments,
             relro_range: scan.relro_range,
             dli_fname_nul,
             dli_fname_is_absolute,
@@ -998,23 +1097,6 @@ mod linux_verifier {
             .and_then(|res| res.as_ref().ok())
             .map(|_| ())
             .ok_or(Error::SelfTestFailed)
-    }
-
-    fn read_proc_self_maps_bytes() -> Result<Vec<u8>> {
-        let fd = open_verified_proc_self_maps().map_err(|_| Error::SelfTestFailed)?;
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = read_retry_eintr(&fd, &mut chunk).map_err(|_| Error::SelfTestFailed)?;
-            if n == 0 {
-                break;
-            }
-            if raw.len().saturating_add(n) > MAX_PROC_MAPS_BYTES {
-                return Err(Error::SelfTestFailed);
-            }
-            raw.extend_from_slice(&chunk[..n]);
-        }
-        Ok(raw)
     }
 
     fn statx_matches_full(a: &Statx, b: &Statx) -> bool {
@@ -1077,17 +1159,20 @@ mod linux_verifier {
 
             // 3. Parse & validate verified-procfs `/proc/self/maps` (raw bytes, private RO
             //    coverage, RELRO read-only check, no shared writable aliases / writable overlaps).
-            let maps_bytes = read_proc_self_maps_bytes()?;
-            let map_id = validate_mapped_object(
-                &maps_bytes,
-                ro_segments,
-                snapshot.relro_range,
-                snapshot.blob_addr,
-                blob_file_off,
-            )?;
-
-            let mut path_nul = Vec::with_capacity(map_id.pathname.len() + 1);
-            path_nul.extend_from_slice(&map_id.pathname);
+            // Reuse the file streaming buffer instead of a separate maps array.
+            let mut buf = [0u8; STREAM_CHUNK_BYTES];
+            let map_id = {
+                let maps = open_verified_proc_self_maps().map_err(|_| Error::SelfTestFailed)?;
+                validate_mapped_object(
+                    |dst| read_retry_eintr(&maps, dst).map_err(|_| Error::SelfTestFailed),
+                    &mut buf,
+                    ro_segments,
+                    snapshot.relro_range,
+                    snapshot.blob_addr,
+                    blob_file_off,
+                )?
+            };
+            let mut path_nul = map_id.pathname;
             path_nul.push(0);
 
             // 4. Open canonical path (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` — never
@@ -1122,7 +1207,6 @@ mod linux_verifier {
             let mut mac = HmacSha256::new(&MODULE_INTEGRITY_HMAC_KEY);
             let mut disk_blob = [0u8; INTEGRITY_BLOB_SIZE];
             let mut disk_blob_copied = 0usize;
-            let mut buf = [0u8; STREAM_CHUNK_BYTES];
             let mut live_buf = [0u8; STREAM_CHUNK_BYTES];
             let mut pos: u64 = 0;
 
@@ -1257,6 +1341,140 @@ mod tests {
         assert_eq!(&bytes[32..64], &UNSEALED_HMAC_SENTINEL);
     }
 
+    fn validate_fixture(
+        mut bytes: &[u8],
+        segs: &[RoLoadSegment],
+        relro: Option<(usize, usize)>,
+        blob: usize,
+        offset: u64,
+    ) -> Result<proc_maps::MappedFileIdentity> {
+        validate_mapped_object(
+            |out| {
+                let n = out.len().min(bytes.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                Ok(n)
+            },
+            &mut [0; 31],
+            segs,
+            relro,
+            blob,
+            offset,
+        )
+    }
+
+    #[test]
+    fn maps_stream_accepts_every_split_including_non_utf8_and_unordered_ranges() {
+        let maps = b"\t\r\n2000-3000 r-xp 1000 08:01 77 /test/\xff.so\r\n\
+            3000-4000 r--p 2000 08:01 77 /test/\xff.so\n\
+            6000-7000 rw-s 0000 08:01 99 /other\n\
+            1000-2000 r--p 0000 08:01 77 /test/\xff.so";
+        let seg = RoLoadSegment {
+            mem_start: 0x1000,
+            file_offset: 0,
+            filesz: 0x2000,
+        };
+        for size in 1..=maps.len() {
+            let mut src = &maps[..];
+            let result = validate_mapped_object(
+                |out| {
+                    let n = out.len().min(src.len());
+                    out[..n].copy_from_slice(&src[..n]);
+                    src = &src[n..];
+                    Ok(n)
+                },
+                &mut vec![0; size],
+                &[seg],
+                Some((0x3000, 0x4000)),
+                0x1100,
+                0x100,
+            );
+            assert!(result.is_ok_and(|id| id.pathname == b"/test/\xff.so" && id.inode == 77));
+        }
+    }
+
+    #[test]
+    fn maps_stream_checks_unrelated_lines_and_earlier_aliases() {
+        let segs = [RoLoadSegment {
+            mem_start: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+        }];
+        let valid = "1000-2000 r--p 0 08:01 77 /test.so\n";
+        for other in [
+            "9000-a000 rw-s 0 08:01 77 /test.so\n",
+            "1000-2000 r--p 0 08:01 77 /other.so\n",
+            "1000-2000 r--p 0 08:01 78 /test.so\n",
+            "1000-2000 r--p 1 08:01 77 /test.so\n",
+            "1000-2000 rw-p 0 08:01 77 /test.so\n",
+            "9000-a000 not-a-valid-row\n",
+        ] {
+            for bytes in [format!("{other}{valid}"), format!("{valid}{other}")] {
+                assert!(validate_fixture(bytes.as_bytes(), &segs, None, 0x1100, 0x100).is_err());
+            }
+        }
+        let gap = b"1000-1700 r--p 0 08:01 77 /test.so\n1800-2000 r--p 800 08:01 77 /test.so";
+        assert!(validate_fixture(gap, &segs, None, 0x1100, 0x100).is_err());
+    }
+
+    #[test]
+    fn maps_stream_requires_eof_and_counts_all_bytes_toward_limit() {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        const CHUNK: usize = 16 * 1024;
+        let segs = [RoLoadSegment {
+            mem_start: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+        }];
+        let valid = b"1000-2000 r--p 0 08:01 77 /test.so\n";
+        let mut scratch = vec![0u8; CHUNK];
+        let mut blank = vec![b' '; CHUNK];
+        blank[CHUNK - 1] = b'\n';
+        for (length, fail, accepted) in [
+            (valid.len(), true, false),
+            (valid.len() + 7, false, true),
+            (LIMIT, false, true),
+            (LIMIT, true, false),
+            (LIMIT + 1, false, false),
+        ] {
+            let mut total = 0;
+            let mut eof_attempted = false;
+            let read = |out: &mut [u8]| {
+                let n = out.len().min(length - total);
+                if n == 0 {
+                    eof_attempted = true;
+                    if fail {
+                        return Err(quantaegis_core::Error::SelfTestFailed);
+                    }
+                    return Ok(0);
+                }
+                out[..n].copy_from_slice(&blank[..n]);
+                if total == 0 {
+                    out[..valid.len()].copy_from_slice(valid);
+                }
+                total += n;
+                Ok(n)
+            };
+            let result = if cfg!(miri) && length >= LIMIT {
+                // Exercise the full byte budget and EOF under Miri without
+                // parsing thousands of identical blank lines. Native tests
+                // pass these same inputs through the entire validator.
+                let mut delivered = 0;
+                let result = proc_maps::read_maps_chunks(read, &mut scratch, |chunk| {
+                    delivered += chunk.len();
+                    Ok(())
+                });
+                assert_eq!(delivered, LIMIT);
+                result
+            } else {
+                validate_mapped_object(read, &mut scratch, &segs, None, 0x1100, 0x100).map(|_| ())
+            };
+            assert_eq!(total, length);
+            assert_eq!(eof_attempted, length <= LIMIT);
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+
     #[test]
     fn proc_maps_validator_accepts_valid_layout_relro_non_utf8_and_rejects_attacks() {
         let mut valid_maps = Vec::from(
@@ -1281,7 +1499,7 @@ mod tests {
         let relro = Some((0x7f00_0000_5000, 0x7f00_0000_6000));
 
         // Valid layout including RELRO + unrelated non-UTF-8 mapping MUST pass!
-        let id = validate_mapped_object(&valid_maps, &segs, relro, 0x7f00_0000_0200, 0x0200);
+        let id = validate_fixture(&valid_maps, &segs, relro, 0x7f00_0000_0200, 0x0200);
         assert!(id.is_ok());
         if let Ok(id) = id {
             assert_eq!(id.dev_major, 0x08);
@@ -1292,22 +1510,17 @@ mod tests {
 
         // Writable RELRO range MUST be rejected!
         let bad_relro = Some((0x7f00_0000_6000, 0x7f00_0000_7000));
-        assert!(
-            validate_mapped_object(&valid_maps, &segs, bad_relro, 0x7f00_0000_0200, 0x0200)
-                .is_err()
-        );
+        assert!(validate_fixture(&valid_maps, &segs, bad_relro, 0x7f00_0000_0200, 0x0200).is_err());
 
         // Deleted file MUST be rejected.
         let deleted = b"7f0000000000-7f0000002000 r--p 00000000 08:01 123456 /usr/lib/libquantaegis_fips.so (deleted)\n\
 7f0000002000-7f0000005000 r-xp 00002000 08:01 123456 /usr/lib/libquantaegis_fips.so (deleted)\n";
-        assert!(validate_mapped_object(deleted, &segs, None, 0x7f00_0000_0200, 0x0200).is_err());
+        assert!(validate_fixture(deleted, &segs, None, 0x7f00_0000_0200, 0x0200).is_err());
 
         // Shared writable alias (`rw-s`) of the same (dev, inode) MUST be rejected!
         valid_maps.extend_from_slice(
             b"7f0000090000-7f0000091000 rw-s 00000000 08:01 123456 /usr/lib/libquantaegis_fips.so\n",
         );
-        assert!(
-            validate_mapped_object(&valid_maps, &segs, relro, 0x7f00_0000_0200, 0x0200).is_err()
-        );
+        assert!(validate_fixture(&valid_maps, &segs, relro, 0x7f00_0000_0200, 0x0200).is_err());
     }
 }

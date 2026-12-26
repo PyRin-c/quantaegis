@@ -1,6 +1,6 @@
 //! `hazmat`-free FIPS 140-3 Conditional Cryptographic Algorithm Self-Test (CAST) engine.
 //!
-//! Exercises Layer 1's public `Kem` and `Signature` APIs without enabling any `hazmat` Cargo
+//! Exercises Layer 1's public key exchange and signature APIs without enabling any `hazmat` Cargo
 //! feature on `quantaegis-ml-kem`, `quantaegis-ml-dsa`, or `quantaegis-slh-dsa`.
 //!
 //! # Security Design
@@ -23,7 +23,7 @@
 //!   their stack frames on small-stack threads.
 
 use quantaegis_core::ct::ct_eq_slice;
-use quantaegis_core::{Choice, CryptoRng, Error, Kem, Result, SecretBytes, Signature};
+use quantaegis_core::{Choice, CryptoRng, Error, Result, SecretBytes, SharedSecret, Signature};
 use quantaegis_drbg::Sha256;
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024};
@@ -237,115 +237,94 @@ pub(crate) fn run_pqc_cast(slot: PqcCastSlot, #[cfg(test)] corrupt_golden: bool)
     }
 }
 
-#[inline(never)]
-fn cast_ml_kem_512(#[cfg(test)] corrupt_golden: bool) -> Result<()> {
-    cast_ml_kem::<MlKem512>(
-        b"quantaegis-fips-cast-v1:ml-kem-512:keygen",
-        b"quantaegis-fips-cast-v1:ml-kem-512:encaps",
-        &cast_vectors::ML_KEM_512,
-        |b| quantaegis_ml_kem::ml_kem_512::DecapsulationKey::from_bytes(b).map(|_| ()),
-        |ek| ek.as_bytes(),
-        |dk| dk.expose_bytes(),
-        |ct| ct.as_bytes(),
-        quantaegis_ml_kem::ml_kem_512::Ciphertext::from_bytes,
-        #[cfg(test)]
-        corrupt_golden,
-    )
+macro_rules! impl_ml_kem_cast {
+    ($fn_name:ident, $alg:ty, $mod_path:path, $kg_label:literal, $enc_label:literal, $vec:expr) => {
+        #[inline(never)]
+        fn $fn_name(#[cfg(test)] corrupt_golden: bool) -> Result<()> {
+            use $mod_path as M;
+            let vec: &MlKemCastVector = &$vec;
+            let mut ek = M::EncapsulationKey::zeroed();
+            let mut dk = M::DecapsulationKey::zeroed();
+            <$alg>::keygen_into(&mut FixedSeedRng::from_label($kg_label), &mut ek, &mut dk)
+                .map_err(|_| Error::SelfTestFailed)?;
+            dk.validate().map_err(|_| Error::SelfTestFailed)?;
+            let kg_ok = sha256_eq(
+                ek.as_bytes(),
+                &vec.ek_sha256,
+                #[cfg(test)]
+                corrupt_golden,
+            ) & sha256_eq(
+                dk.expose_bytes(),
+                &vec.dk_sha256,
+                #[cfg(test)]
+                false,
+            );
+
+            let mut ct = M::Ciphertext::zeroed();
+            let mut ss = SharedSecret::new([0; 32]);
+            <$alg>::encaps_into(
+                &ek,
+                &mut FixedSeedRng::from_label($enc_label),
+                &mut ct,
+                &mut ss,
+            )
+            .map_err(|_| Error::SelfTestFailed)?;
+            let enc_ok = sha256_eq(
+                ct.as_bytes(),
+                &vec.ct_sha256,
+                #[cfg(test)]
+                false,
+            ) & ct_eq_slice(ss.expose_secret(), &vec.ss);
+
+            let mut ss_dec = SharedSecret::new([0; 32]);
+            <$alg>::decaps_into(&dk, &ct, &mut ss_dec).map_err(|_| Error::SelfTestFailed)?;
+            let dec_ok = ct_eq_slice(ss_dec.expose_secret(), &vec.ss);
+
+            // Compare the implicit rejection result to both the vector and the normal result.
+            let mut tampered =
+                ZeroizingVec::try_from_slice(ct.as_bytes()).map_err(|_| Error::SelfTestFailed)?;
+            tampered[0] ^= 0x01;
+            let altered = (&*tampered).try_into().map_err(|_| Error::SelfTestFailed)?;
+            <$alg>::decaps_ciphertext_into(&dk, altered, &mut ss)
+                .map_err(|_| Error::SelfTestFailed)?;
+            let reject_match = ct_eq_slice(ss.expose_secret(), &vec.ss_implicit_reject);
+            let reject_differs = !ct_eq_slice(ss.expose_secret(), ss_dec.expose_secret());
+
+            if (kg_ok & enc_ok & dec_ok & reject_match & reject_differs).into_bool() {
+                Ok(())
+            } else {
+                Err(Error::SelfTestFailed)
+            }
+        }
+    };
 }
 
-#[inline(never)]
-fn cast_ml_kem_768(#[cfg(test)] corrupt_golden: bool) -> Result<()> {
-    cast_ml_kem::<MlKem768>(
-        b"quantaegis-fips-cast-v1:ml-kem-768:keygen",
-        b"quantaegis-fips-cast-v1:ml-kem-768:encaps",
-        &cast_vectors::ML_KEM_768,
-        |b| quantaegis_ml_kem::ml_kem_768::DecapsulationKey::from_bytes(b).map(|_| ()),
-        |ek| ek.as_bytes(),
-        |dk| dk.expose_bytes(),
-        |ct| ct.as_bytes(),
-        quantaegis_ml_kem::ml_kem_768::Ciphertext::from_bytes,
-        #[cfg(test)]
-        corrupt_golden,
-    )
-}
+impl_ml_kem_cast!(
+    cast_ml_kem_512,
+    MlKem512,
+    quantaegis_ml_kem::ml_kem_512,
+    b"quantaegis-fips-cast-v1:ml-kem-512:keygen",
+    b"quantaegis-fips-cast-v1:ml-kem-512:encaps",
+    cast_vectors::ML_KEM_512
+);
 
-#[inline(never)]
-fn cast_ml_kem_1024(#[cfg(test)] corrupt_golden: bool) -> Result<()> {
-    cast_ml_kem::<MlKem1024>(
-        b"quantaegis-fips-cast-v1:ml-kem-1024:keygen",
-        b"quantaegis-fips-cast-v1:ml-kem-1024:encaps",
-        &cast_vectors::ML_KEM_1024,
-        |b| quantaegis_ml_kem::ml_kem_1024::DecapsulationKey::from_bytes(b).map(|_| ()),
-        |ek| ek.as_bytes(),
-        |dk| dk.expose_bytes(),
-        |ct| ct.as_bytes(),
-        quantaegis_ml_kem::ml_kem_1024::Ciphertext::from_bytes,
-        #[cfg(test)]
-        corrupt_golden,
-    )
-}
+impl_ml_kem_cast!(
+    cast_ml_kem_768,
+    MlKem768,
+    quantaegis_ml_kem::ml_kem_768,
+    b"quantaegis-fips-cast-v1:ml-kem-768:keygen",
+    b"quantaegis-fips-cast-v1:ml-kem-768:encaps",
+    cast_vectors::ML_KEM_768
+);
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn cast_ml_kem<K: Kem<SharedSecret = quantaegis_core::SharedSecret>>(
-    keygen_label: &[u8],
-    encaps_label: &[u8],
-    vec: &MlKemCastVector,
-    validate_dk: fn(&[u8]) -> Result<()>,
-    ek_bytes: fn(&K::EncapsulationKey) -> &[u8],
-    dk_bytes: fn(&K::DecapsulationKey) -> &[u8],
-    ct_bytes: fn(&K::Ciphertext) -> &[u8],
-    ct_from_bytes: fn(&[u8]) -> Result<K::Ciphertext>,
-    #[cfg(test)] corrupt_golden: bool,
-) -> Result<()> {
-    let mut rng_kg = FixedSeedRng::from_label(keygen_label);
-    let (ek, dk) = K::keygen(&mut rng_kg).map_err(|_| Error::SelfTestFailed)?;
-
-    validate_dk(dk_bytes(&dk)).map_err(|_| Error::SelfTestFailed)?;
-    let kg_ok = sha256_eq(
-        ek_bytes(&ek),
-        &vec.ek_sha256,
-        #[cfg(test)]
-        corrupt_golden,
-    ) & sha256_eq(
-        dk_bytes(&dk),
-        &vec.dk_sha256,
-        #[cfg(test)]
-        false,
-    );
-
-    let mut rng_enc = FixedSeedRng::from_label(encaps_label);
-    let (ct, ss_enc) = K::encaps(&ek, &mut rng_enc).map_err(|_| Error::SelfTestFailed)?;
-    let enc_ok = sha256_eq(
-        ct_bytes(&ct),
-        &vec.ct_sha256,
-        #[cfg(test)]
-        false,
-    ) & ct_eq_slice(ss_enc.expose_secret(), &vec.ss);
-
-    let ss_dec = K::decaps(&dk, &ct).map_err(|_| Error::SelfTestFailed)?;
-    let dec_ok = ct_eq_slice(ss_dec.expose_secret(), &vec.ss);
-
-    // Implicit rejection CAST: mutate 1 bit of ciphertext while keeping valid CT_LEN.
-    let mut tampered =
-        ZeroizingVec::try_from_slice(ct_bytes(&ct)).map_err(|_| Error::SelfTestFailed)?;
-    if let Some(first) = tampered.first_mut() {
-        *first ^= 0x01;
-    } else {
-        return Err(Error::SelfTestFailed);
-    }
-    let ct_tampered = ct_from_bytes(&tampered).map_err(|_| Error::SelfTestFailed)?;
-    let ss_reject = K::decaps(&dk, &ct_tampered).map_err(|_| Error::SelfTestFailed)?;
-    let reject_match = ct_eq_slice(ss_reject.expose_secret(), &vec.ss_implicit_reject);
-    let reject_differs = !ct_eq_slice(ss_reject.expose_secret(), ss_dec.expose_secret());
-
-    let all_ok = kg_ok & enc_ok & dec_ok & reject_match & reject_differs;
-    if all_ok.into_bool() {
-        Ok(())
-    } else {
-        Err(Error::SelfTestFailed)
-    }
-}
+impl_ml_kem_cast!(
+    cast_ml_kem_1024,
+    MlKem1024,
+    quantaegis_ml_kem::ml_kem_1024,
+    b"quantaegis-fips-cast-v1:ml-kem-1024:keygen",
+    b"quantaegis-fips-cast-v1:ml-kem-1024:encaps",
+    cast_vectors::ML_KEM_1024
+);
 
 /// Deterministic `ML-DSA-44` `||ct0||_inf >= GAMMA2` rejection CAST (`CMVP IG 10.3.A Note 23`).
 ///
@@ -398,38 +377,30 @@ macro_rules! impl_ml_dsa_cast {
             #[inline(never)]
             fn step_keygen(label: &[u8]) -> Result<(Box<M::VerifyingKey>, Box<M::SigningKey>)> {
                 let mut rng_kg = FixedSeedRng::from_label(label);
-                let (vk, sk) =
-                    <$alg as Signature>::keygen(&mut rng_kg).map_err(|_| Error::SelfTestFailed)?;
-                Ok((Box::new(vk), Box::new(sk)))
+                let mut vk = Box::new(M::VerifyingKey::zeroed());
+                let mut sk = Box::new(M::SigningKey::zeroed());
+                <$alg>::keygen_into(&mut rng_kg, &mut vk, &mut sk)
+                    .map_err(|_| Error::SelfTestFailed)?;
+                Ok((vk, sk))
             }
 
             #[inline(never)]
-            fn step_sign(
-                sk: &M::SigningKey,
-                msg: &[u8],
-                label: &[u8],
-            ) -> Result<Box<M::Signature>> {
+            fn step_sign(sk: &M::SigningKey, msg: &[u8], label: &[u8]) -> Result<ZeroizingVec> {
                 let mut rng_sg = FixedSeedRng::from_label(label);
-                let sig = sk
-                    .sign(msg, CAST_CTX, &mut rng_sg)
+                let mut sig =
+                    ZeroizingVec::try_zeroed(M::SIG_LEN).map_err(|_| Error::SelfTestFailed)?;
+                sk.sign_into(msg, CAST_CTX, &mut rng_sg, &mut sig)
                     .map_err(|_| Error::SelfTestFailed)?;
-                Ok(Box::new(sig))
+                Ok(sig)
             }
 
             #[inline(never)]
-            fn step_verify_pos_neg(
-                vk: &M::VerifyingKey,
-                msg: &[u8],
-                sig: &M::Signature,
-            ) -> Result<()> {
-                vk.verify(msg, CAST_CTX, sig)
+            fn step_verify_pos_neg(vk: &M::VerifyingKey, msg: &[u8], sig: &mut [u8]) -> Result<()> {
+                vk.verify_bytes(msg, CAST_CTX, sig)
                     .map_err(|_| Error::SelfTestFailed)?;
-                let mut bad_buf = ZeroizingVec::try_from_slice(sig.as_bytes())
-                    .map_err(|_| Error::SelfTestFailed)?;
-                bad_buf[0] ^= 0x01;
-                let bad_sig =
-                    M::Signature::from_bytes(&bad_buf).map_err(|_| Error::SelfTestFailed)?;
-                if vk.verify(msg, CAST_CTX, &bad_sig).is_ok() {
+                // The expected digest and positive verification have both consumed the signature.
+                sig[0] ^= 0x01;
+                if vk.verify_bytes(msg, CAST_CTX, sig).is_ok() {
                     return Err(Error::SelfTestFailed);
                 }
                 Ok(())
@@ -451,15 +422,16 @@ macro_rules! impl_ml_dsa_cast {
                 false,
             );
 
-            let sig = step_sign(&sk, &msg, $sg_label)?;
+            let mut sig = step_sign(&sk, &msg, $sg_label)?;
             let sg_ok = sha256_eq(
-                sig.as_bytes(),
+                &sig,
                 &vec.sig_sha256,
                 #[cfg(test)]
                 corrupt_golden,
             );
 
-            step_verify_pos_neg(&vk, &msg, &sig)?;
+            step_verify_pos_neg(&vk, &msg, &mut sig)?;
+            drop(sig);
 
             if $run_ct0 {
                 let sk_arr: &[u8; quantaegis_ml_dsa::ml_dsa_44::SK_LEN] = sk

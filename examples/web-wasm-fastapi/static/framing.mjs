@@ -56,6 +56,9 @@ export function b64EncodeStandard(bytes) {
  * @returns {string}
  */
 export function b64uEncode(bytes) {
+  if (bytes instanceof Uint8Array && typeof Uint8Array.prototype.toBase64 === "function") {
+    return Uint8Array.prototype.toBase64.call(bytes, { alphabet: "base64url", omitPadding: true });
+  }
   return b64EncodeStandard(bytes)
     .replace(/\+/g, "-")
     .replace(/\//g, "_")

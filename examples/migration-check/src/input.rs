@@ -67,21 +67,45 @@ impl Keys {
     }
 }
 
-fn decode(s: &str, max: usize) -> Result<Vec<u8>> {
-    if s == "-" {
-        return Ok(Vec::new());
+fn decode(field: &mut [u8], max: usize) -> Result<&[u8]> {
+    if field == b"-" {
+        return Ok(&[]);
     }
-    if s.is_empty()
-        || s.len() > 2 * max
-        || !s.len().is_multiple_of(2)
-        || !s.as_bytes().iter().all(u8::is_ascii_hexdigit)
-    {
+    if field.is_empty() || field.len() > 2 * max || !field.len().is_multiple_of(2) {
         return Err("invalid field".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| Ok(u8::from_str_radix(&s[i..i + 2], 16)?))
-        .collect()
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid field"),
+    };
+    // Consume both input bytes before overwriting the already-read prefix.
+    let len = field.len() / 2;
+    for i in 0..len {
+        field[i] = (digit(field[2 * i])? << 4) | digit(field[2 * i + 1])?;
+    }
+    Ok(&field[..len])
+}
+
+#[test]
+fn hex_fields_reuse_storage_and_accept_both_cases() -> Result<()> {
+    // Include decoded delimiters, NUL and non-ASCII bytes.
+    for value in 0u8..=255 {
+        for pair in [format!("{value:02x}"), format!("{value:02X}")] {
+            let mut bytes = pair.into_bytes();
+            let first = bytes.as_ptr();
+            let decoded = decode(&mut bytes, 1)?;
+            assert_eq!(decoded, [value]);
+            assert_eq!(decoded.as_ptr(), first);
+        }
+    }
+    let mut field = *b"00200aFf";
+    assert!(decode(&mut field, 3).is_err());
+    assert_eq!(decode(&mut field, 4)?, [0, 32, 10, 255]);
+    let mut invalid = *b"FF0g";
+    assert!(decode(&mut invalid, 2).is_err());
+    Ok(())
 }
 
 pub fn scan(
@@ -93,8 +117,9 @@ pub fn scan(
 ) -> Result<()> {
     let mut left = MAX_TOTAL;
     let mut count = 0;
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
+        line.clear();
         let budget = if count == MAX_RECORDS {
             0
         } else {
@@ -116,16 +141,19 @@ pub fn scan(
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
             .unwrap_or(text);
-        let mut fields = text.split(' ');
+        let len = text.len();
+        let mut fields = line[..len].split_mut(|b| *b == b' ');
         let aad = decode(fields.next().ok_or("missing AAD")?, frame::MAX_ID)?;
         let envelope = decode(fields.next().ok_or("missing envelope")?, MAX_ENVELOPE)?;
-        let signature;
         let format = match kind {
             "vault" => Format::Vault,
             "qaen" => Format::Bare,
             "signed" => {
-                signature = decode(fields.next().unwrap_or("-"), MAX_SIGNATURE)?;
-                Format::Signed(&signature)
+                let signature = match fields.next() {
+                    Some(field) => decode(field, MAX_SIGNATURE)?,
+                    None => &[],
+                };
+                Format::Signed(signature)
             }
             _ => return Err("invalid format".into()),
         };
@@ -135,8 +163,8 @@ pub fn scan(
         report.add(
             Record {
                 format,
-                aad: &aad,
-                envelope: &envelope,
+                aad,
+                envelope,
             },
             keys,
             policies,

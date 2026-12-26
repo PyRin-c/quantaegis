@@ -10,7 +10,7 @@ stdout.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 import os
 from pathlib import Path
 import subprocess
@@ -71,13 +71,17 @@ def is_watched_path(path: str) -> bool:
     return False
 
 
-def parse_git_diff_z(raw_output: bytes) -> list[str]:
-    """Decode NUL-delimited `git diff --name-only -z` output into path strings."""
-    return [
-        entry.decode("utf-8", errors="surrogateescape")
-        for entry in raw_output.split(b"\x00")
-        if entry
-    ]
+def parse_git_diff_z(raw_output: bytes) -> Iterator[str]:
+    """Yield nonempty paths without materializing a second copy of the diff."""
+    start = 0
+    while start < len(raw_output):
+        # Decode whole paths together, even for a path longer than a block.
+        end = raw_output.find(b"\0", start + 4096)
+        if end < 0:
+            end = len(raw_output)
+        block = raw_output[start:end].decode("utf-8", errors="surrogateescape")
+        yield from filter(None, block.split("\0"))
+        start = end + 1
 
 
 def decide_trigger(
@@ -139,11 +143,14 @@ def decide_trigger(
     if diff.returncode != 0:
         return True, f"git diff returned exit code {diff.returncode}; fail-open"
 
-    changed = parse_git_diff_z(diff.stdout)
-    matched = [path for path in changed if is_watched_path(path)]
+    changed = matched = 0
+    for path in parse_git_diff_z(diff.stdout):
+        changed += 1
+        if is_watched_path(path):
+            matched += 1
     if matched:
-        return True, f"matched {len(matched)} of {len(changed)} changed path(s)"
-    return False, f"no relevant changes across {len(changed)} changed path(s)"
+        return True, f"matched {matched} of {changed} changed path(s)"
+    return False, f"no relevant changes across {changed} changed path(s)"
 
 
 def write_github_output(output_path: str | None, should_run: bool) -> None:

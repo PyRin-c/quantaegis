@@ -156,6 +156,19 @@ async function startFastApiServer({ allowPolicyToggle }) {
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+test("Base64url stays canonical for subarrays, tail bytes and chunk boundaries", () => {
+  const storage = Uint8Array.from({ length: 32772 }, (_, i) => (i * 31 + 251) & 255);
+  for (const n of [0, 1, 2, 3, 32767, 32768, 32769]) {
+    const input = storage.subarray(1, 1 + n);
+    const expected = Buffer.from(input).toString("base64url");
+    assert.equal(b64uEncode(input), expected);
+    assert.deepEqual(b64uDecodeStrict(expected, n), input);
+  }
+  for (const invalid of ["A", "AB", "AAB", "AA==", "+/8"]) {
+    assert.throws(() => b64uDecodeStrict(invalid));
+  }
+});
+
 test("Python and JS binary framing vectors match byte-for-byte (keybundle, submit, receipt, AAD, SPKI)", async () => {
   const { qa } = await loadWasmArtifacts();
   const vectors = JSON.parse(await readFile(path.join(__dirname, "framing_vectors.json"), "utf8"));

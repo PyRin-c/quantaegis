@@ -24,7 +24,7 @@
 //!   constant-time base64.
 
 use quantaegis_core::ct::ct_eq_slice;
-use quantaegis_core::{Error, Result, SecretBytes};
+use quantaegis_core::{Error, Result};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 
 use crate::algorithm::SignatureAlgorithm;
@@ -32,8 +32,8 @@ use crate::codec::SecretVec;
 use crate::codec::pkcs8::{self, der_tlv_len, push_der_header};
 use crate::policy::SecurityPolicy;
 use crate::rfc9935::{
-    TAG_BIT_STRING, TAG_CONTEXT_0_PRIMITIVE, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, decode_pem,
-    encode_der_tlv, encode_pem, parse_der_tlv,
+    TAG_CONTEXT_0_PRIMITIVE, TAG_OCTET_STRING, TAG_SEQUENCE, decode_pem, encode_pem,
+    encode_public_pem, encode_spki, parse_der_tlv, parse_spki,
 };
 use crate::signature_agility::{AgileSigningKey, AgileVerifyingKey};
 
@@ -67,48 +67,13 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<SignatureAlgorithm> {
 
 /// Encodes an ML-DSA verifying key into RFC 9881 **SPKI DER** (`SubjectPublicKeyInfo`).
 pub fn encode_spki_der(vk: &AgileVerifyingKey) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(vk.algorithm())?;
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid)?)?;
-
-    let raw = vk.raw_bytes();
-    let mut bit_string_val = Vec::with_capacity(1 + raw.len());
-    bit_string_val.push(0x00); // 0 unused bits
-    bit_string_val.extend_from_slice(raw);
-    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val)?;
-
-    let mut spki_body = Vec::with_capacity(alg_id.len() + bit_string.len());
-    spki_body.extend_from_slice(&alg_id);
-    spki_body.extend_from_slice(&bit_string);
-    encode_der_tlv(TAG_SEQUENCE, &spki_body)
+    encode_spki(oid_bytes_for(vk.algorithm())?, vk.raw_bytes())
 }
 
 /// Decodes an RFC 9881 **SPKI DER** verifying key while enforcing `policy`.
 pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileVerifyingKey> {
-    let (seq_tag, spki_body, trailing) =
-        parse_der_tlv(der).map_err(|_| Error::InvalidVerifyingKey)?;
-    if seq_tag != TAG_SEQUENCE || !trailing.is_empty() {
-        return Err(Error::InvalidVerifyingKey);
-    }
-
-    let (alg_tag, alg_body, rest) =
-        parse_der_tlv(spki_body).map_err(|_| Error::InvalidVerifyingKey)?;
-    if alg_tag != TAG_SEQUENCE {
-        return Err(Error::InvalidVerifyingKey);
-    }
-    // RFC 9881: AlgorithmIdentifier.parameters MUST be absent.
-    let (oid_tag, oid_val, alg_extra) =
-        parse_der_tlv(alg_body).map_err(|_| Error::InvalidVerifyingKey)?;
-    if oid_tag != TAG_OID || !alg_extra.is_empty() {
-        return Err(Error::InvalidVerifyingKey);
-    }
-    let alg = alg_from_oid_bytes(oid_val)?;
-
-    let (bs_tag, bs_val, rest2) = parse_der_tlv(rest).map_err(|_| Error::InvalidVerifyingKey)?;
-    if bs_tag != TAG_BIT_STRING || !rest2.is_empty() || bs_val.is_empty() || bs_val[0] != 0x00 {
-        return Err(Error::InvalidVerifyingKey);
-    }
-
-    AgileVerifyingKey::from_raw(policy, alg, &bs_val[1..])
+    let (alg, raw) = parse_spki(der, Error::InvalidVerifyingKey, alg_from_oid_bytes)?;
+    AgileVerifyingKey::from_raw(policy, alg, raw)
 }
 
 /// Encodes an ML-DSA 32-byte seed `xi` into RFC 9881 **PKCS#8 DER** (`seed` CHOICE tag `0x80`).
@@ -181,15 +146,21 @@ fn with_keypair_from_seed<T>(
 ) -> Result<T> {
     match alg {
         SignatureAlgorithm::MlDsa44 => {
-            let (vk, sk) = MlDsa44::from_seed(seed);
+            let mut vk = ml_dsa_44::VerifyingKey::zeroed();
+            let mut sk = ml_dsa_44::SigningKey::zeroed();
+            MlDsa44::from_seed_into(seed, &mut vk, &mut sk);
             f(vk.as_bytes(), sk.expose_bytes())
         }
         SignatureAlgorithm::MlDsa65 => {
-            let (vk, sk) = MlDsa65::from_seed(seed);
+            let mut vk = ml_dsa_65::VerifyingKey::zeroed();
+            let mut sk = ml_dsa_65::SigningKey::zeroed();
+            MlDsa65::from_seed_into(seed, &mut vk, &mut sk);
             f(vk.as_bytes(), sk.expose_bytes())
         }
         SignatureAlgorithm::MlDsa87 => {
-            let (vk, sk) = MlDsa87::from_seed(seed);
+            let mut vk = ml_dsa_87::VerifyingKey::zeroed();
+            let mut sk = ml_dsa_87::SigningKey::zeroed();
+            MlDsa87::from_seed_into(seed, &mut vk, &mut sk);
             f(vk.as_bytes(), sk.expose_bytes())
         }
         _ => Err(Error::InvalidSigningKey),
@@ -231,18 +202,19 @@ fn check_expanded_public_key(
     let Some(public_key) = public_key else {
         return Ok(());
     };
-    let tr = match alg {
-        SignatureAlgorithm::MlDsa44 => ml_dsa_44::VerifyingKey::from_bytes(public_key)
-            .map_err(|_| Error::InvalidSigningKey)?
-            .tr(),
-        SignatureAlgorithm::MlDsa65 => ml_dsa_65::VerifyingKey::from_bytes(public_key)
-            .map_err(|_| Error::InvalidSigningKey)?
-            .tr(),
-        SignatureAlgorithm::MlDsa87 => ml_dsa_87::VerifyingKey::from_bytes(public_key)
-            .map_err(|_| Error::InvalidSigningKey)?
-            .tr(),
+    // The typed ML-DSA verifying key import checks exactly this length.
+    // Compute its public-key hash over the borrowed encoding.
+    let expected = match alg {
+        SignatureAlgorithm::MlDsa44 => ml_dsa_44::PK_LEN,
+        SignatureAlgorithm::MlDsa65 => ml_dsa_65::PK_LEN,
+        SignatureAlgorithm::MlDsa87 => ml_dsa_87::PK_LEN,
         _ => return Err(Error::InvalidSigningKey),
     };
+    if public_key.len() != expected {
+        return Err(Error::InvalidSigningKey);
+    }
+    let mut tr = [0; 64];
+    quantaegis_sha3::Shake256::xof(public_key, &mut tr);
     let raw = sk.expose_raw_bytes();
     let stored_tr = raw.get(SK_TR_RANGE).ok_or(Error::InvalidSigningKey)?;
     let stored_rho = raw.get(RHO_RANGE).ok_or(Error::InvalidSigningKey)?;
@@ -276,13 +248,10 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigni
 
     match choice_tag {
         TAG_CONTEXT_0_PRIMITIVE => {
-            if choice_val.len() != 32 {
-                return Err(Error::InvalidSigningKey);
-            }
-            // Wiped on drop, including on early return.
-            let mut seed = SecretBytes::new([0u8; 32]);
-            seed.expose_secret_mut().copy_from_slice(choice_val);
-            with_keypair_from_seed(alg, seed.expose_secret(), |vk, expanded| {
+            let seed = choice_val
+                .try_into()
+                .map_err(|_| Error::InvalidSigningKey)?;
+            with_keypair_from_seed(alg, seed, |vk, expanded| {
                 check_derived_public_key(vk, key.public_key)?;
                 AgileSigningKey::from_raw(policy, alg, expanded)
             })
@@ -297,16 +266,11 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigni
                 parse_der_tlv(choice_val).map_err(|_| Error::InvalidSigningKey)?;
             let (e_tag, e_val, extra_both) =
                 parse_der_tlv(rest_both).map_err(|_| Error::InvalidSigningKey)?;
-            if s_tag != TAG_OCTET_STRING
-                || e_tag != TAG_OCTET_STRING
-                || !extra_both.is_empty()
-                || s_val.len() != 32
-            {
+            if s_tag != TAG_OCTET_STRING || e_tag != TAG_OCTET_STRING || !extra_both.is_empty() {
                 return Err(Error::InvalidSigningKey);
             }
-            let mut seed = SecretBytes::new([0u8; 32]);
-            seed.expose_secret_mut().copy_from_slice(s_val);
-            with_keypair_from_seed(alg, seed.expose_secret(), |vk, recomputed| {
+            let seed = s_val.try_into().map_err(|_| Error::InvalidSigningKey)?;
+            with_keypair_from_seed(alg, seed, |vk, recomputed| {
                 if !ct_eq_slice(recomputed, e_val).into_bool() {
                     return Err(Error::InvalidSigningKey);
                 }
@@ -320,8 +284,8 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigni
 
 /// Encodes an ML-DSA verifying key into RFC 9881 **PEM** (`-----BEGIN PUBLIC KEY-----`).
 pub fn encode_spki_pem(vk: &AgileVerifyingKey) -> Result<String> {
-    let der = encode_spki_der(vk)?;
-    encode_pem("PUBLIC KEY", &der).map_err(|_| Error::InvalidVerifyingKey)
+    encode_public_pem(oid_bytes_for(vk.algorithm())?, vk.raw_bytes())
+        .map_err(|_| Error::InvalidVerifyingKey)
 }
 
 /// Decodes an RFC 9881 **PEM** verifying key (`-----BEGIN PUBLIC KEY-----`).

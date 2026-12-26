@@ -112,6 +112,32 @@ def _make_submission_payload(
     return payload, envelope, sub_id
 
 
+def test_fragmented_json_respects_byte_limit_and_strict_utf8() -> None:
+    def parse(raw: bytes, limit: int):
+        chunks = iter(raw)
+
+        async def receive():
+            value = next(chunks, None)
+            return {
+                "type": "http.request",
+                "body": bytes([value]) if value is not None else b"",
+                "more_body": value is not None,
+            }
+
+        request = demo_app.Request({"type": "http"}, receive)
+        return _run(demo_app._read_json_object_bounded(request, limit))
+
+    raw = '{"label":"日本語"}'.encode()
+    assert parse(raw, len(raw)) == {"label": "日本語"}
+    with pytest.raises(demo_app.HTTPException) as exc:
+        parse(raw, len(raw) - 1)
+    assert exc.value.status_code == 413
+    for invalid in [b"", b'{"x":1,"x":2}', b'{"x":"\xff"}', b'{"x":NaN}']:
+        with pytest.raises(demo_app.HTTPException) as exc:
+            parse(invalid, len(invalid))
+        assert exc.value.status_code == 400
+
+
 def test_shared_framing_vectors_exact_match() -> None:
     vectors = json.loads((DEMO_DIR / "tests" / "framing_vectors.json").read_text(encoding="utf-8"))
     assert vectors["contexts"]["keybundle"] == framing.CTX_KEYBUNDLE.decode("ascii")
