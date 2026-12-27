@@ -11,6 +11,12 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+---
+
+## [0.3.1] — 2026-12-27
+
+This release reduces buffer copies, temporary heap allocations and stack usage across the primitives, SDK, FIPS module and language bindings while keeping the C ABI v1, Wasm ABI v2, QAEN v1 wire format and existing public Rust APIs backwards-compatible. It also adds the standalone `quantaegis-migrate` CLI toolkit under [`tools/migrate/`](https://github.com/PyRin-c/quantaegis/tree/v0.3.1/tools/migrate) for source-tree migration workflows.
+
 ### Added
 
 - The [Rust SDK](docs/en/sdk.md) can verify a borrowed `AgileSignatureRef` with a single key or a keyring, including metadata checks. KEM keys now support `parse_wire_bytes` and `checked_wire_header`. The new `wire_header` methods let callers write headers and payloads separately.
@@ -27,6 +33,12 @@ as defined in [RELEASING.md](RELEASING.md).
 ### Changed
 
 - [`Shake128::finalize_xof_into` and `Shake256::finalize_xof_into`](docs/en/rust.md) now clear the internal sponge state after writing the output so the next `update` starts a new message. Use the reader returned by `finalize_xof` to continue squeezing the same stream.
+
+### Fixed
+
+- FIPS hash and SHAKE routines now zeroize hash intermediates and stream SHAKE output only after module state checks succeed.
+- Python RFC 9935 / 9881 / 9909 DER/PEM codecs now validate the algorithm family before checking key lengths.
+- The Wasm wrapper passes a non-null sentinel pointer for empty required `Uint8Array` inputs.
 
 ---
 
@@ -158,7 +170,8 @@ The public library APIs, C ABI v1, Wasm ABI v2 and QAEN v1 wire format are uncha
   - Strict Go 1.27.4 stdlib interoperability checks (`xtask interop --strict`).
   - Zero ignored `RUSTSEC` advisories (`deny.toml`), verbatim `THIRD_PARTY_NOTICES.txt` (52 crates), and per-artifact CycloneDX 1.5 SBOM + `SHA256SUMS.txt` / `SHA3-256SUMS.txt` generation in `.github/workflows/release.yml`.
 
-[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/PyRin-c/quantaegis/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/PyRin-c/quantaegis/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/PyRin-c/quantaegis/compare/v0.1.0...v0.1.1
