@@ -22,6 +22,6 @@ Rust SDK、Python、JS/WASM は QuantAegis 固有の `QAEN` v1 エンベロー�
 | 個別機能 | 対応範囲 |
 | --- | --- |
 | ML-DSA の External-μ（ストリーミング） | Rust のプリミティブ、Python |
-| KEM 鍵の単体検査 | Rust の型によるパース、Python、C、JS/WASM（ML-KEM/X-Wing の `validateEk`、ML-KEM の `validateDk`） |
+| KEM 鍵の単体検査 | Rust（`validate_bytes` と型によるパース）、Python、C、JS/WASM（ML-KEM/X-Wing の `validateEk`、ML-KEM の `validateDk`） |
 | テスト用の決定論的 KEM | Rust・C・Python は ML-KEM と X-Wing。JS/WASM の `qa.hazmat` は X-Wing |
 | SHA-3 / SHAKE のストリーミング | Rust。他のバインディングは一括処理。Python の SHAKE 出力は 1 回あたり最大 16 MiB |

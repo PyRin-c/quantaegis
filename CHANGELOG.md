@@ -24,6 +24,10 @@ as defined in [RELEASING.md](RELEASING.md).
   - `rehearse` & `migrate`: offline SDK `SecurityPolicy` transition dry-run emitting `quantaegis-usage-v1` JSON directly compatible with `tools/cbom/cbom.py`, plus safe no-clobber (`create_new`) `QAEN` v1 envelope inspection and `KemKeyring`-backed re-encryption (`ML-KEM-768` → `X-Wing`).
   - Table, versioned JSON (`quantaegis-cert-audit-v1`, `quantaegis-scan-v1`), OASIS SARIF 2.1.0, and OWASP CycloneDX 1.7 CBOM (`certificate`, `algorithm`, `protocol` assets using non-deprecated 1.7.2 schema fields) exporters, bilingual READMEs, updated user guides, and dedicated 3-OS CI workflow (`.github/workflows/migrate-tool.yml`).
 
+### Changed
+
+- [`Shake128::finalize_xof_into` and `Shake256::finalize_xof_into`](docs/en/rust.md) now clear the internal sponge state after writing the output so the next `update` starts a new message. Use the reader returned by `finalize_xof` to continue squeezing the same stream.
+
 ---
 
 ## [0.3.0] — 2026-12-12

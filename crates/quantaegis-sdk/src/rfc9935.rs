@@ -501,7 +501,6 @@ pub(crate) fn decode_pem(expected_label: &str, pem: &str) -> Result<SecretVec> {
     if kept == 0 || kept > base64::encoded_len(MAX_DER_LEN) {
         return Err(Error::InvalidEncapsulationKey);
     }
-    // Leave one spare byte for storing trailing whitespace at the final cursor.
     let chars = body.iter().copied().filter(|&c| is_pem_whitespace(c) == 0);
     base64::decode(chars, kept, MAX_DER_LEN)
 }
