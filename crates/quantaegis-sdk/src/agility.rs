@@ -15,10 +15,14 @@ const PUBLIC_WIRE_MAGIC: &[u8; 4] = b"QAPK";
 const SECRET_WIRE_MAGIC: &[u8; 4] = b"QASK";
 const WIRE_VERSION: u8 = 0x01;
 
+fn kem_header(magic: [u8; 4], alg: KemAlgorithm) -> [u8; 7] {
+    let [hi, lo] = alg.wire_id().to_be_bytes();
+    [magic[0], magic[1], magic[2], magic[3], WIRE_VERSION, hi, lo]
+}
+
 /// Self-describing, validated crypto-agile public encapsulation key.
 #[derive(Clone, Eq, PartialEq)]
 pub struct AgilePublicKey {
-    algorithm: KemAlgorithm,
     inner: PublicInner,
 }
 
@@ -34,7 +38,12 @@ impl AgilePublicKey {
     /// Returns the KEM algorithm associated with this key.
     #[inline]
     pub const fn algorithm(&self) -> KemAlgorithm {
-        self.algorithm
+        match &self.inner {
+            PublicInner::MlKem512(_) => KemAlgorithm::MlKem512,
+            PublicInner::MlKem768(_) => KemAlgorithm::MlKem768,
+            PublicInner::MlKem1024(_) => KemAlgorithm::MlKem1024,
+            PublicInner::XWing(_) => KemAlgorithm::XWing,
+        }
     }
 
     /// Returns the raw algorithm-specific encapsulation key bytes.
@@ -64,7 +73,37 @@ impl AgilePublicKey {
                 PublicInner::XWing(Box::new(xwing::EncapsulationKey::from_bytes(bytes)?))
             }
         };
-        Ok(Self { algorithm, inner })
+        Ok(Self { inner })
+    }
+
+    /// Header for this key. Append [`Self::raw_bytes`] to serialize it.
+    pub fn wire_header(&self) -> [u8; 7] {
+        kem_header(*PUBLIC_WIRE_MAGIC, self.algorithm())
+    }
+
+    /// Checks the policy and raw key as in [`Self::from_raw`] without allocating a key.
+    /// Append the same `raw` bytes to the returned header to produce the wire format.
+    pub fn checked_wire_header(
+        policy: SecurityPolicy,
+        alg: KemAlgorithm,
+        raw: &[u8],
+    ) -> Result<[u8; 7]> {
+        policy.validate_kem(alg)?;
+        match alg {
+            KemAlgorithm::MlKem512 => ml_kem_512::EncapsulationKey::validate_bytes(raw)?,
+            KemAlgorithm::MlKem768 => ml_kem_768::EncapsulationKey::validate_bytes(raw)?,
+            KemAlgorithm::MlKem1024 => ml_kem_1024::EncapsulationKey::validate_bytes(raw)?,
+            KemAlgorithm::XWing => xwing::EncapsulationKey::validate_bytes(raw)?,
+        }
+        Ok(kem_header(*PUBLIC_WIRE_MAGIC, alg))
+    }
+
+    /// Validates the complete wire frame under `policy` and borrows its raw key bytes.
+    pub fn parse_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<(KemAlgorithm, &[u8])> {
+        let alg = Self::wire_algorithm(bytes)?;
+        let raw = &bytes[7..];
+        Self::checked_wire_header(policy, alg, raw)?;
+        Ok((alg, raw))
     }
 
     /// Serializes this public key into a self-describing versioned binary format:
@@ -72,9 +111,7 @@ impl AgilePublicKey {
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let raw = self.raw_bytes();
         let mut out = Vec::with_capacity(7 + raw.len());
-        out.extend_from_slice(PUBLIC_WIRE_MAGIC);
-        out.push(WIRE_VERSION);
-        out.extend_from_slice(&self.algorithm.wire_id().to_be_bytes());
+        out.extend_from_slice(&self.wire_header());
         out.extend_from_slice(raw);
         out
     }
@@ -84,6 +121,11 @@ impl AgilePublicKey {
     /// Returns [`Error::UnsupportedVersion`] for unknown wire versions and
     /// [`Error::UnsupportedAlgorithm`] for unknown algorithm wire IDs.
     pub fn from_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<Self> {
+        let alg = Self::wire_algorithm(bytes)?;
+        Self::from_raw(policy, alg, &bytes[7..])
+    }
+
+    fn wire_algorithm(bytes: &[u8]) -> Result<KemAlgorithm> {
         if bytes.len() < 7 || &bytes[0..4] != PUBLIC_WIRE_MAGIC {
             return Err(Error::InvalidEncapsulationKey);
         }
@@ -91,8 +133,7 @@ impl AgilePublicKey {
             return Err(Error::UnsupportedVersion);
         }
         let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
-        let alg = KemAlgorithm::from_wire_id(alg_id)?;
-        Self::from_raw(policy, alg, &bytes[7..])
+        KemAlgorithm::from_wire_id(alg_id)
     }
 
     /// Encapsulates a fresh `(kem_ciphertext, shared_secret)` using caller-supplied `rng`.
@@ -101,23 +142,34 @@ impl AgilePublicKey {
         policy: SecurityPolicy,
         rng: &mut R,
     ) -> Result<(Vec<u8>, SharedSecret)> {
-        policy.validate_kem(self.algorithm)?;
+        self.encaps_with_output(policy, rng, |ct| Ok(ct.to_vec()))
+    }
+
+    // Borrow the typed ciphertext just long enough to write its final representation.
+    // The shared secret never enters the encoder.
+    pub(crate) fn encaps_with_output<R: CryptoRng, T>(
+        &self,
+        policy: SecurityPolicy,
+        rng: &mut R,
+        encode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<(T, SharedSecret)> {
+        policy.validate_kem(self.algorithm())?;
         match &self.inner {
             PublicInner::MlKem512(ek) => {
                 let (ct, ss) = MlKem512::encaps(ek, rng)?;
-                Ok((ct.as_bytes().to_vec(), ss))
+                Ok((encode(ct.as_bytes())?, ss))
             }
             PublicInner::MlKem768(ek) => {
                 let (ct, ss) = MlKem768::encaps(ek, rng)?;
-                Ok((ct.as_bytes().to_vec(), ss))
+                Ok((encode(ct.as_bytes())?, ss))
             }
             PublicInner::MlKem1024(ek) => {
                 let (ct, ss) = MlKem1024::encaps(ek, rng)?;
-                Ok((ct.as_bytes().to_vec(), ss))
+                Ok((encode(ct.as_bytes())?, ss))
             }
             PublicInner::XWing(ek) => {
                 let (ct, ss) = XWing::encaps(ek, rng)?;
-                Ok((ct.as_bytes().to_vec(), ss))
+                Ok((encode(ct.as_bytes())?, ss))
             }
         }
     }
@@ -135,7 +187,7 @@ impl fmt::Debug for AgilePublicKey {
         write!(
             f,
             "AgilePublicKey({}, {} bytes)",
-            self.algorithm.name(),
+            self.algorithm().name(),
             self.raw_bytes().len()
         )
     }
@@ -143,7 +195,6 @@ impl fmt::Debug for AgilePublicKey {
 
 /// Self-describing crypto-agile secret decapsulation key (automatically zeroized on drop).
 pub struct AgileSecretKey {
-    algorithm: KemAlgorithm,
     inner: SecretInner,
 }
 
@@ -158,7 +209,12 @@ impl AgileSecretKey {
     /// Returns the KEM algorithm associated with this secret key.
     #[inline]
     pub const fn algorithm(&self) -> KemAlgorithm {
-        self.algorithm
+        match &self.inner {
+            SecretInner::MlKem512(_) => KemAlgorithm::MlKem512,
+            SecretInner::MlKem768(_) => KemAlgorithm::MlKem768,
+            SecretInner::MlKem1024(_) => KemAlgorithm::MlKem1024,
+            SecretInner::XWing(_) => KemAlgorithm::XWing,
+        }
     }
 
     /// Explicitly borrows the raw algorithm-specific secret key bytes.
@@ -175,18 +231,48 @@ impl AgileSecretKey {
     pub fn from_raw(policy: SecurityPolicy, algorithm: KemAlgorithm, bytes: &[u8]) -> Result<Self> {
         policy.validate_kem(algorithm)?;
         let inner = match algorithm {
-            KemAlgorithm::MlKem512 => {
-                SecretInner::MlKem512(Box::new(ml_kem_512::DecapsulationKey::from_bytes(bytes)?))
-            }
-            KemAlgorithm::MlKem768 => {
-                SecretInner::MlKem768(Box::new(ml_kem_768::DecapsulationKey::from_bytes(bytes)?))
-            }
-            KemAlgorithm::MlKem1024 => {
-                SecretInner::MlKem1024(Box::new(ml_kem_1024::DecapsulationKey::from_bytes(bytes)?))
-            }
+            KemAlgorithm::MlKem512 => SecretInner::MlKem512(
+                ml_kem_512::DecapsulationKey::from_bytes(bytes).map(Box::new)?,
+            ),
+            KemAlgorithm::MlKem768 => SecretInner::MlKem768(
+                ml_kem_768::DecapsulationKey::from_bytes(bytes).map(Box::new)?,
+            ),
+            KemAlgorithm::MlKem1024 => SecretInner::MlKem1024(
+                ml_kem_1024::DecapsulationKey::from_bytes(bytes).map(Box::new)?,
+            ),
             KemAlgorithm::XWing => SecretInner::XWing(xwing::DecapsulationKey::from_bytes(bytes)?),
         };
-        Ok(Self { algorithm, inner })
+        Ok(Self { inner })
+    }
+
+    /// Header for this key. Append [`Self::expose_raw_bytes`] to serialize it.
+    pub fn wire_header(&self) -> [u8; 7] {
+        kem_header(*SECRET_WIRE_MAGIC, self.algorithm())
+    }
+
+    /// Checks the policy and raw key as in [`Self::from_raw`] without allocating a key.
+    /// Append the same `raw` bytes to the returned header to produce the wire format.
+    pub fn checked_wire_header(
+        policy: SecurityPolicy,
+        alg: KemAlgorithm,
+        raw: &[u8],
+    ) -> Result<[u8; 7]> {
+        policy.validate_kem(alg)?;
+        match alg {
+            KemAlgorithm::MlKem512 => ml_kem_512::DecapsulationKey::validate_bytes(raw)?,
+            KemAlgorithm::MlKem768 => ml_kem_768::DecapsulationKey::validate_bytes(raw)?,
+            KemAlgorithm::MlKem1024 => ml_kem_1024::DecapsulationKey::validate_bytes(raw)?,
+            KemAlgorithm::XWing => xwing::DecapsulationKey::validate_bytes(raw)?,
+        }
+        Ok(kem_header(*SECRET_WIRE_MAGIC, alg))
+    }
+
+    /// Validates the complete wire frame under `policy` and borrows its raw key bytes.
+    pub fn parse_wire_bytes(policy: SecurityPolicy, bytes: &[u8]) -> Result<(KemAlgorithm, &[u8])> {
+        let alg = Self::wire_algorithm(bytes)?;
+        let raw = &bytes[7..];
+        Self::checked_wire_header(policy, alg, raw)?;
+        Ok((alg, raw))
     }
 
     /// Serializes this secret key into a self-describing versioned binary format:
@@ -196,11 +282,19 @@ impl AgileSecretKey {
     pub fn expose_wire_bytes(&self) -> Vec<u8> {
         let raw = self.expose_raw_bytes();
         let mut out = Vec::with_capacity(7 + raw.len());
-        out.extend_from_slice(SECRET_WIRE_MAGIC);
-        out.push(WIRE_VERSION);
-        out.extend_from_slice(&self.algorithm.wire_id().to_be_bytes());
+        out.extend_from_slice(&self.wire_header());
         out.extend_from_slice(raw);
         out
+    }
+
+    fn secret_wire_id(bytes: &[u8]) -> Result<u16> {
+        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC {
+            return Err(Error::InvalidDecapsulationKey);
+        }
+        if bytes[4] != WIRE_VERSION {
+            return Err(Error::UnsupportedVersion);
+        }
+        Ok(u16::from_be_bytes([bytes[5], bytes[6]]))
     }
 
     /// Reads the KEM algorithm declared by a self-describing secret key wire frame **without**
@@ -215,13 +309,7 @@ impl AgileSecretKey {
     /// magic, [`Error::UnsupportedVersion`] for unknown wire versions, and
     /// [`Error::UnsupportedAlgorithm`] for unknown algorithm wire IDs.
     pub fn wire_algorithm(bytes: &[u8]) -> Result<KemAlgorithm> {
-        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC {
-            return Err(Error::InvalidDecapsulationKey);
-        }
-        if bytes[4] != WIRE_VERSION {
-            return Err(Error::UnsupportedVersion);
-        }
-        let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
+        let alg_id = Self::secret_wire_id(bytes)?;
         KemAlgorithm::from_wire_id(alg_id)
     }
 
@@ -230,13 +318,7 @@ impl AgileSecretKey {
     pub(crate) fn inspect_wire_header(
         bytes: &[u8],
     ) -> Result<core::result::Result<KemAlgorithm, u16>> {
-        if bytes.len() < 7 || &bytes[0..4] != SECRET_WIRE_MAGIC {
-            return Err(Error::InvalidDecapsulationKey);
-        }
-        if bytes[4] != WIRE_VERSION {
-            return Err(Error::UnsupportedVersion);
-        }
-        let alg_id = u16::from_be_bytes([bytes[5], bytes[6]]);
+        let alg_id = Self::secret_wire_id(bytes)?;
         match KemAlgorithm::from_wire_id(alg_id) {
             Ok(alg) => Ok(Ok(alg)),
             Err(Error::UnsupportedAlgorithm) => {
@@ -258,7 +340,7 @@ impl AgileSecretKey {
 
     /// Decapsulates raw `kem_ct` bytes under `policy`.
     pub fn decaps(&self, policy: SecurityPolicy, kem_ct: &[u8]) -> Result<SharedSecret> {
-        policy.validate_kem(self.algorithm)?;
+        policy.validate_kem(self.algorithm())?;
         match &self.inner {
             SecretInner::MlKem512(dk) => {
                 let ct = ml_kem_512::Ciphertext::from_bytes(kem_ct)?;
@@ -296,7 +378,7 @@ impl fmt::Debug for AgileSecretKey {
         write!(
             f,
             "AgileSecretKey({}, [REDACTED; {} bytes])",
-            self.algorithm.name(),
+            self.algorithm().name(),
             self.expose_raw_bytes().len()
         )
     }
@@ -320,25 +402,22 @@ impl AgileKeyPair {
         policy.validate_kem(algorithm)?;
         let (pub_inner, sec_inner) = match algorithm {
             KemAlgorithm::MlKem512 => {
-                let (ek, dk) = MlKem512::keygen(rng)?;
-                (
-                    PublicInner::MlKem512(Box::new(ek)),
-                    SecretInner::MlKem512(Box::new(dk)),
-                )
+                let mut ek = Box::new(ml_kem_512::EncapsulationKey::zeroed());
+                let mut dk = Box::new(ml_kem_512::DecapsulationKey::zeroed());
+                MlKem512::keygen_into(rng, &mut ek, &mut dk)?;
+                (PublicInner::MlKem512(ek), SecretInner::MlKem512(dk))
             }
             KemAlgorithm::MlKem768 => {
-                let (ek, dk) = MlKem768::keygen(rng)?;
-                (
-                    PublicInner::MlKem768(Box::new(ek)),
-                    SecretInner::MlKem768(Box::new(dk)),
-                )
+                let mut ek = Box::new(ml_kem_768::EncapsulationKey::zeroed());
+                let mut dk = Box::new(ml_kem_768::DecapsulationKey::zeroed());
+                MlKem768::keygen_into(rng, &mut ek, &mut dk)?;
+                (PublicInner::MlKem768(ek), SecretInner::MlKem768(dk))
             }
             KemAlgorithm::MlKem1024 => {
-                let (ek, dk) = MlKem1024::keygen(rng)?;
-                (
-                    PublicInner::MlKem1024(Box::new(ek)),
-                    SecretInner::MlKem1024(Box::new(dk)),
-                )
+                let mut ek = Box::new(ml_kem_1024::EncapsulationKey::zeroed());
+                let mut dk = Box::new(ml_kem_1024::DecapsulationKey::zeroed());
+                MlKem1024::keygen_into(rng, &mut ek, &mut dk)?;
+                (PublicInner::MlKem1024(ek), SecretInner::MlKem1024(dk))
             }
             KemAlgorithm::XWing => {
                 let (ek, dk) = XWing::keygen(rng)?;
@@ -347,14 +426,8 @@ impl AgileKeyPair {
         };
 
         Ok(Self {
-            public: AgilePublicKey {
-                algorithm,
-                inner: pub_inner,
-            },
-            secret: AgileSecretKey {
-                algorithm,
-                inner: sec_inner,
-            },
+            public: AgilePublicKey { inner: pub_inner },
+            secret: AgileSecretKey { inner: sec_inner },
         })
     }
 
@@ -417,6 +490,32 @@ mod tests {
         wire.zeroize();
     }
 
+    fn check_malformed_keys(
+        policy: SecurityPolicy,
+        alg: KemAlgorithm,
+        pk_wire: Vec<u8>,
+        sk_wire: &mut [u8],
+    ) {
+        let mut bad_public = pk_wire;
+        bad_public[7..10].fill(0xff);
+        let bad = AgilePublicKey::parse_wire_bytes(policy, &bad_public);
+        assert!(bad.is_err());
+        assert_eq!(
+            bad.err(),
+            AgilePublicKey::from_wire_bytes(policy, &bad_public).err()
+        );
+        if alg != KemAlgorithm::XWing {
+            let last = sk_wire.len() - 33;
+            sk_wire[last] ^= 1;
+            let bad = AgileSecretKey::parse_wire_bytes(policy, sk_wire);
+            assert!(bad.is_err());
+            assert_eq!(
+                bad.err(),
+                AgileSecretKey::from_wire_bytes(policy, sk_wire).err()
+            );
+        }
+    }
+
     #[test]
     fn public_and_secret_wire_format_roundtrip_and_length_bounds() {
         let policy = SecurityPolicy::Permissive;
@@ -438,6 +537,36 @@ mod tests {
             assert_eq!(pk_rt, kp.public);
 
             let mut sk_wire = kp.secret.expose_wire_bytes();
+            assert_eq!(
+                AgilePublicKey::parse_wire_bytes(policy, &pk_wire),
+                Ok((alg, kp.public.raw_bytes()))
+            );
+            assert_eq!(
+                AgileSecretKey::parse_wire_bytes(policy, &sk_wire),
+                Ok((alg, kp.secret.expose_raw_bytes()))
+            );
+            assert_eq!(
+                AgilePublicKey::checked_wire_header(policy, alg, &pk_wire[7..]),
+                Ok(kp.public.wire_header())
+            );
+            assert_eq!(
+                AgileSecretKey::checked_wire_header(policy, alg, &sk_wire[7..]),
+                Ok(kp.secret.wire_header())
+            );
+            for len in [0, 6, 7, pk_wire.len() - 1] {
+                let bytes = &pk_wire[..len];
+                assert_eq!(
+                    AgilePublicKey::parse_wire_bytes(policy, bytes).err(),
+                    AgilePublicKey::from_wire_bytes(policy, bytes).err()
+                );
+            }
+            for len in [0, 6, 7, sk_wire.len() - 1] {
+                let bytes = &sk_wire[..len];
+                assert_eq!(
+                    AgileSecretKey::parse_wire_bytes(policy, bytes).err(),
+                    AgileSecretKey::from_wire_bytes(policy, bytes).err()
+                );
+            }
             let sk_rt = AgileSecretKey::from_wire_bytes(policy, &sk_wire)
                 .ok()
                 .unwrap_or_else(|| unreachable!());
@@ -478,6 +607,7 @@ mod tests {
                     actual: alg.decapsulation_key_len() + 1,
                 })
             );
+            check_malformed_keys(policy, alg, pk_wire, &mut sk_wire);
             sk_extra.zeroize();
             sk_wire.zeroize();
         }

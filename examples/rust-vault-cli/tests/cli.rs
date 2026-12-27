@@ -313,12 +313,15 @@ fn open_and_migrate_enforce_their_read_limits_before_parsing() -> Result {
     for (command, input, kem_ct_len) in [(OPEN, "sealed", 1120), (MIGRATE, "legacy", 1088)] {
         let f = Fixture::new()?;
         // Invalid QAEN magic reaches the SDK only when the entire input fits.
-        let mut invalid = vec![0; 10 + kem_ct_len + MAX_FRAME + 16];
-        f.write(input, &invalid)?;
+        let path = f.dir.path().join(input);
+        let limit = u64::try_from(10 + kem_ct_len + MAX_FRAME + 16)?;
+        fs::File::create(&path)?.set_len(limit)?;
         assert_eq!(f.reject(command)?.trim_end(), "vault: invalid ciphertext");
 
-        invalid.push(0);
-        f.write(input, &invalid)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(limit + 1)?;
         assert_eq!(f.reject(command)?.trim_end(), "vault: input too large");
     }
     Ok(())
@@ -344,7 +347,10 @@ fn independent_plaintext_frame_and_envelope_boundaries() -> Result {
                 ],
                 true,
             )?;
-            assert_eq!(f.read("sealed")?.len(), MAX_FRAME + 10 + 1120 + 16);
+            assert_eq!(
+                fs::metadata(f.dir.path().join("sealed"))?.len(),
+                u64::try_from(MAX_FRAME + 10 + 1120 + 16)?
+            );
             fs::remove_file(f.dir.path().join("sealed"))?;
         }
         fs::remove_file(f.dir.path().join("out"))?;

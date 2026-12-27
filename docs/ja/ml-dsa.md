@@ -12,8 +12,26 @@ ML-DSA は FIPS 204 の格子ベースの署名方式です。署名者は秘密
 
 通常の `sign` は署名ごとに乱数を用います。同一の本文でも署名のバイト列は変わり得るため、有効性は `verify` で確認します。コンテキストは 0〜255 バイトで、署名時と検証時で一致させます。[ファイルへの署名と検証](sign.md) · [Rust API](../rustdoc/quantaegis_ml_dsa/index.html) · [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)
 
+## Rust で鍵の出力先を指定する
+
+鍵ペアの一時コピーを減らすには、`VerifyingKey::zeroed()` と `SigningKey::zeroed()` で出力先を用意します。新しい乱数で生成する場合は `MlDsa65::keygen_into`、保存済みの 32 バイトのシードから復元する場合は `MlDsa65::from_seed_into` に、両方の鍵の可変参照を渡します。復元後の鍵は `from_seed` と同じです。シードも秘密鍵として保護し、不要になったら呼び出し側で消去します。全 3 方式で利用できます。
+
+## Rust で公開鍵と署名をバイト列のまま検証する
+
+単発の検証には `VerifyingKey::verify_encoded` に公開鍵、メッセージ、コンテキスト、署名の各スライスを渡します。公開鍵の長さ、署名の長さ、コンテキストの長さの順に確認します。公開鍵と署名を所有型にコピーせずに検証でき、全 3 方式で使えます。すでに `VerifyingKey` がある場合は、その鍵の `verify_bytes` を使えます。
+
+## Rust で鍵のバイト列からストリーミングを始める
+
+大きなメッセージを分割して処理する場合は、`VerifyingKey::mu_hasher_from_bytes(pk, ctx)` に生の公開鍵、または `SigningKey::mu_hasher_from_bytes(sk, ctx)` に展開済みの秘密鍵を渡します。どちらも `from_bytes` と同じ鍵検査を行い、その後にコンテキスト長を確認します。鍵のスライスを保持せず、鍵全体の一時コピーも作りません。秘密鍵の入力は呼び出し側で管理します。
+
+3 方式とも、返された `MuHasher` に原文を順番に `update` し、最後に一度だけ `finalize` します。得られた 64 バイトの μ は `sign_mu` または `verify_mu` に渡します。検証側も受け取った原文から μ を計算してください。
+
 ## Rust で呼び出し側の作業領域を使って署名する
+
+乱数を使う署名には `SigningKey::sign_into`、決定的署名には `SigningKey::sign_deterministic_into` を使います。どちらも長さがちょうど `SIG_LEN` バイトの出力領域に直接書き込み、エラー時は内容を変更しません。署名がバイト列として手元にある場合は、`VerifyingKey::verify_bytes` にスライスを渡すと、署名全体のコピーを省けます。検証時はコンテキストより先に署名長を確認します。長さが合わない場合は `Error::InvalidLength` が返ります。
 
 公開行列の作業領域を確保できる場合は、`SigningKey::sign_into_with_workspace` を使えます。鍵と同じパラメータセットのモジュールから、`SIGNING_WORKSPACE_WORDS` 個以上の `u32` と、`SIG_LEN` バイトの署名出力領域を用意します。作業領域の使用部分には署名ごとに再展開した公開行列が入ります。並行して署名する場合は、それぞれに別の領域を渡します。両方の長さは乱数取得より前に検査し、長さエラー時はどちらの内容も保持されます。
 
 作業領域は ML-DSA-44 で16 KiB、65で30 KiB、87で56 KiBです。スタック容量が限られる環境では、スタック外に確保するか、メモリ使用量を抑える `sign_into` を使います。[ML-DSA-65 の Rust API](../rustdoc/quantaegis_ml_dsa/ml_dsa_65/index.html)
+
+ワークスペースの FIPS モジュールでは、`FipsModule::ml_dsa_keygen_with` に `MlDsaParam::pk_len()` とコールバックを渡すと、鍵ペアの整合性検査とハンドル登録の後に公開鍵を受け取れます。`ml_dsa_sign_staged` には、長さが `MlDsaParam::sig_len()` の `Vec<u8>` の所有権を渡します。署名は最終状態の検査後にコールバック内で受け取ります。どちらのコールバックも成功時に 1 回だけ実行されます。署名領域は破棄時に消去されるため、コールバック内で必要な出力先に書き込んでください。出力先がスライスの場合は、従来の `ml_dsa_keygen` と `ml_dsa_sign` を使えます。

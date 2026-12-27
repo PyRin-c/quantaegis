@@ -144,7 +144,9 @@ cargo run --release -p xtask -- sbom      # Supply-chain gates + CycloneDX 1.5 S
 cargo run --release -p xtask -- ct-check  # dudect timing check (weekly in nightly-security.yml & manual)
 ```
 
-Layer 1 signing routines run entirely on the stack (`#![no_std]`, zero heap allocation). By default, ML-DSA streams matrix `A` row-by-row across keygen, signing, and verification; measured `x86_64` release stack frames are ~34 / 42 / 56 KiB for ML-DSA-44 / 65 / 87 signing (`sign_mu_internal`), ~18 / 24 / 30 KiB for keygen, and ~12 / 14 / 18 KiB for verification (fitting safely inside the 128 KiB default worker-thread stack on musl/Alpine Linux). SLH-DSA `Signature` values are stored inline (up to 49,856 bytes for SHAKE-256f; measured `sign_deterministic` frames are ~17 / 35 / 49 KiB for 128f / 192f / 256f), so prefer SLH-DSA `sign_into` with a caller-provided buffer on stack-constrained embedded or WebAssembly targets.
+Layer 1 signing uses no heap allocation (`#![no_std]`). By default, ML-DSA streams matrix `A` row by row. In a release build for `x86_64-pc-windows-msvc`, the ML-DSA-44 / 65 / 87 signing core (`sign_mu_internal_into`) reserved about 31 / 40 / 52 KiB per frame. These figures exclude callers and nested calls. Measure the entire call path on your target before sizing the thread stack.
+
+For ML-DSA and SLH-DSA, `sign_into` and `sign_deterministic_into` write to a caller-provided buffer and `verify_bytes` borrows a signature slice. These methods avoid staging an owned signature, which can be as large as 49,856 bytes for SLH-DSA-SHAKE-256f.
 
 ### C ABI Runtime (`crates/quantaegis-ffi`)
 Builds `quantaegis_ffi.dll` / `libquantaegis_ffi.so` / `libquantaegis_ffi.dylib` and static library alongside [`crates/quantaegis-ffi/include/quantaegis.h`](crates/quantaegis-ffi/include/quantaegis.h):

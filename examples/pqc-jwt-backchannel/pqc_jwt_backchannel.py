@@ -237,8 +237,8 @@ def parse_strict_json_object(
         except UnicodeDecodeError as exc:
             raise error_cls(f"{label} is not valid UTF-8", code="invalid_utf8") from exc
     elif type(raw) is str:
-        encoded = raw.encode("utf-8")
-        if len(encoded) > max_bytes:
+        size = len(raw) if raw.isascii() else len(raw.encode("utf-8"))
+        if size > max_bytes:
             raise error_cls(
                 f"{label} exceeds maximum size of {max_bytes} bytes",
                 code="oversized_input",
@@ -627,13 +627,14 @@ def _split_compact_jws(token: str, *, max_token_bytes: int) -> tuple[str, str, s
             f"Token length {len(token)} exceeds maximum allowed {max_token_bytes} ASCII bytes",
             code="oversized_input",
         )
-    parts = token.split(".")
-    if len(parts) != 3:
+    # Count before splitting to bound the number of allocated segments.
+    count = token.count(".") + 1
+    if count != 3:
         raise MalformedTokenError(
-            f"Compact JWS/JWT must have exactly 3 segments, got {len(parts)}",
+            f"Compact JWS/JWT must have exactly 3 segments, got {count}",
             code="invalid_segment_count",
         )
-    protected64, payload64, sig64 = parts
+    protected64, payload64, sig64 = token.split(".")
     signing_input = f"{protected64}.{payload64}".encode("ascii")
     return protected64, payload64, sig64, signing_input
 
@@ -1333,55 +1334,41 @@ def measure_same_fixture_sizes() -> tuple[SizeBenchmarkEntry, ...]:
     # Fixed 43-char AKP thumbprint-length kid across all algorithms for apples-to-apples sizing.
     fixed_kid = "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM"
 
-    def _entry_for_jwt(label: str, alg: str, raw_sig: bytes) -> SizeBenchmarkEntry:
+    def _entry_for_jwt(label: str, alg: str) -> SizeBenchmarkEntry:
         header = {"alg": alg, "typ": BACKCHANNEL_JWT_TYP, "kid": fixed_kid}
         protected64 = b64url_encode(
             json.dumps(header, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         )
-        jwt_str = f"{protected64}.{payload64}.{b64url_encode(raw_sig)}"
-        jwt_bytes = len(jwt_str.encode("ascii"))
-        cookie_val = format_host_session_cookie_value(jwt_str)
-        cookie_val_bytes = len(cookie_val.encode("ascii"))
-        cookie_line_bytes = len(f"Set-Cookie: {cookie_val}".encode("ascii"))
-        auth_line_bytes = len(f"Authorization: Bearer {jwt_str}".encode("ascii"))
+        signing_input = f"{protected64}.{payload64}".encode("ascii")
+        if alg == ALG_EDDSA:
+            raw_sig = bytes(ED25519_SIG_LEN)  # Wire-size reference only.
+        elif alg == ALG_ML_DSA_44:
+            _, sk = MlDsa44.from_seed(bytes([0x44]) * MlDsa44.SEED_LEN)
+            raw_sig = MlDsa44.sign(sk, signing_input, ctx=ML_DSA_PURE_CTX)
+        elif alg == ALG_ML_DSA_65:
+            _, sk = MlDsa65.from_seed(bytes([0x65]) * MlDsa65.SEED_LEN)
+            raw_sig = MlDsa65.sign(sk, signing_input, ctx=ML_DSA_PURE_CTX)
+        else:
+            raise AssertionError("Unexpected size fixture")
+
+        # The compact form contains only ASCII. Count the separator and
+        # the real encoded signature without copying the token into each header.
+        jwt_bytes = len(signing_input) + 1 + len(b64url_encode(raw_sig))
+        cookie_val_bytes = len(format_host_session_cookie_value("").encode("ascii")) + jwt_bytes
         return SizeBenchmarkEntry(
             label=label,
             alg=alg,
             raw_signature_bytes=len(raw_sig),
             token_ascii_bytes=jwt_bytes,
             set_cookie_value_ascii_bytes=cookie_val_bytes,
-            set_cookie_line_ascii_bytes=cookie_line_bytes,
-            authorization_line_ascii_bytes=auth_line_bytes,
+            set_cookie_line_ascii_bytes=len(b"Set-Cookie: ") + cookie_val_bytes,
+            authorization_line_ascii_bytes=len(b"Authorization: Bearer ") + jwt_bytes,
             exceeds_4096_cookie_limit=cookie_val_bytes > RFC6265_COOKIE_LIMIT_BYTES,
         )
 
-    # 1. Ed25519 wire-size reference (RFC 8037 64-byte raw signature).
-    ed25519_sig = bytes(ED25519_SIG_LEN)
-    ed25519_entry = _entry_for_jwt("Ed25519 JWT (size ref)", ALG_EDDSA, ed25519_sig)
-
-    # 2. ML-DSA-44 real signature (FIPS 204 2,420-byte raw signature).
-    _, sk44 = MlDsa44.from_seed(bytes([0x44]) * MlDsa44.SEED_LEN)
-    hdr44 = b64url_encode(
-        json.dumps(
-            {"alg": ALG_ML_DSA_44, "typ": BACKCHANNEL_JWT_TYP, "kid": fixed_kid},
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-    )
-    sig44 = MlDsa44.sign(sk44, f"{hdr44}.{payload64}".encode("ascii"), ctx=ML_DSA_PURE_CTX)
-    mldsa44_entry = _entry_for_jwt("ML-DSA-44 JWT", ALG_ML_DSA_44, sig44)
-
-    # 3. ML-DSA-65 real signature (FIPS 204 3,309-byte raw signature).
-    _, sk65 = MlDsa65.from_seed(bytes([0x65]) * MlDsa65.SEED_LEN)
-    hdr65 = b64url_encode(
-        json.dumps(
-            {"alg": ALG_ML_DSA_65, "typ": BACKCHANNEL_JWT_TYP, "kid": fixed_kid},
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-    )
-    sig65 = MlDsa65.sign(sk65, f"{hdr65}.{payload64}".encode("ascii"), ctx=ML_DSA_PURE_CTX)
-    mldsa65_entry = _entry_for_jwt("ML-DSA-65 JWT", ALG_ML_DSA_65, sig65)
+    ed25519_entry = _entry_for_jwt("Ed25519 JWT (size ref)", ALG_EDDSA)
+    mldsa44_entry = _entry_for_jwt("ML-DSA-44 JWT", ALG_ML_DSA_44)
+    mldsa65_entry = _entry_for_jwt("ML-DSA-65 JWT", ALG_ML_DSA_65)
 
     # 4. BFF opaque browser session cookie (32-byte CSPRNG -> 43-char Base64url).
     opaque_cookie = issue_browser_session_cookie(raw_secret=bytes([0xAA]) * OPAQUE_SESSION_RAW_BYTES)

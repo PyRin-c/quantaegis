@@ -12,4 +12,12 @@ QuantAegis implements the SHAKE parameter sets from FIPS 205. Each security leve
 | SHAKE-192 | 16224 | 35664 |
 | SHAKE-256 | 29792 | 49856 |
 
-In Python, try the same steps from the signing tutorial with `SlhDsaShake128f` in place of `MlDsa65`. In Rust, if stack space is limited, use `sign_into` with a caller-provided signature buffer. [Signing example](sign.md) · [Support by language](api.md) · [Rust API](../rustdoc/quantaegis_slh_dsa/index.html) · [FIPS 205](https://doi.org/10.6028/NIST.FIPS.205)
+In Python, try the same steps from the signing tutorial with `SlhDsaShake128f` in place of `MlDsa65`.
+
+## Manage signature storage
+
+If Rust stack space is limited, provide a buffer of exactly `SIG_LEN` bytes for the selected parameter set to `sign_into` or `sign_deterministic_into`. You can borrow the same buffer with `verify_bytes`. Returning a signature by value can require a temporary buffer as large as the signature.
+
+In the workspace FIPS module, `FipsModule::slh_dsa_sign` writes to a caller-provided destination. To reuse a preallocated `Vec<u8>` as temporary storage, pass it to `slh_dsa_sign_staged`. Its length must match `SlhDsaParam::sig_len()`. The module takes ownership and calls the callback once with the complete signature after the final state check. On error the callback never runs. Write the signature to its destination within the callback because the module zeroizes the buffer on drop.
+
+[Signing example](sign.md) · [Support by language](api.md) · [Rust API](../rustdoc/quantaegis_slh_dsa/index.html) · [FIPS 205](https://doi.org/10.6028/NIST.FIPS.205)

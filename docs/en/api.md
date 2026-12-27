@@ -20,6 +20,6 @@ Rust SDK, Python, and JS/WASM share QuantAegis-specific formats for `QAEN` v1 en
 | Operation | Available interfaces |
 | --- | --- |
 | Streaming ML-DSA External-μ | Rust primitives and Python |
-| Standalone KEM key validation | Rust typed parsing, Python, C, and JS/WASM (`validateEk` for ML-KEM/X-Wing; `validateDk` for ML-KEM) |
+| Standalone KEM key validation | Rust (`validate_bytes` and typed parsing), Python, C, and JS/WASM (`validateEk` for ML-KEM/X-Wing; `validateDk` for ML-KEM) |
 | Deterministic KEM test interfaces | Rust, C and Python support ML-KEM and X-Wing. JS/WASM exposes X-Wing in `qa.hazmat` |
 | Streaming SHA-3 / SHAKE | Rust. The bindings provide one-shot calls. Python caps SHAKE output at 16 MiB per call |

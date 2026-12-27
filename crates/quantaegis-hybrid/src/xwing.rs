@@ -15,7 +15,7 @@
 use core::fmt;
 
 use quantaegis_core::{CryptoRng, Error, Kem, Result, SecretBytes, SharedSecret, Zeroize};
-use quantaegis_ml_kem::ml_kem_768;
+use quantaegis_ml_kem::{MlKem768, ml_kem_768};
 use quantaegis_sha3::{Sha3_256, Shake256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
@@ -47,6 +47,14 @@ impl EncapsulationKey {
     /// Checks exact length (`1216`) and runs the mandatory FIPS 203 Section 7.2 modulus check on
     /// the embedded ML-KEM-768 encapsulation key (`bytes[..1184]`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::validate_bytes(bytes)?;
+        let mut out = [0u8; EK_LEN];
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+
+    /// Performs the same checks as [`Self::from_bytes`] without retaining a copy.
+    pub fn validate_bytes(bytes: &[u8]) -> Result<()> {
         if bytes.len() != EK_LEN {
             return Err(Error::InvalidLength {
                 expected: EK_LEN,
@@ -54,11 +62,7 @@ impl EncapsulationKey {
             });
         }
         // Validate embedded ML-KEM-768 key per FIPS 203 Section 7.2
-        let _ = ml_kem_768::EncapsulationKey::from_bytes(&bytes[..ml_kem_768::EK_LEN])?;
-
-        let mut out = [0u8; EK_LEN];
-        out.copy_from_slice(bytes);
-        Ok(Self(out))
+        ml_kem_768::EncapsulationKey::validate_bytes(&bytes[..ml_kem_768::EK_LEN])
     }
 
     /// Returns the canonical 1,216-byte representation (`pk_M || pk_X`).
@@ -82,15 +86,21 @@ pub struct DecapsulationKey(SecretBytes<DK_LEN>);
 impl DecapsulationKey {
     /// Imports a 32-byte X-Wing private seed.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::validate_bytes(bytes)?;
+        let mut seed = SecretBytes::new([0u8; DK_LEN]);
+        seed.expose_secret_mut().copy_from_slice(bytes);
+        Ok(Self(seed))
+    }
+
+    /// Performs the same checks as [`Self::from_bytes`] without retaining a copy.
+    pub fn validate_bytes(bytes: &[u8]) -> Result<()> {
         if bytes.len() != DK_LEN {
             return Err(Error::InvalidLength {
                 expected: DK_LEN,
                 actual: bytes.len(),
             });
         }
-        let mut out = [0u8; DK_LEN];
-        out.copy_from_slice(bytes);
-        Ok(Self(SecretBytes::new(out)))
+        Ok(())
     }
 
     /// Explicitly borrows the underlying 32-byte secret seed.
@@ -101,11 +111,12 @@ impl DecapsulationKey {
 
     /// Derives the corresponding 1,216-byte [`EncapsulationKey`] deterministically from this seed.
     pub fn encapsulation_key(&self) -> EncapsulationKey {
-        let (_sk_m, _sk_x, pk_m, pk_x) = expand_decapsulation_key(self.expose_bytes());
-        let mut ek = [0u8; EK_LEN];
-        ek[..ml_kem_768::EK_LEN].copy_from_slice(pk_m.as_bytes());
-        ek[ml_kem_768::EK_LEN..].copy_from_slice(pk_x.as_bytes());
-        EncapsulationKey(ek)
+        expand_decapsulation_key(self.expose_bytes(), |_, _, pk_m, pk_x| {
+            let mut ek = [0u8; EK_LEN];
+            ek[..ml_kem_768::EK_LEN].copy_from_slice(pk_m.as_bytes());
+            ek[ml_kem_768::EK_LEN..].copy_from_slice(pk_x.as_bytes());
+            EncapsulationKey(ek)
+        })
     }
 }
 
@@ -156,50 +167,53 @@ impl fmt::Debug for Ciphertext {
 /// `expandDecapsulationKey(sk)` per `draft-connolly-cfrg-xwing-kem`.
 ///
 /// Expands the 32-byte root seed via `SHAKE256(sk, 96)` into ML-KEM-768 `(d, z)` and X25519 `sk_X`.
-fn expand_decapsulation_key(
+/// Keep the expanded key pair in this scope instead of returning it by value.
+fn expand_decapsulation_key<T>(
     sk: &[u8; DK_LEN],
-) -> (
-    ml_kem_768::DecapsulationKey,
-    X25519Secret,
-    ml_kem_768::EncapsulationKey,
-    X25519PublicKey,
-) {
-    let mut expanded = [0u8; 96];
-    Shake256::xof(sk, &mut expanded);
-
-    let mut d = [0u8; 32];
-    let mut z = [0u8; 32];
-    let mut sk_x_bytes = [0u8; 32];
-    d.copy_from_slice(&expanded[0..32]);
-    z.copy_from_slice(&expanded[32..64]);
-    sk_x_bytes.copy_from_slice(&expanded[64..96]);
+    use_keys: impl FnOnce(
+        &ml_kem_768::DecapsulationKey,
+        &X25519Secret,
+        &ml_kem_768::EncapsulationKey,
+        &X25519PublicKey,
+    ) -> T,
+) -> T {
+    let mut expanded = SecretBytes::new([0u8; 96]);
+    Shake256::xof(sk, expanded.expose_secret_mut());
+    let (parts, _) = expanded.expose_secret().as_chunks::<32>();
+    let mut ek = ml_kem_768::EncapsulationKey::zeroed();
+    let mut dk = ml_kem_768::DecapsulationKey::zeroed();
+    ml_kem_768::hazmat::keygen_internal_into(&parts[0], &parts[1], &mut ek, &mut dk);
+    let sk_x = X25519Secret::from(parts[2]);
     expanded.zeroize();
-
-    let (pk_m, sk_m) = ml_kem_768::hazmat::keygen_internal(&d, &z);
-    let sk_x = X25519Secret::from(sk_x_bytes);
     let pk_x = X25519PublicKey::from(&sk_x);
-
-    d.zeroize();
-    z.zeroize();
-    sk_x_bytes.zeroize();
-
-    (sk_m, sk_x, pk_m, pk_x)
+    use_keys(&dk, &sk_x, &ek, &pk_x)
 }
 
 /// X-Wing SHA3-256 Combiner: `SHA3-256(ss_M || ss_X || ct_X || pk_X || XWING_LABEL)`.
 fn combiner(ss_m: &[u8; 32], ss_x: &[u8; 32], ct_x: &[u8; 32], pk_x: &[u8; 32]) -> SharedSecret {
-    let mut hasher = Sha3_256::new();
-    hasher.update(ss_m);
-    hasher.update(ss_x);
-    hasher.update(ct_x);
-    hasher.update(pk_x);
-    hasher.update(&XWING_LABEL);
-    let ss = hasher.finalize();
-    SharedSecret::new(ss)
+    SharedSecret::new(Sha3_256::digest_chunks(&[
+        ss_m,
+        ss_x,
+        ct_x,
+        pk_x,
+        &XWING_LABEL,
+    ]))
 }
 
 /// **X-Wing** hybrid KEM (`ML-KEM-768` + `X25519`) implementing [`quantaegis_core::Kem`].
 pub struct XWing;
+
+impl XWing {
+    /// Decapsulates a borrowed ciphertext (draft-connolly-cfrg-xwing-kem-11, Decapsulate).
+    /// Checks its length exactly as [`Ciphertext::from_bytes`] does.
+    pub fn decaps_bytes(dk: &DecapsulationKey, ct: &[u8]) -> Result<SharedSecret> {
+        let encoded = ct.try_into().map_err(|_| Error::InvalidLength {
+            expected: CT_LEN,
+            actual: ct.len(),
+        })?;
+        decaps_internal_raw(dk, encoded)
+    }
+}
 
 impl Kem for XWing {
     type EncapsulationKey = EncapsulationKey;
@@ -225,37 +239,32 @@ impl Kem for XWing {
     }
 
     fn decaps(dk: &Self::DecapsulationKey, ct: &Self::Ciphertext) -> Result<Self::SharedSecret> {
-        decaps_internal_raw(dk, ct)
+        decaps_internal_raw(dk, ct.as_bytes())
     }
 }
 
 fn keygen_derand_raw(sk: &[u8; DK_LEN]) -> (EncapsulationKey, DecapsulationKey) {
-    let (_sk_m, _sk_x, pk_m, pk_x) = expand_decapsulation_key(sk);
-    let mut ek = [0u8; EK_LEN];
-    ek[..ml_kem_768::EK_LEN].copy_from_slice(pk_m.as_bytes());
-    ek[ml_kem_768::EK_LEN..].copy_from_slice(pk_x.as_bytes());
-    (
-        EncapsulationKey(ek),
-        DecapsulationKey(SecretBytes::new(*sk)),
-    )
+    let dk = DecapsulationKey(SecretBytes::new(*sk));
+    (dk.encapsulation_key(), dk)
 }
 
 fn encaps_derand_raw(
     ek: &EncapsulationKey,
     eseed: &[u8; ENCAPS_SEED_LEN],
 ) -> Result<(Ciphertext, SharedSecret)> {
-    let pk_m = ml_kem_768::EncapsulationKey::from_bytes(&ek.0[..ml_kem_768::EK_LEN])?;
+    let pk_m = ml_kem_768::EncapsulationKeyRef::from_bytes(&ek.0[..ml_kem_768::EK_LEN])?;
     let mut pk_x_bytes = [0u8; 32];
     pk_x_bytes.copy_from_slice(&ek.0[ml_kem_768::EK_LEN..]);
     let pk_x = X25519PublicKey::from(pk_x_bytes);
 
-    let mut m = [0u8; 32];
-    let mut ek_x_scalar = [0u8; 32];
-    m.copy_from_slice(&eseed[0..32]);
-    ek_x_scalar.copy_from_slice(&eseed[32..64]);
-
-    let (ct_m, mlkem_ss) = ml_kem_768::hazmat::encaps_internal(&pk_m, &m);
-    let eph_sk_x = X25519Secret::from(ek_x_scalar);
+    let (seeds, _) = eseed.as_chunks::<32>();
+    let mut ct = [0u8; CT_LEN];
+    let (ct_m, ct_tail) = ct
+        .split_first_chunk_mut::<{ ml_kem_768::CT_LEN }>()
+        .ok_or(Error::InvalidCiphertext)?;
+    let mut mlkem_ss = SharedSecret::new([0; 32]);
+    ml_kem_768::hazmat::encaps_internal_into(&pk_m, &seeds[0], ct_m, &mut mlkem_ss);
+    let eph_sk_x = X25519Secret::from(seeds[1]);
     let ct_x = X25519PublicKey::from(&eph_sk_x);
     let x25519_ss = eph_sk_x.diffie_hellman(&pk_x);
 
@@ -266,33 +275,30 @@ fn encaps_derand_raw(
         pk_x.as_bytes(),
     );
 
-    let mut ct = [0u8; CT_LEN];
-    ct[..ml_kem_768::CT_LEN].copy_from_slice(ct_m.as_bytes());
-    ct[ml_kem_768::CT_LEN..].copy_from_slice(ct_x.as_bytes());
-
-    m.zeroize();
-    ek_x_scalar.zeroize();
+    ct_tail.copy_from_slice(ct_x.as_bytes());
 
     Ok((Ciphertext(ct), ss))
 }
 
-fn decaps_internal_raw(dk: &DecapsulationKey, ct: &Ciphertext) -> Result<SharedSecret> {
-    let (mlkem_dk, x25519_sk, _pk_m, pk_x) = expand_decapsulation_key(dk.expose_bytes());
-
-    let ct_m = ml_kem_768::Ciphertext::from_bytes(&ct.0[..ml_kem_768::CT_LEN])?;
+fn decaps_internal_raw(dk: &DecapsulationKey, ct: &[u8; CT_LEN]) -> Result<SharedSecret> {
+    let (ct_m, ct_tail) = ct
+        .split_first_chunk::<{ ml_kem_768::CT_LEN }>()
+        .ok_or(Error::InvalidCiphertext)?;
     let mut ct_x_bytes = [0u8; 32];
-    ct_x_bytes.copy_from_slice(&ct.0[ml_kem_768::CT_LEN..]);
+    ct_x_bytes.copy_from_slice(ct_tail);
     let ct_x = X25519PublicKey::from(ct_x_bytes);
 
-    let mlkem_ss = ml_kem_768::hazmat::decaps_internal(&mlkem_dk, &ct_m);
-    let dh_secret = x25519_sk.diffie_hellman(&ct_x);
-
-    Ok(combiner(
-        mlkem_ss.expose_secret(),
-        dh_secret.as_bytes(),
-        ct_x.as_bytes(),
-        pk_x.as_bytes(),
-    ))
+    expand_decapsulation_key(dk.expose_bytes(), |mlkem_dk, sk_x, _, pk_x| {
+        let mut mlkem_ss = SharedSecret::new([0; 32]);
+        MlKem768::decaps_ciphertext_into(mlkem_dk, ct_m, &mut mlkem_ss)?;
+        let dh_secret = sk_x.diffie_hellman(&ct_x);
+        Ok(combiner(
+            mlkem_ss.expose_secret(),
+            dh_secret.as_bytes(),
+            ct_x.as_bytes(),
+            pk_x.as_bytes(),
+        ))
+    })
 }
 
 /// Deterministic X-Wing internal algorithms (`GenerateKeyPairDerand` / `EncapsulateDerand`)
@@ -325,7 +331,7 @@ pub mod hazmat {
 
     /// `Decapsulate(ct, sk)` per `draft-connolly-cfrg-xwing-kem-11`.
     pub fn decaps_internal(dk: &DecapsulationKey, ct: &Ciphertext) -> Result<SharedSecret> {
-        decaps_internal_raw(dk, ct)
+        decaps_internal_raw(dk, ct.as_bytes())
     }
 }
 
@@ -508,7 +514,11 @@ mod tests {
         let (ct, ss1) = encaps_derand_raw(&ek, &eseed)
             .ok()
             .unwrap_or_else(|| unreachable!());
-        let ss2 = decaps_internal_raw(&dk, &ct)
+        assert!(matches!(
+            XWing::decaps_bytes(&dk, &ct.as_bytes()[1..]),
+            Err(Error::InvalidLength { expected: CT_LEN, actual }) if actual == CT_LEN - 1
+        ));
+        let ss2 = XWing::decaps_bytes(&dk, ct.as_bytes())
             .ok()
             .unwrap_or_else(|| unreachable!());
 

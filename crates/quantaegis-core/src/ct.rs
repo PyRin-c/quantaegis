@@ -186,13 +186,21 @@ mod tests {
         for v in 1..=u8::MAX {
             assert!(Choice::from_u8_nonzero(v).into_bool());
         }
-        assert!((Choice::TRUE & Choice::TRUE).into_bool());
-        assert!(!(Choice::TRUE & Choice::FALSE).into_bool());
-        assert!((Choice::TRUE | Choice::FALSE).into_bool());
-        assert!((Choice::TRUE ^ Choice::FALSE).into_bool());
-        assert!(!(Choice::TRUE ^ Choice::TRUE).into_bool());
-        assert!((!Choice::FALSE).into_bool());
-        assert!(!(!Choice::TRUE).into_bool());
+        for lhs in [0, 1, 0x80, 0xff] {
+            let a = Choice::from_u8_nonzero(lhs);
+            let x = lhs != 0;
+            assert_eq!(a.unwrap_u8(), u8::from(x));
+            assert_eq!((!a).into_bool(), !x);
+            assert_eq!(a.mask_u8(), if x { u8::MAX } else { 0 });
+            assert_eq!(a.mask_u16(), if x { u16::MAX } else { 0 });
+            for rhs in [0, 1, 0x80, 0xff] {
+                let b = Choice::from_u8_nonzero(rhs);
+                let y = rhs != 0;
+                assert_eq!((a & b).into_bool(), x & y);
+                assert_eq!((a | b).into_bool(), x | y);
+                assert_eq!((a ^ b).into_bool(), x ^ y);
+            }
+        }
     }
 
     #[test]
@@ -216,11 +224,9 @@ mod tests {
     #[test]
     fn constant_time_u8_equality() {
         for v in 0..=u8::MAX {
-            assert!(ct_eq_u8(v, v).into_bool());
-            assert!(!ct_eq_u8(v, v ^ 0x01).into_bool());
-            assert!(!ct_eq_u8(v, v ^ 0x80).into_bool());
-            assert!(!ct_eq_u8(v, v ^ 0xFF).into_bool());
-            assert!(!ct_eq_u8(v, v.wrapping_add(1)).into_bool());
+            for w in 0..=u8::MAX {
+                assert_eq!(ct_eq_u8(v, w).into_bool(), v == w);
+            }
         }
     }
 

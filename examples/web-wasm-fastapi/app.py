@@ -255,7 +255,7 @@ def _check_json_content_type(request: Request) -> None:
                 "detail": "Malformed Content-Type header.",
             },
         )
-    raw_parts = raw_ct.split(";")
+    raw_parts = raw_ct.split(";", 2)
     if len(raw_parts) > 2:
         raise HTTPException(
             status_code=415,
@@ -300,7 +300,8 @@ def _reject_json_constant(_value: str) -> Any:
 
 async def _read_json_object_bounded(request: Request, max_bytes: int) -> dict[str, Any]:
     """Stream request body with a hard byte limit before strict JSON parsing."""
-    chunks: list[bytes] = []
+    # Avoid retaining an object and a list slot per fragment.
+    raw_body = bytearray()
     total = 0
     async for chunk in request.stream():
         if not chunk:
@@ -314,17 +315,18 @@ async def _read_json_object_bounded(request: Request, max_bytes: int) -> dict[st
                     "detail": f"Request body exceeds maximum of {max_bytes} bytes.",
                 },
             )
-        chunks.append(chunk)
+        raw_body.extend(chunk)
 
-    raw_body = b"".join(chunks)
     if not raw_body:
         raise HTTPException(
             status_code=400,
             detail={"error": "invalid_json", "detail": "Request body must be a JSON object."},
         )
     try:
+        text = raw_body.decode("utf-8")
+        del raw_body
         parsed = json.loads(
-            raw_body.decode("utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
         )
@@ -970,6 +972,8 @@ def create_app(
                     },
                 ) from exc
 
+        # Do not keep the Base64 strings alive across the asynchronous work.
+        del body, envelope_b64u, client_vk_b64u, client_sig_b64u
         try:
             kem_name, aead_name, kem_ct_len = Envelope.inspect(envelope)
         except QuantAegisError as exc:

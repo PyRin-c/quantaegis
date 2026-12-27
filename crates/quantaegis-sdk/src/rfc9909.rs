@@ -29,8 +29,8 @@ use crate::codec::SecretVec;
 use crate::codec::pkcs8;
 use crate::policy::SecurityPolicy;
 use crate::rfc9935::{
-    TAG_BIT_STRING, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, decode_pem, encode_der_tlv,
-    encode_pem, parse_der_tlv,
+    TAG_OCTET_STRING, decode_pem, encode_pem, encode_public_pem, encode_spki, parse_der_tlv,
+    parse_spki,
 };
 use crate::signature_agility::{AgileSigningKey, AgileVerifyingKey};
 
@@ -73,46 +73,13 @@ fn alg_from_oid_bytes(oid: &[u8]) -> Result<SignatureAlgorithm> {
 
 /// Encodes an SLH-DSA verifying key into RFC 9909 **SPKI DER**.
 pub fn encode_spki_der(vk: &AgileVerifyingKey) -> Result<Vec<u8>> {
-    let oid = oid_bytes_for(vk.algorithm())?;
-    let alg_id = encode_der_tlv(TAG_SEQUENCE, &encode_der_tlv(TAG_OID, oid)?)?;
-
-    let raw = vk.raw_bytes();
-    let mut bit_string_val = Vec::with_capacity(1 + raw.len());
-    bit_string_val.push(0x00);
-    bit_string_val.extend_from_slice(raw);
-    let bit_string = encode_der_tlv(TAG_BIT_STRING, &bit_string_val)?;
-
-    let mut spki_body = Vec::with_capacity(alg_id.len() + bit_string.len());
-    spki_body.extend_from_slice(&alg_id);
-    spki_body.extend_from_slice(&bit_string);
-    encode_der_tlv(TAG_SEQUENCE, &spki_body)
+    encode_spki(oid_bytes_for(vk.algorithm())?, vk.raw_bytes())
 }
 
 /// Decodes an RFC 9909 **SPKI DER** verifying key while enforcing `policy`.
 pub fn decode_spki_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileVerifyingKey> {
-    let (seq_tag, spki_body, trailing) =
-        parse_der_tlv(der).map_err(|_| Error::InvalidVerifyingKey)?;
-    if seq_tag != TAG_SEQUENCE || !trailing.is_empty() {
-        return Err(Error::InvalidVerifyingKey);
-    }
-
-    let (alg_tag, alg_body, rest) =
-        parse_der_tlv(spki_body).map_err(|_| Error::InvalidVerifyingKey)?;
-    if alg_tag != TAG_SEQUENCE {
-        return Err(Error::InvalidVerifyingKey);
-    }
-    let (oid_tag, oid_val, alg_extra) =
-        parse_der_tlv(alg_body).map_err(|_| Error::InvalidVerifyingKey)?;
-    if oid_tag != TAG_OID || !alg_extra.is_empty() {
-        return Err(Error::InvalidVerifyingKey);
-    }
-    let alg = alg_from_oid_bytes(oid_val)?;
-
-    let (bs_tag, bs_val, rest2) = parse_der_tlv(rest).map_err(|_| Error::InvalidVerifyingKey)?;
-    if bs_tag != TAG_BIT_STRING || !rest2.is_empty() || bs_val.is_empty() || bs_val[0] != 0x00 {
-        return Err(Error::InvalidVerifyingKey);
-    }
-    AgileVerifyingKey::from_raw(policy, alg, &bs_val[1..])
+    let (alg, raw) = parse_spki(der, Error::InvalidVerifyingKey, alg_from_oid_bytes)?;
+    AgileVerifyingKey::from_raw(policy, alg, raw)
 }
 
 /// Encodes an SLH-DSA `4n`-byte private key into RFC 9909 **PKCS#8 DER**.
@@ -169,8 +136,8 @@ pub fn decode_pkcs8_der(policy: SecurityPolicy, der: &[u8]) -> Result<AgileSigni
 
 /// Encodes an SLH-DSA verifying key into RFC 9909 **PEM** (`-----BEGIN PUBLIC KEY-----`).
 pub fn encode_spki_pem(vk: &AgileVerifyingKey) -> Result<String> {
-    let der = encode_spki_der(vk)?;
-    encode_pem("PUBLIC KEY", &der).map_err(|_| Error::InvalidVerifyingKey)
+    encode_public_pem(oid_bytes_for(vk.algorithm())?, vk.raw_bytes())
+        .map_err(|_| Error::InvalidVerifyingKey)
 }
 
 /// Decodes an RFC 9909 **PEM** verifying key (`-----BEGIN PUBLIC KEY-----`).
@@ -200,13 +167,14 @@ mod tests {
 
     #[test]
     fn rfc9909_spki_and_pkcs8_pem_roundtrip_and_policy() {
+        let mut rng = crate::test_rng::TestRng::new();
         let policy = SecurityPolicy::Permissive;
         for alg in [
             SignatureAlgorithm::SlhDsaShake128f,
             SignatureAlgorithm::SlhDsaShake192f,
             SignatureAlgorithm::SlhDsaShake256f,
         ] {
-            let kp = AgileSigningKeyPair::generate(policy, alg)
+            let kp = AgileSigningKeyPair::generate_with_rng(policy, alg, &mut rng)
                 .ok()
                 .unwrap_or_else(|| unreachable!());
 
@@ -232,9 +200,10 @@ mod tests {
         }
 
         // CRYPTREC Category 3+ rejects SLH-DSA-SHAKE-128f SPKI PEM
-        let kp128 = AgileSigningKeyPair::generate(
+        let kp128 = AgileSigningKeyPair::generate_with_rng(
             SecurityPolicy::Permissive,
             SignatureAlgorithm::SlhDsaShake128f,
+            &mut rng,
         )
         .ok()
         .unwrap_or_else(|| unreachable!());
@@ -252,16 +221,17 @@ mod tests {
         use crate::codec::pkcs8::test_util::{public_key_field, rebuild, v2_with_public_key};
         use crate::codec::pkcs8::{der_tlv_len, push_der_header};
 
+        let mut rng = crate::test_rng::TestRng::new();
         let policy = SecurityPolicy::Permissive;
         for alg in [
             SignatureAlgorithm::SlhDsaShake128f,
             SignatureAlgorithm::SlhDsaShake192f,
             SignatureAlgorithm::SlhDsaShake256f,
         ] {
-            let kp = AgileSigningKeyPair::generate(policy, alg)
+            let kp = AgileSigningKeyPair::generate_with_rng(policy, alg, &mut rng)
                 .ok()
                 .unwrap_or_else(|| unreachable!());
-            let other = AgileSigningKeyPair::generate(policy, alg)
+            let other = AgileSigningKeyPair::generate_with_rng(policy, alg, &mut rng)
                 .ok()
                 .unwrap_or_else(|| unreachable!());
             let pk = kp.verifying.raw_bytes();
@@ -437,6 +407,7 @@ mod tests {
         use crate::agility::AgileKeyPair;
         use crate::{rfc9881, rfc9935};
 
+        let mut rng = crate::test_rng::TestRng::new();
         let policy = SecurityPolicy::Permissive;
 
         // ML-DSA-65 SPKI & PKCS#8 (seed + expanded) -> UnsupportedAlgorithm
@@ -492,9 +463,10 @@ mod tests {
         );
 
         // ML-KEM-768 SPKI & PKCS#8 (seed + expanded) -> UnsupportedAlgorithm
-        let mlkem = AgileKeyPair::generate(policy, crate::KemAlgorithm::MlKem768)
-            .ok()
-            .unwrap_or_else(|| unreachable!());
+        let mlkem =
+            AgileKeyPair::generate_with_rng(policy, crate::KemAlgorithm::MlKem768, &mut rng)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
         let mlkem_spki_der = rfc9935::encode_spki_der(&mlkem.public)
             .ok()
             .unwrap_or_else(|| unreachable!());

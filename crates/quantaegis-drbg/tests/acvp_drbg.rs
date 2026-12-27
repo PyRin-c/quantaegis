@@ -4,44 +4,12 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../../tests/vector_blocks.rs"]
+mod vector_blocks;
+use vector_blocks::{b64_decode, load_blocks, to_hex};
 
 use quantaegis_core::Error;
 use quantaegis_drbg::{HmacDrbgSha256, HmacSha256, Sha256};
-
-fn b64_decode(input: &str) -> Vec<u8> {
-    if input.is_empty() {
-        return Vec::new();
-    }
-    let bytes = input.as_bytes();
-    assert_eq!(bytes.len() % 4, 0, "invalid base64 length");
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let val = |c: u8| -> u8 {
-        match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("invalid base64 char: {c}"),
-        }
-    };
-    for chunk in bytes.as_chunks::<4>().0 {
-        let a = val(chunk[0]);
-        let b = val(chunk[1]);
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]);
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]);
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    out
-}
 
 fn hex_decode(input: &str) -> Vec<u8> {
     assert_eq!(input.len() % 2, 0, "invalid hex length");
@@ -60,44 +28,6 @@ fn hex_decode(input: &str) -> Vec<u8> {
     out
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[usize::from(b >> 4)] as char);
-        s.push(HEX[usize::from(b & 0x0f)] as char);
-    }
-    s
-}
-
-fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel_path);
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let mut blocks = Vec::new();
-    let mut cur = BTreeMap::new();
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').expect("expected key=value line");
-        cur.insert(k.to_owned(), v.to_owned());
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
-    blocks
-}
-
 #[test]
 fn nist_acvp_sha2_256_and_hmac_sha2_256_all_663_vectors() {
     let blocks = load_blocks("tests/vectors/acvp_sha2_256_hmac.txt");
@@ -105,7 +35,7 @@ fn nist_acvp_sha2_256_and_hmac_sha2_256_all_663_vectors() {
     let mut sha_mct = 0usize;
     let mut hmac_aft = 0usize;
 
-    for b in &blocks {
+    for b in blocks {
         let alg = b["alg"].as_str();
         let ttype = b["type"].as_str();
         let tc = b["tc"].as_str();
@@ -136,12 +66,14 @@ fn nist_acvp_sha2_256_and_hmac_sha2_256_all_663_vectors() {
                     "SHA2-256 MCT expects 100 checkpoints"
                 );
 
-                let mut seed = initial_seed;
+                let mut c = initial_seed;
+                let mut a = Vec::with_capacity(initial_len.max(32));
+                let mut b_buf = Vec::with_capacity(initial_len.max(32));
                 let mut msg = vec![0u8; initial_len];
                 for (j, exp_md) in expected_mds.iter().enumerate() {
-                    let mut a = seed.clone();
-                    let mut b_buf = seed.clone();
-                    let mut c = seed.clone();
+                    // Reset the three-message window to this checkpoint's seed.
+                    a.clone_from(&c);
+                    b_buf.clone_from(&c);
                     for _ in 0..1000 {
                         msg.fill(0);
                         let mut off = 0usize;
@@ -154,16 +86,16 @@ fn nist_acvp_sha2_256_and_hmac_sha2_256_all_663_vectors() {
                             }
                         }
                         let md = Sha256::digest(&msg);
-                        a = b_buf;
-                        b_buf = c;
-                        c = md.to_vec();
+                        std::mem::swap(&mut a, &mut b_buf);
+                        std::mem::swap(&mut b_buf, &mut c);
+                        c.clear();
+                        c.extend_from_slice(&md);
                     }
                     assert_eq!(
                         to_hex(&c),
                         *exp_md,
                         "SHA2-256 MCT tc={tc} checkpoint j={j} mismatch"
                     );
-                    seed = c;
                 }
                 sha_mct += 1;
             }
@@ -195,9 +127,10 @@ fn nist_acvp_sha2_256_and_hmac_sha2_256_all_663_vectors() {
 #[test]
 fn nist_acvp_sp800_90a_hmac_drbg_sha2_256_all_60_vectors() {
     let blocks = load_blocks("tests/vectors/acvp_sp800_90a_hmac_drbg.txt");
-    assert_eq!(blocks.len(), 60);
+    let mut block_count = 0;
 
-    for b in &blocks {
+    for b in blocks {
+        block_count += 1;
         let tc = b["tc"].as_str();
         let pred_res = b["pred_resistance"] == "true";
         let out_len: usize = b["out_len"].parse().expect("valid out_len");
@@ -242,6 +175,7 @@ fn nist_acvp_sp800_90a_hmac_drbg_sha2_256_all_60_vectors() {
             "HMAC_DRBG-SHA2-256 tc={tc} mismatch"
         );
     }
+    assert_eq!(block_count, 60);
 }
 
 #[test]
@@ -313,6 +247,49 @@ fn sp800_90c_rbg2_entropy_and_2_to_17_bit_reseed_budget() {
     assert_eq!(drbg.reseed_counter(), before_counter);
     assert_eq!(drbg.bytes_since_reseed(), before_bytes);
     assert!(huge.iter().all(|&b| b == 0xDD));
+}
+
+#[test]
+fn largest_request_just_before_reseed_boundary() {
+    let entropy = [0x43; 48];
+    let mut rng = HmacDrbgSha256::instantiate_rbg2(&entropy, &[], false).expect("instantiate");
+    let mut output = vec![0; HmacDrbgSha256::MAX_BYTES_PER_REQUEST];
+    rng.generate(&mut output[..16_383], &[])
+        .expect("under budget");
+    assert!(!rng.needs_reseed());
+    rng.generate(&mut output, &[])
+        .expect("last allowed request");
+    assert_eq!(rng.bytes_since_reseed(), 81_919);
+    assert!(rng.needs_reseed());
+    assert_eq!(rng.generate(&mut [], &[]), Err(Error::DrbgReseedRequired));
+    assert_eq!(rng.bytes_since_reseed(), 81_919);
+    rng.reseed(&entropy, &[]).expect("reseed");
+    assert_eq!(rng.bytes_since_reseed(), 0);
+    assert!(!rng.needs_reseed());
+}
+
+#[test]
+fn prediction_resistance_rejections_do_not_advance_state() {
+    let entropy = [0x43; 48];
+    let mut rng = HmacDrbgSha256::instantiate_rbg2(&entropy, &[], true).expect("instantiate");
+    let mut control = HmacDrbgSha256::instantiate_rbg2(&entropy, &[], true).expect("instantiate");
+    let mut output = vec![0xa5; HmacDrbgSha256::MAX_BYTES_PER_REQUEST + 1];
+    for (len, n) in [(output.len(), 48), (32, 31)] {
+        assert_eq!(
+            rng.generate_with_prediction_resistance(&mut output[..len], &entropy[..n], b"extra"),
+            Err(Error::DrbgInvalidRequest)
+        );
+        assert!(output.iter().all(|&b| b == 0xa5));
+        assert_eq!(rng.reseed_counter(), control.reseed_counter());
+        assert_eq!(rng.bytes_since_reseed(), control.bytes_since_reseed());
+    }
+    let mut expected = [0; 33];
+    control
+        .generate_with_prediction_resistance(&mut expected, &entropy, &[])
+        .expect("control");
+    rng.generate_with_prediction_resistance(&mut output[..33], &entropy, &[])
+        .expect("valid request");
+    assert_eq!(output[..33], expected);
 }
 
 #[test]

@@ -65,6 +65,18 @@ python docs/examples/rotate_signing_keys.py
 
 `HYBRID_REQUIRED` restricts algorithms. To retire an earlier key for the same algorithm, remove it from the trusted keyring. If you still need to verify archived releases, retain the appropriate verification keys and policy for those releases. In this example, `AgileSignature.sign` returns a QuantAegis signature with an algorithm identifier. For raw ML-DSA signatures, see the [individual signing API example](sign.md). [Rust signing API](../rustdoc/quantaegis_sdk/signature_agility/index.html)
 
+### Verify a borrowed signature in Rust
+
+Use `AgileSignatureRef::from_wire_bytes` for a framed signature, or `from_raw` for an algorithm and a raw signature. Both check the length and borrow the input. Parsing alone does not authenticate the message. Supply the policy, message and context to `AgileVerifyingKey::verify_ref` for a single key, `verify_with_keyring_ref` for a list of keys, or `SignatureKeyring::verify_ref_with_metadata` for a structured keyring. The same attempt limits apply as for owned signatures.
+
+The `wire_header()` method on `AgileSignatureRef`, verifying keys and signing keys returns an 11-byte header. Write it followed by the raw bytes to serialize without an intermediate `Vec`. Protect and clear the destination when exporting a signing key.
+
+### Reuse KEM key buffers in Rust
+
+On `AgilePublicKey` and `AgileSecretKey`, `parse_wire_bytes(policy, bytes)` checks the header, policy and key and returns the algorithm and a slice of the input. The secret key method `wire_algorithm` reads only the header.
+
+To export a raw key, write the seven bytes from `checked_wire_header(policy, algorithm, raw)` followed by the same validated `raw` bytes. For an existing key object, use `wire_header()`. The caller must protect and clear buffers containing secret keys after use.
+
 ## Import an existing public key
 
 When you receive an ML-KEM recipient key in SPKI PEM, first decode it into an algorithm name and raw public key. Then use `AgileKem.public_from_raw` to create the key representation accepted by `Envelope.seal`. This example generates a sample recipient key locally and exports the PEM that the sender would receive.

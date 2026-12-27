@@ -15,7 +15,7 @@
 //!   checks on ML-KEM-768 decapsulation and constant-time primitives
 //!   (`QUANTAEGIS_CT_SAMPLES` samples per class, default 100,000).
 //! - `bench`: Measures release latency/throughput for ML-KEM-512/768/1024, ML-DSA-44/65/87,
-//!   and SHA-3/SHAKE, alongside Go stdlib on the same machine when Go is available.
+//!   workspace signing, SDK envelopes and SHA-3/SHAKE. Includes Go timings when available.
 //! - `sbom`: Verifies Layer 1 zero-external-dependency & SPDX license/source supply-chain gates
 //!   and emits a reproducible `CycloneDX` 1.5 JSON SBOM (`target/sbom/quantaegis-workspace.cdx.json`).
 //! - `all [--strict]`: Runs `asm-audit` (host), `interop`, `ct-check`, `bench`, and `sbom`.

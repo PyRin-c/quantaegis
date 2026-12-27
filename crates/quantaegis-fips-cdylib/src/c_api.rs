@@ -810,15 +810,16 @@ pub unsafe extern "C" fn quantaegis_fips_ml_kem_keygen(
                 actual: ek_len,
             }));
         }
-        let mut ek_buf = try_alloc_zeroed(ek_len)?;
         with_active_module(|module| {
-            let (handle, _ind) = module.ml_kem_keygen(kem_param, kem_usage, &mut ek_buf)?;
-            // SAFETY: `ek_out` and `handle_out` were validated non-null, aligned, writable, and
-            // disjoint; committed inside the module lock before releasing `MODULE`.
-            unsafe {
-                copy_to_c_out(&ek_buf, ek_out);
-                handle_out.write(QuantaegisFipsHandle::from_core(handle));
-            }
+            let (handle, _ind) =
+                module.ml_kem_keygen_with(kem_param, kem_usage, ek_len, |key| {
+                    assert_eq!(key.len(), ek_len);
+                    // SAFETY: The validated, disjoint output is writable for exactly
+                    // the checked public key length. This runs only after the PCT.
+                    unsafe { copy_to_c_out(key, ek_out) }
+                })?;
+            // SAFETY: Checked for alignment, writability and disjointness above.
+            unsafe { handle_out.write(QuantaegisFipsHandle::from_core(handle)) };
             Ok(())
         })
     })())
@@ -867,21 +868,22 @@ pub unsafe extern "C" fn quantaegis_fips_ml_kem_encaps(
         }
         // SAFETY: Validated readable `ek` buffer disjoint from outputs.
         let ek_slice = unsafe { c_input_slice(ek, ek_len)? };
-        let mut ct_buf = try_alloc_zeroed(ct_len)?;
         with_active_module(|module| {
             let mut ss_buf = SecretBytes::new([0u8; 32]);
-            let _ind = module.ml_kem_encaps(
+            let _ind = module.ml_kem_encaps_with(
                 kem_param,
                 ek_slice,
-                &mut ct_buf,
+                ct_len,
                 ss_buf.expose_secret_mut(),
+                |ct| {
+                    assert_eq!(ct.len(), ct_len);
+                    // SAFETY: The validated output is disjoint from both other
+                    // buffers. The module checks the ciphertext length before commit.
+                    unsafe { copy_to_c_out(ct, ct_out) }
+                },
             )?;
-            // SAFETY: `ct_out` and `ss_out` were validated non-null, writable, and mutually
-            // disjoint; committed and `ss_buf` dropped/zeroized inside the module lock.
-            unsafe {
-                copy_to_c_out(&ct_buf, ct_out);
-                copy_to_c_out(ss_buf.expose_secret(), ss_out);
-            }
+            // SAFETY: Validated writable 32-byte output, committed under the lock.
+            unsafe { copy_to_c_out(ss_buf.expose_secret(), ss_out) };
             Ok(())
         })
     })())
@@ -1051,15 +1053,15 @@ pub unsafe extern "C" fn quantaegis_fips_ml_dsa_keygen(
                 actual: vk_len,
             }));
         }
-        let mut vk_buf = try_alloc_zeroed(vk_len)?;
         with_active_module(|module| {
-            let (handle, _ind) = module.ml_dsa_keygen(dsa_param, &mut vk_buf)?;
-            // SAFETY: `vk_out` and `handle_out` were validated non-null, aligned, writable, and
-            // disjoint; committed inside the module lock before releasing `MODULE`.
-            unsafe {
-                copy_to_c_out(&vk_buf, vk_out);
-                handle_out.write(QuantaegisFipsHandle::from_core(handle));
-            }
+            let (handle, _ind) = module.ml_dsa_keygen_with(dsa_param, vk_len, |key| {
+                assert_eq!(key.len(), vk_len);
+                // SAFETY: The validated, disjoint output is writable for exactly
+                // the checked public key length. This runs only after the PCT.
+                unsafe { copy_to_c_out(key, vk_out) }
+            })?;
+            // SAFETY: Checked for alignment, writability and disjointness above.
+            unsafe { handle_out.write(QuantaegisFipsHandle::from_core(handle)) };
             Ok(())
         })
     })())
@@ -1107,14 +1109,15 @@ pub unsafe extern "C" fn quantaegis_fips_ml_dsa_sign(
                 actual: sig_len,
             }));
         }
-        let mut sig_buf = try_alloc_zeroed(sig_len)?;
+        let sig_buf = try_alloc_zeroed(sig_len)?;
         with_active_module(|module| {
-            let _ind = module.ml_dsa_sign(core_handle, msg_slice, ctx_slice, &mut sig_buf)?;
-            // SAFETY: `sig_out` was validated non-null, writable for `sig_len` bytes, and disjoint;
-            // committed inside the module lock before releasing `MODULE`.
-            unsafe {
-                copy_to_c_out(&sig_buf, sig_out);
-            }
+            let _ind =
+                module.ml_dsa_sign_staged(core_handle, msg_slice, ctx_slice, sig_buf, |sig| {
+                    assert_eq!(sig.len(), sig_len);
+                    // SAFETY: The validated output is writable and disjoint. The module
+                    // commits exactly sig_len bytes under the lock after the state check.
+                    unsafe { copy_to_c_out(sig, sig_out) }
+                })?;
             Ok(())
         })
     })())
@@ -1250,14 +1253,15 @@ pub unsafe extern "C" fn quantaegis_fips_slh_dsa_sign(
                 actual: sig_len,
             }));
         }
-        let mut sig_buf = try_alloc_zeroed(sig_len)?;
+        let sig_buf = try_alloc_zeroed(sig_len)?;
         with_active_module(|module| {
-            let _ind = module.slh_dsa_sign(core_handle, msg_slice, ctx_slice, &mut sig_buf)?;
-            // SAFETY: `sig_out` was validated non-null, writable for `sig_len` bytes, and disjoint;
-            // committed inside the module lock before releasing `MODULE`.
-            unsafe {
-                copy_to_c_out(&sig_buf, sig_out);
-            }
+            let _ind =
+                module.slh_dsa_sign_staged(core_handle, msg_slice, ctx_slice, sig_buf, |sig| {
+                    assert_eq!(sig.len(), sig_len);
+                    // SAFETY: The validated output is writable and disjoint. The module
+                    // commits exactly sig_len bytes under the lock after the state check.
+                    unsafe { copy_to_c_out(sig, sig_out) }
+                })?;
             Ok(())
         })
     })())
@@ -1341,12 +1345,12 @@ mod tests {
         );
 
         // Misaligned typed output pointer MUST return `INVALID_ARG`.
-        let mut raw_buf = [0u8; size_of::<QuantaegisFipsStatus>() + 8];
+        // A byte array can start at any address. Shift only an aligned base.
+        let mut raw_buf = [0u8; size_of::<QuantaegisFipsStatus>() + 1];
         #[allow(clippy::cast_ptr_alignment)]
-        let misaligned = raw_buf
-            .as_mut_ptr()
-            .wrapping_add(1)
-            .cast::<QuantaegisFipsStatus>();
+        let base = raw_buf.as_mut_ptr().cast::<QuantaegisFipsStatus>();
+        let misaligned = base.wrapping_byte_add(usize::from(base.is_aligned()));
+        assert!(!misaligned.is_aligned());
         assert_eq!(
             // SAFETY: Testing explicit misalignment guard before any write.
             unsafe { quantaegis_fips_show_status(misaligned) },
@@ -1543,12 +1547,12 @@ mod tests {
 
         // 1. ml_kem_keygen: invalid param (0, 99), invalid usage (0, 99), NULL outputs,
         //    misaligned handle_out, overlap(ek_out, handle_out), and ek_len == exact ± 1.
-        let mut raw_h = [0u8; size_of::<QuantaegisFipsHandle>() + 8];
+        // A byte array can start at any address. Shift only an aligned base.
+        let mut raw_h = [0u8; size_of::<QuantaegisFipsHandle>() + 1];
         #[allow(clippy::cast_ptr_alignment)]
-        let misaligned_h = raw_h
-            .as_mut_ptr()
-            .wrapping_add(1)
-            .cast::<QuantaegisFipsHandle>();
+        let base = raw_h.as_mut_ptr().cast::<QuantaegisFipsHandle>();
+        let misaligned_h = base.wrapping_byte_add(usize::from(base.is_aligned()));
+        assert!(!misaligned_h.is_aligned());
 
         // SAFETY: All calls fail argument validation before accessing or writing memory.
         unsafe {

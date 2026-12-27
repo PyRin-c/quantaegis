@@ -20,10 +20,10 @@ use quantaegis_core::{Error, Result, Zeroize};
 
 use crate::agility::AgileSecretKey;
 use crate::algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
-use crate::envelope::{build_bound_aad_pub, decrypt_with_key, fixed_header_len, parse_header};
+use crate::envelope::{build_bound_aad_pub, decrypt_with_key, parse_header};
 use crate::policy::SecurityPolicy;
 use crate::signature_agility::{
-    AgileSignature, AgileVerifyingKey, inspect_verifying_wire_frame, max_ctx_len,
+    AgileSignature, AgileSignatureRef, AgileVerifyingKey, inspect_verifying_wire_frame, max_ctx_len,
 };
 
 /// Default maximum number of candidate keys of the same algorithm tried per `open` or `verify`.
@@ -117,7 +117,8 @@ impl VerifyOutcome {
 ///
 /// Keys are partitioned by [`KemAlgorithm`] wire ID. All secret keys are zeroized on drop.
 pub struct KemKeyring {
-    buckets: BTreeMap<u16, Vec<AgileSecretKey>>,
+    // At most four supported KEMs. Search only public algorithm identifiers.
+    buckets: Vec<(KemAlgorithm, Vec<AgileSecretKey>)>,
     total_keys: usize,
     max_attempts_per_algorithm: usize,
 }
@@ -132,7 +133,7 @@ impl KemKeyring {
     /// Creates an empty keyring with [`DEFAULT_MAX_KEYRING_ATTEMPTS`] per algorithm.
     pub fn new() -> Self {
         Self {
-            buckets: BTreeMap::new(),
+            buckets: Vec::new(),
             total_keys: 0,
             max_attempts_per_algorithm: DEFAULT_MAX_KEYRING_ATTEMPTS,
         }
@@ -165,15 +166,35 @@ impl KemKeyring {
 
     /// Returns the number of registered keys for `algorithm`.
     pub fn len_for(&self, algorithm: KemAlgorithm) -> usize {
-        self.buckets.get(&algorithm.wire_id()).map_or(0, Vec::len)
+        self.candidates(algorithm).len()
+    }
+
+    fn candidates(&self, algorithm: KemAlgorithm) -> &[AgileSecretKey] {
+        self.buckets
+            .iter()
+            .find(|(alg, _)| *alg == algorithm)
+            .map_or(&[], |(_, keys)| keys.as_slice())
     }
 
     /// Inserts an already-validated [`AgileSecretKey`] and returns its 0-based slot index within
     /// its algorithm bucket.
     pub fn add_key(&mut self, key: AgileSecretKey) -> usize {
-        let bucket = self.buckets.entry(key.algorithm().wire_id()).or_default();
-        let slot = bucket.len();
-        bucket.push(key);
+        let algorithm = key.algorithm();
+        let slot =
+            if let Some((_, keys)) = self.buckets.iter_mut().find(|(alg, _)| *alg == algorithm) {
+                let slot = keys.len();
+                keys.push(key);
+                slot
+            } else {
+                if self.buckets.is_empty() {
+                    // Leave room for a second algorithm during key rotation.
+                    self.buckets.reserve_exact(2);
+                }
+                let mut keys = Vec::with_capacity(4);
+                keys.push(key);
+                self.buckets.push((algorithm, keys));
+                0
+            };
         self.total_keys += 1;
         slot
     }
@@ -249,25 +270,26 @@ impl KemKeyring {
             });
         }
 
-        let Some(candidates) = self.buckets.get(&kem.wire_id()) else {
+        let candidates = self.candidates(kem);
+        let limit = self.max_attempts_per_algorithm.min(candidates.len());
+        if limit == 0 {
             return Err(Error::AuthenticationFailed);
-        };
+        }
 
         let header_bytes = &envelope[..header_end];
-        let kem_ct = &envelope[fixed_header_len()..header_end];
         let aead_ct = &envelope[header_end..];
         let bound_aad = build_bound_aad_pub(header_bytes, aad);
 
-        let limit = self.max_attempts_per_algorithm.min(candidates.len());
+        let mut spare = None;
         for (idx, key) in candidates.iter().take(limit).enumerate() {
             if let Ok(pt) = decrypt_with_key(
                 policy,
                 key,
                 aead_alg,
                 header_bytes,
-                kem_ct,
                 aead_ct,
                 &bound_aad,
+                &mut spare,
             ) {
                 return Ok((
                     pt,
@@ -286,7 +308,7 @@ impl KemKeyring {
 
 impl Zeroize for KemKeyring {
     fn zeroize(&mut self) {
-        for keys in self.buckets.values_mut() {
+        for (_, keys) in &mut self.buckets {
             for key in keys.iter_mut() {
                 key.zeroize();
             }
@@ -437,6 +459,18 @@ impl SignatureKeyring {
         ctx: &[u8],
         sig: &AgileSignature,
     ) -> Result<VerifyOutcome> {
+        self.verify_ref_with_metadata(policy, msg, ctx, sig.into())
+    }
+
+    /// Verifies a borrowed signature under the same policy and attempt limit
+    /// as [`Self::verify_with_metadata`].
+    pub fn verify_ref_with_metadata(
+        &self,
+        policy: SecurityPolicy,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: AgileSignatureRef<'_>,
+    ) -> Result<VerifyOutcome> {
         let sig_alg = sig.algorithm();
         policy.validate_signature(sig_alg)?;
         let max_ctx = max_ctx_len();
@@ -453,7 +487,7 @@ impl SignatureKeyring {
 
         let limit = self.max_attempts_per_algorithm.min(candidates.len());
         for (idx, vk) in candidates.iter().take(limit).enumerate() {
-            if vk.verify(policy, msg, ctx, sig).is_ok() {
+            if vk.verify_ref(policy, msg, ctx, sig).is_ok() {
                 return Ok(VerifyOutcome {
                     algorithm: sig_alg,
                     key_index: idx,
@@ -482,8 +516,47 @@ impl fmt::Debug for SignatureKeyring {
 mod tests {
     use super::*;
     use crate::agility::AgileKeyPair;
-    use crate::envelope::Envelope;
+    use crate::envelope::{Envelope, FIXED_HEADER_LEN};
     use crate::signature_agility::AgileSigningKeyPair;
+
+    #[test]
+    fn every_known_wire_id_has_a_distinct_bucket() -> Result<()> {
+        let mut kem = KemKeyring::default();
+        let mut sig = SignatureKeyring::default();
+        let policy = SecurityPolicy::Permissive;
+        assert_eq!(kem.buckets.len(), 0);
+        assert_eq!(sig.buckets.len(), 0);
+        for id in 0..=u16::MAX {
+            if let Ok(alg) = KemAlgorithm::from_wire_id(id) {
+                assert_eq!(kem.len_for(alg), 0);
+                let pair = AgileKeyPair::generate(policy, alg)?;
+                assert_eq!(kem.add_key(pair.secret), 0);
+                assert_eq!(kem.len_for(alg), 1);
+                assert_eq!(pair.public.algorithm(), alg);
+            }
+            if let Ok(alg) = SignatureAlgorithm::from_wire_id(id) {
+                assert_eq!(sig.len_for(alg), 0);
+                let key = AgileSigningKeyPair::generate(policy, alg)?.verifying;
+                assert_eq!(sig.add_key(key.clone()), 0);
+                assert_eq!(sig.add_key(key), 1);
+                assert_eq!(sig.len_for(alg), 2);
+            }
+        }
+        assert_eq!(kem.len(), 4);
+        assert_eq!(sig.len(), 20);
+        assert_eq!(kem.buckets.len(), 4);
+        assert_eq!(sig.buckets.len(), 10);
+        assert_eq!(format!("{:?}", sig.clone()), format!("{sig:?}"));
+        assert!(format!("{kem:?}").contains("algorithm_buckets: 4"));
+        kem.zeroize();
+        assert_eq!(kem.buckets.len(), 4);
+        for (alg, keys) in &kem.buckets {
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].algorithm(), *alg);
+            assert!(keys[0].expose_raw_bytes().iter().all(|&b| b == 0));
+        }
+        Ok(())
+    }
 
     #[test]
     fn kem_keyring_handles_unknown_frames_indexing_and_attempt_budget() {
@@ -744,7 +817,7 @@ mod tests {
         // Declared kem_ct_len = expected - 1 / expected + 1 -> Err(Error::InvalidLength).
         let expected_ct_len = KemAlgorithm::MlKem512.ciphertext_len();
         for bad_ct_len in [expected_ct_len - 1, expected_ct_len + 1] {
-            let mut framed = Vec::with_capacity(fixed_header_len() + bad_ct_len + 16);
+            let mut framed = Vec::with_capacity(FIXED_HEADER_LEN + bad_ct_len + 16);
             framed.extend_from_slice(b"QAEN");
             framed.push(0x01);
             framed.extend_from_slice(&KemAlgorithm::MlKem512.wire_id().to_be_bytes());
@@ -753,15 +826,17 @@ mod tests {
                 .ok()
                 .unwrap_or_else(|| unreachable!());
             framed.extend_from_slice(&bad_len_u16.to_be_bytes());
-            framed.resize(fixed_header_len() + bad_ct_len + 16, 0x55);
+            framed.resize(FIXED_HEADER_LEN + bad_ct_len + 16, 0x55);
 
-            assert_eq!(
-                empty_ring.open(policy, &framed, b"aad"),
-                Err(Error::InvalidLength {
-                    expected: expected_ct_len,
-                    actual: bad_ct_len,
-                })
-            );
+            for ring in [&empty_ring, &zero_budget] {
+                assert_eq!(
+                    ring.open(policy, &framed, b"aad"),
+                    Err(Error::InvalidLength {
+                        expected: expected_ct_len,
+                        actual: bad_ct_len,
+                    })
+                );
+            }
         }
     }
 

@@ -9,7 +9,7 @@ use quantaegis_core::Zeroize;
 ///
 /// # Security Properties
 /// - **Zeroized on drop**: the entire allocation, including spare capacity left behind by
-///   [`SecretVec::truncate`], is overwritten with zeros on every path (success, `?` early return,
+///   [`Vec::truncate`], is overwritten with zeros on every path (success, `?` early return,
 ///   unwinding).
 /// - **No unzeroized reallocation**: a plain `Vec::push` past capacity frees the old region without
 ///   wiping it. [`SecretVec::push`] and [`SecretVec::extend_from_slice`] instead move the contents
@@ -49,12 +49,6 @@ impl SecretVec {
     pub(crate) fn extend_from_slice(&mut self, data: &[u8]) {
         self.reserve(data.len());
         self.0.extend_from_slice(data);
-    }
-
-    /// Shortens the buffer to `len` bytes. The cut-off bytes stay in the allocation until drop.
-    #[inline]
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
     }
 
     /// Hands the buffer to a caller that takes over responsibility for the secret (for example,

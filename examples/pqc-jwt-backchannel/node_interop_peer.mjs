@@ -21,7 +21,7 @@ function computeAkpThumbprint(jwk) {
 
 function handleCommand(req) {
   if (req.op === "verify_jws") {
-    const parts = req.jws.split(".");
+    const parts = req.jws.split(".", 4);
     if (parts.length !== 3) {
       return { ok: false, error: "expected 3 compact JWS segments" };
     }

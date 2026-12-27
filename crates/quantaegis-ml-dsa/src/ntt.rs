@@ -67,6 +67,37 @@ const ZETAS_MONT: [i32; N] = generate_zetas_mont();
 /// Centered Montgomery form of `INV_N = 256^{-1} mod q`.
 const INV_N_MONT: i32 = centered(mul_mod(INV_N, MONT_R));
 
+// Each block uses one twiddle. A layer of g blocks consumes entries
+// g..2*g in forward order or the same range backwards for the inverse.
+#[inline]
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+fn layer<const BLOCK: usize, const INVERSE: bool>(w: &mut Poly) {
+    const {
+        assert!(BLOCK >= 2 && BLOCK.is_power_of_two() && BLOCK <= N);
+    }
+    let groups = N / BLOCK;
+    let (blocks, _) = w.coeffs.as_chunks_mut::<BLOCK>();
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let zeta = if INVERSE {
+            -i64::from(ZETAS_MONT[2 * groups - 1 - i])
+        } else {
+            i64::from(ZETAS_MONT[groups + i])
+        };
+        let (left, right) = block.split_at_mut(BLOCK / 2);
+        for (a, b) in left.iter_mut().zip(right) {
+            let (lhs, rhs) = (*a as i32, *b as i32);
+            if INVERSE {
+                *a = lhs.wrapping_add(rhs) as u32;
+                *b = montgomery_reduce(zeta * i64::from(lhs.wrapping_sub(rhs))) as u32;
+            } else {
+                let prod = montgomery_reduce(zeta * i64::from(rhs));
+                *b = lhs.wrapping_sub(prod) as u32;
+                *a = lhs.wrapping_add(prod) as u32;
+            }
+        }
+    }
+}
+
 /// FIPS 204 Algorithm 41: Forward `NTT(w)` (in-place Cooley-Tukey using signed Montgomery
 /// butterflies and lazy reduction, producing canonical coefficients in `[0, q - 1]`).
 ///
@@ -74,27 +105,14 @@ const INV_N_MONT: i32 = centered(mul_mod(INV_N, MONT_R));
 /// no secret polynomial copy is allocated on the stack.
 #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 pub(crate) fn ntt(w: &mut Poly) {
-    let mut m = 0usize;
-    let mut len = 128usize;
-    while len >= 1 {
-        let mut start = 0usize;
-        while start < N {
-            m += 1;
-            let zeta = i64::from(ZETAS_MONT[m]);
-            let end = start + len;
-            let mut idx = start;
-            while idx < end {
-                let lhs = w.coeffs[idx] as i32;
-                let rhs = w.coeffs[idx + len] as i32;
-                let prod = montgomery_reduce(zeta * i64::from(rhs));
-                w.coeffs[idx + len] = lhs.wrapping_sub(prod) as u32;
-                w.coeffs[idx] = lhs.wrapping_add(prod) as u32;
-                idx += 1;
-            }
-            start += 2 * len;
-        }
-        len >>= 1;
-    }
+    layer::<256, false>(w);
+    layer::<128, false>(w);
+    layer::<64, false>(w);
+    layer::<32, false>(w);
+    layer::<16, false>(w);
+    layer::<8, false>(w);
+    layer::<4, false>(w);
+    layer::<2, false>(w);
     // After 8 layers, |w[j]| < 9 * Q << i32::MAX; reduce32 + cadd_q restores canonical [0, Q - 1].
     for c in &mut w.coeffs {
         *c = cadd_q(reduce32(*c as i32));
@@ -110,33 +128,18 @@ pub(crate) fn inv_ntt(w: &mut Poly) {
         *c = centered(*c) as u32;
     }
 
-    let mut m = N;
-    let mut len = 1usize;
-    while len < N {
-        let mut start = 0usize;
-        while start < N {
-            m -= 1;
-            let zeta = -i64::from(ZETAS_MONT[m]);
-            let end = start + len;
-            let mut idx = start;
-            while idx < end {
-                let lhs = w.coeffs[idx] as i32;
-                let rhs = w.coeffs[idx + len] as i32;
-                w.coeffs[idx] = lhs.wrapping_add(rhs) as u32;
-                w.coeffs[idx + len] =
-                    montgomery_reduce(zeta * i64::from(lhs.wrapping_sub(rhs))) as u32;
-                idx += 1;
-            }
-            start += 2 * len;
-        }
-        // Midpoint reduction after 4 layers caps |w[j]| <= 16 * Q (16x headroom under i32::MAX).
-        if len == 8 {
-            for c in &mut w.coeffs {
-                *c = reduce32(*c as i32) as u32;
-            }
-        }
-        len <<= 1;
+    layer::<2, true>(w);
+    layer::<4, true>(w);
+    layer::<8, true>(w);
+    layer::<16, true>(w);
+    // Midpoint reduction after 4 layers caps |w[j]| <= 16 * Q.
+    for c in &mut w.coeffs {
+        *c = reduce32(*c as i32) as u32;
     }
+    layer::<32, true>(w);
+    layer::<64, true>(w);
+    layer::<128, true>(w);
+    layer::<256, true>(w);
 
     let f = i64::from(INV_N_MONT);
     for c in &mut w.coeffs {

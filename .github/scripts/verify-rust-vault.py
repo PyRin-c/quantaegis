@@ -68,6 +68,7 @@ def verify(directory: Path, *, checkout: bool) -> None:
     elif sdk["source"] != REGISTRY or sdk["version"] != PIN_VERSION:
         raise RuntimeError(f"expected quantaegis-sdk {PIN_VERSION} from crates.io")
     print(f"Verified SDK {sdk['version']} at {resolved}", flush=True)
+    del metadata, sdk, node
     subprocess.run(["cargo", "fmt", "--manifest-path", str(manifest), "--", "--check"],
                    cwd=directory, check=True)
     for command in [
@@ -101,11 +102,13 @@ def main() -> None:
     digest = hashlib.sha256(public_lock.replace(b"\r\n", b"\n")).hexdigest()
     stamp = f"# Source: examples/rust-vault-cli/Cargo.lock (SHA-256 {digest})".encode("ascii")
     if not args.refresh_lock:
+        del public_lock
         try:
             checkout_lock = CHECKOUT_LOCK.read_bytes()
         except FileNotFoundError:
             checkout_lock = b""
-        if checkout_lock.splitlines()[:1] != [stamp]:
+        # Only the first line is a stamp. Include one byte to detect extra text.
+        if checkout_lock[:len(stamp) + 1].splitlines()[:1] != [stamp]:
             raise SystemExit(
                 "examples/rust-vault-cli/ci/Cargo.lock is missing or stale. "
                 "From the repository root, run "

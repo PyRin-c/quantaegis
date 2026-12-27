@@ -199,6 +199,24 @@ class TestC11FfiQuickstart(unittest.TestCase):
             )
             self.assertEqual(res_empty.returncode, EXIT_OK, msg=res_empty.stderr)
 
+    def test_flow1_exact_read_boundaries(self) -> None:
+        for n in (256, 257, 4096, PAYLOAD_MAX_BYTES):
+            with self.subTest(n=n), tempfile.TemporaryDirectory() as td:
+                directory = Path(td)
+                payload = directory / "release.bin"
+                # Check the last byte even when it was read by the growth probe.
+                with payload.open("wb") as stream:
+                    stream.seek(n - 1)
+                    stream.write(b"\xff")
+                pk, manifest, sig = sign_manifest_files(
+                    payload_path=payload, product="quantaegis-agent", version="0.2.0",
+                    out_dir=directory,
+                )
+                result = self._run_verify(
+                    pk_path=pk, manifest_path=manifest, sig_path=sig, payload_path=payload,
+                )
+                self.assertEqual(result.returncode, EXIT_OK, msg=result.stderr)
+
     def test_flow1_utf8_non_ascii_product_version_and_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

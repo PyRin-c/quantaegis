@@ -54,15 +54,11 @@ impl Poly {
     ///
     /// Note: `t1[i]` is in `[0, 1023]`, so `t1[i] * 2^13 <= 1023 * 8192 = 8_380_416 = q - 1 < q`.
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn shift_left_d_assign(&mut self) {
+        const { assert!((0x3ff_u32 << D) < Q) }
         for c in &mut self.coeffs {
-            let shifted = u64::from(*c) << D;
-            *c = if shifted < u64::from(Q) {
-                shifted as u32
-            } else {
-                reduce_u64_accum(shifted)
-            };
+            debug_assert!(*c <= 0x3ff);
+            *c <<= D;
         }
     }
 

@@ -49,9 +49,8 @@ impl AptSourceKind {
 pub struct RepetitionCountTest {
     cutoff: u32,
     last_sample: u64,
-    run_count: u32,
-    initialized: bool,
-    failed: bool,
+    // Equals cutoff before the first sample. Zero permanently latches failure.
+    remaining: u32,
 }
 
 impl RepetitionCountTest {
@@ -64,9 +63,7 @@ impl RepetitionCountTest {
         Ok(Self {
             cutoff,
             last_sample: 0,
-            run_count: 0,
-            initialized: false,
-            failed: false,
+            remaining: cutoff,
         })
     }
 
@@ -74,24 +71,16 @@ impl RepetitionCountTest {
     ///
     /// Once failed, the test remains latched in the failure state.
     pub fn observe(&mut self, sample: u64) -> Result<()> {
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::EntropyHealthCheckFailed);
         }
-        if !self.initialized {
+        if sample != self.last_sample {
             self.last_sample = sample;
-            self.run_count = 1;
-            self.initialized = true;
-            return Ok(());
+            self.remaining = self.cutoff;
         }
-        if sample == self.last_sample {
-            self.run_count = self.run_count.saturating_add(1);
-            if self.run_count >= self.cutoff {
-                self.failed = true;
-                return Err(Error::EntropyHealthCheckFailed);
-            }
-        } else {
-            self.last_sample = sample;
-            self.run_count = 1;
+        self.remaining -= 1;
+        if self.is_failed() {
+            return Err(Error::EntropyHealthCheckFailed);
         }
         Ok(())
     }
@@ -99,16 +88,17 @@ impl RepetitionCountTest {
     /// Returns `true` if the RCT has latched a health-check failure.
     #[inline]
     pub const fn is_failed(&self) -> bool {
-        self.failed
+        self.remaining == 0
     }
 }
 
 impl Zeroize for RepetitionCountTest {
     #[inline]
     fn zeroize(&mut self) {
-        self.last_sample = 0;
-        self.run_count = 0;
-        self.initialized = false;
+        core::slice::from_mut(&mut self.last_sample).zeroize();
+        if !self.is_failed() {
+            self.remaining = self.cutoff;
+        }
     }
 }
 
@@ -128,9 +118,9 @@ pub struct AdaptiveProportionTest {
     window_size: usize,
     cutoff: u32,
     reference_sample: u64,
-    matches_in_window: u32,
+    // A zero balance records a permanent failure, even across zeroization.
+    remaining_matches: u32,
     samples_in_window: usize,
-    failed: bool,
 }
 
 impl AdaptiveProportionTest {
@@ -147,9 +137,8 @@ impl AdaptiveProportionTest {
             window_size,
             cutoff,
             reference_sample: 0,
-            matches_in_window: 0,
+            remaining_matches: cutoff,
             samples_in_window: 0,
-            failed: false,
         })
     }
 
@@ -162,20 +151,19 @@ impl AdaptiveProportionTest {
     ///
     /// Once failed, the test remains latched in the failure state.
     pub fn observe(&mut self, sample: u64) -> Result<()> {
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::EntropyHealthCheckFailed);
         }
         if self.samples_in_window == 0 {
             self.reference_sample = sample;
-            self.matches_in_window = 1;
+            self.remaining_matches = self.cutoff - 1;
             self.samples_in_window = 1;
             return Ok(());
         }
 
         if sample == self.reference_sample {
-            self.matches_in_window = self.matches_in_window.saturating_add(1);
-            if self.matches_in_window >= self.cutoff {
-                self.failed = true;
+            self.remaining_matches -= 1;
+            if self.is_failed() {
                 return Err(Error::EntropyHealthCheckFailed);
             }
         }
@@ -183,7 +171,7 @@ impl AdaptiveProportionTest {
         self.samples_in_window += 1;
         if self.samples_in_window >= self.window_size {
             self.samples_in_window = 0;
-            self.matches_in_window = 0;
+            self.remaining_matches = self.cutoff;
             self.reference_sample = 0;
         }
         Ok(())
@@ -192,15 +180,17 @@ impl AdaptiveProportionTest {
     /// Returns `true` if the APT has latched a health-check failure.
     #[inline]
     pub const fn is_failed(&self) -> bool {
-        self.failed
+        self.remaining_matches == 0
     }
 }
 
 impl Zeroize for AdaptiveProportionTest {
     #[inline]
     fn zeroize(&mut self) {
-        self.reference_sample = 0;
-        self.matches_in_window = 0;
+        core::slice::from_mut(&mut self.reference_sample).zeroize();
+        if !self.is_failed() {
+            self.remaining_matches = self.cutoff;
+        }
         self.samples_in_window = 0;
     }
 }
@@ -222,7 +212,6 @@ pub struct RawNoiseHealthMonitor {
     rct: RepetitionCountTest,
     apt: AdaptiveProportionTest,
     startup_passed: usize,
-    failed: bool,
 }
 
 impl RawNoiseHealthMonitor {
@@ -235,7 +224,6 @@ impl RawNoiseHealthMonitor {
             rct,
             apt,
             startup_passed: 0,
-            failed: false,
         })
     }
 
@@ -246,46 +234,46 @@ impl RawNoiseHealthMonitor {
     /// - `Ok(true)` once startup has completed and continuous health holds,
     /// - `Err(Error::EntropyHealthCheckFailed)` on any RCT/APT failure (latched permanently).
     pub fn observe(&mut self, sample: u64) -> Result<bool> {
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::EntropyHealthCheckFailed);
         }
-        if self.rct.observe(sample).is_err() || self.apt.observe(sample).is_err() {
-            self.failed = true;
-            return Err(Error::EntropyHealthCheckFailed);
+        self.rct.observe(sample)?;
+        self.apt.observe(sample)?;
+        if self.startup_passed == STARTUP_SAMPLE_COUNT {
+            return Ok(true);
         }
-        if self.startup_passed < STARTUP_SAMPLE_COUNT {
-            self.startup_passed += 1;
-        }
-        Ok(self.is_ready())
+        self.startup_passed += 1;
+        Ok(self.startup_passed == STARTUP_SAMPLE_COUNT)
     }
 
     /// Runs an SP 800-90B Section 4.2 on-demand health test over at least `1,024` consecutive raw
     /// samples; any failure permanently latches this monitor.
     pub fn run_on_demand_test(&mut self, samples: &[u64]) -> Result<()> {
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::EntropyHealthCheckFailed);
         }
         if samples.len() < STARTUP_SAMPLE_COUNT {
             return Err(Error::DrbgInvalidRequest);
         }
         for &sample in samples {
-            if self.observe(sample).is_err() {
-                return Err(Error::EntropyHealthCheckFailed);
-            }
+            self.rct.observe(sample)?;
+            self.apt.observe(sample)?;
         }
+        // At least one full startup interval passed. A failure above stays latched.
+        self.startup_passed = STARTUP_SAMPLE_COUNT;
         Ok(())
     }
 
     /// Returns `true` iff the 1,024-sample startup test has completed and no failure has latched.
     #[inline]
     pub const fn is_ready(&self) -> bool {
-        !self.failed && self.startup_passed >= STARTUP_SAMPLE_COUNT
+        !self.is_failed() && self.startup_passed >= STARTUP_SAMPLE_COUNT
     }
 
     /// Returns `true` iff a permanent health-check failure has latched.
     #[inline]
     pub const fn is_failed(&self) -> bool {
-        self.failed
+        self.rct.is_failed() || self.apt.is_failed()
     }
 }
 
@@ -331,12 +319,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_binary_sequences_match_direct_counts() {
+        for bits in 0..1024u64 {
+            let samples: [u64; 10] = core::array::from_fn(|i| (bits >> i) & 1);
+            for cutoff in 2..=4 {
+                let mut rct = RepetitionCountTest::new(cutoff).expect("valid cutoff");
+                let mut failed = false;
+                for (i, &x) in samples.iter().enumerate() {
+                    let run = samples[..=i].iter().rev().take_while(|&&y| x == y).count();
+                    failed |= run >= cutoff as usize;
+                    assert_eq!(rct.observe(x).is_err(), failed);
+                    assert_eq!(rct.is_failed(), failed);
+                }
+                for window in cutoff as usize..=5 {
+                    let mut apt = AdaptiveProportionTest::new(window, cutoff).expect("valid APT");
+                    let mut failed = false;
+                    for block in samples.chunks(window) {
+                        for (i, &x) in block.iter().enumerate() {
+                            let matches = block[..=i].iter().filter(|&&y| y == block[0]).count();
+                            failed |= matches >= cutoff as usize;
+                            assert_eq!(apt.observe(x).is_err(), failed);
+                            assert_eq!(apt.is_failed(), failed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn health_reset_clears_partial_counts_and_preserves_failure() {
+        let mut m = RawNoiseHealthMonitor::new(2, AptSourceKind::Binary, 2).expect("valid");
+        assert_eq!(m.observe(0), Ok(false));
+        m.zeroize();
+        assert_eq!(m.observe(0), Ok(false));
+        assert_eq!(m.observe(1), Ok(false));
+        assert_eq!(m.observe(0), Err(Error::EntropyHealthCheckFailed));
+        assert!(!m.rct.is_failed());
+        m.zeroize();
+        assert!(m.is_failed());
+        assert!(!m.is_ready());
+        assert_eq!(
+            m.run_on_demand_test(&[]),
+            Err(Error::EntropyHealthCheckFailed)
+        );
+        assert_eq!(m.observe(1), Err(Error::EntropyHealthCheckFailed));
+        assert_eq!(m.rct.last_sample, 0);
+
+        let mut rct = RepetitionCountTest::new(u32::MAX).expect("valid");
+        let mut apt = AdaptiveProportionTest::new(usize::MAX, u32::MAX).expect("valid");
+        for x in [0, 0, u64::MAX, u64::MAX] {
+            assert_eq!(rct.observe(x), Ok(()));
+            assert_eq!(apt.observe(x), Ok(()));
+        }
+    }
+
+    #[test]
     fn rct_triggers_at_exact_cutoff_and_latches() {
         let mut rct = RepetitionCountTest::new(4).expect("valid cutoff");
         assert_eq!(rct.observe(7), Ok(()));
         assert_eq!(rct.observe(7), Ok(()));
         assert_eq!(rct.observe(7), Ok(()));
         assert_eq!(rct.observe(7), Err(Error::EntropyHealthCheckFailed));
+        rct.zeroize();
+        assert_eq!(rct.last_sample, 0);
         assert!(rct.is_failed());
         assert_eq!(rct.observe(8), Err(Error::EntropyHealthCheckFailed));
     }
@@ -349,6 +395,8 @@ mod tests {
         assert_eq!(apt.observe(9), Ok(()));
         assert_eq!(apt.observe(1), Ok(()));
         assert_eq!(apt.observe(9), Err(Error::EntropyHealthCheckFailed));
+        apt.zeroize();
+        assert_eq!(apt.reference_sample, 0);
         assert!(apt.is_failed());
         assert_eq!(apt.observe(2), Err(Error::EntropyHealthCheckFailed));
 

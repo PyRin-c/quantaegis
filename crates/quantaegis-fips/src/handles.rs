@@ -16,6 +16,7 @@
 //! - Destroying a handle or zeroizing the entire table explicitly zeroizes the underlying key
 //!   material and increments the slot generation so previously issued handles can never match again.
 
+use crate::KemKeyUsage;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
@@ -236,9 +237,9 @@ impl KeyHandle {
 /// Heap-boxed secret key material stored inside a [`HandleTable`] slot.
 pub(crate) enum StoredKey {
     HmacSha256(Box<SecretBytes<32>>),
-    MlKem512(Box<ml_kem_512::DecapsulationKey>),
-    MlKem768(Box<ml_kem_768::DecapsulationKey>),
-    MlKem1024(Box<ml_kem_1024::DecapsulationKey>),
+    MlKem512(Box<ml_kem_512::DecapsulationKey>, KemKeyUsage),
+    MlKem768(Box<ml_kem_768::DecapsulationKey>, KemKeyUsage),
+    MlKem1024(Box<ml_kem_1024::DecapsulationKey>, KemKeyUsage),
     MlDsa44(Box<ml_dsa_44::SigningKey>),
     MlDsa65(Box<ml_dsa_65::SigningKey>),
     MlDsa87(Box<ml_dsa_87::SigningKey>),
@@ -256,9 +257,9 @@ impl StoredKey {
     pub(crate) const fn algorithm(&self) -> KeyAlgorithm {
         match self {
             Self::HmacSha256(_) => KeyAlgorithm::HmacSha256,
-            Self::MlKem512(_) => KeyAlgorithm::MlKem512,
-            Self::MlKem768(_) => KeyAlgorithm::MlKem768,
-            Self::MlKem1024(_) => KeyAlgorithm::MlKem1024,
+            Self::MlKem512(..) => KeyAlgorithm::MlKem512,
+            Self::MlKem768(..) => KeyAlgorithm::MlKem768,
+            Self::MlKem1024(..) => KeyAlgorithm::MlKem1024,
             Self::MlDsa44(_) => KeyAlgorithm::MlDsa44,
             Self::MlDsa65(_) => KeyAlgorithm::MlDsa65,
             Self::MlDsa87(_) => KeyAlgorithm::MlDsa87,
@@ -271,23 +272,21 @@ impl StoredKey {
         }
     }
 
-    /// Returns `true` iff `usage` is a valid operational usage for this stored key variant.
+    /// The exact usage is fixed by the key variant and, for ML-KEM, its lifecycle.
     #[inline]
-    pub(crate) const fn allows_usage(&self, usage: KeyUsage) -> bool {
+    const fn usage(&self) -> KeyUsage {
         match self {
-            Self::HmacSha256(_) => matches!(usage, KeyUsage::HmacSha256),
-            Self::MlKem512(_) | Self::MlKem768(_) | Self::MlKem1024(_) => {
-                matches!(usage, KeyUsage::MlKemStatic | KeyUsage::MlKemEphemeral)
+            Self::HmacSha256(_) => KeyUsage::HmacSha256,
+            Self::MlKem512(_, usage) | Self::MlKem768(_, usage) | Self::MlKem1024(_, usage) => {
+                usage.to_key_usage()
             }
-            Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => {
-                matches!(usage, KeyUsage::MlDsaSigning)
-            }
+            Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => KeyUsage::MlDsaSigning,
             Self::SlhDsaShake128s(_)
             | Self::SlhDsaShake128f(_)
             | Self::SlhDsaShake192s(_)
             | Self::SlhDsaShake192f(_)
             | Self::SlhDsaShake256s(_)
-            | Self::SlhDsaShake256f(_) => matches!(usage, KeyUsage::SlhDsaSigning),
+            | Self::SlhDsaShake256f(_) => KeyUsage::SlhDsaSigning,
         }
     }
 }
@@ -296,9 +295,9 @@ impl Zeroize for StoredKey {
     fn zeroize(&mut self) {
         match self {
             Self::HmacSha256(k) => k.zeroize(),
-            Self::MlKem512(k) => k.zeroize(),
-            Self::MlKem768(k) => k.zeroize(),
-            Self::MlKem1024(k) => k.zeroize(),
+            Self::MlKem512(k, _) => k.zeroize(),
+            Self::MlKem768(k, _) => k.zeroize(),
+            Self::MlKem1024(k, _) => k.zeroize(),
             Self::MlDsa44(k) => k.zeroize(),
             Self::MlDsa65(k) => k.zeroize(),
             Self::MlDsa87(k) => k.zeroize(),
@@ -318,16 +317,10 @@ impl Drop for StoredKey {
     }
 }
 
-struct SlotEntry {
-    algorithm: KeyAlgorithm,
-    usage: KeyUsage,
-    key: StoredKey,
-}
-
 struct Slot {
     /// Generation counter (`0` = never used; retired permanently if it reaches `u64::MAX`).
     generation: u64,
-    entry: Option<SlotEntry>,
+    entry: Option<StoredKey>,
 }
 
 /// Fixed-capacity, instance-bound, generation-checked table of module-owned SSP keys.
@@ -335,6 +328,8 @@ pub(crate) struct HandleTable {
     table_id: u32,
     slots: Vec<Slot>,
     active: usize,
+    /// Lowest empty non-retired slot, or `slots.len()` when no slot is available.
+    first_free: usize,
 }
 
 impl HandleTable {
@@ -368,6 +363,7 @@ impl HandleTable {
             table_id,
             slots,
             active: 0,
+            first_free: 0,
         })
     }
 
@@ -380,9 +376,7 @@ impl HandleTable {
     /// Returns `true` iff at least one non-retired free slot is available for insertion.
     #[inline]
     pub(crate) fn has_free_slot(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.entry.is_none() && slot.generation < u64::MAX)
+        self.first_free < self.slots.len()
     }
 
     /// Inserts `key` with validated `usage` into a free non-retired slot and returns a fresh
@@ -391,37 +385,35 @@ impl HandleTable {
     /// Algorithm identity is derived directly from `key`. If `usage` is incompatible with `key` or
     /// the table is full, `key` is immediately zeroized and dropped.
     pub(crate) fn insert(&mut self, usage: KeyUsage, mut key: StoredKey) -> Result<KeyHandle> {
-        if !key.allows_usage(usage) {
+        let idx = self.first_free;
+        if key.usage() != usage || !self.has_free_slot() {
             key.zeroize();
             return Err(Error::PolicyViolation);
         }
-        let algorithm = key.algorithm();
-
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.entry.is_none() && slot.generation < u64::MAX {
-                let next_gen = slot.generation + 1;
-                let Ok(slot_u32) = u32::try_from(idx) else {
-                    key.zeroize();
-                    return Err(Error::PolicyViolation);
-                };
-                slot.generation = next_gen;
-                slot.entry = Some(SlotEntry {
-                    algorithm,
-                    usage,
-                    key,
-                });
-                self.active += 1;
-                return Ok(KeyHandle {
-                    table_id: self.table_id,
-                    slot: slot_u32,
-                    generation: next_gen,
-                    algorithm,
-                    usage,
-                });
-            }
+        let slot = &mut self.slots[idx];
+        if slot.entry.is_some() || slot.generation == u64::MAX {
+            key.zeroize();
+            return Err(Error::PolicyViolation);
         }
-        key.zeroize();
-        Err(Error::PolicyViolation)
+        let handle = KeyHandle {
+            table_id: self.table_id,
+            slot: u32::try_from(idx).map_err(|_| Error::PolicyViolation)?,
+            generation: slot.generation + 1,
+            algorithm: key.algorithm(),
+            usage,
+        };
+        slot.generation = handle.generation;
+        slot.entry = Some(key);
+        self.active += 1;
+        self.first_free = if self.active == self.slots.len() {
+            self.slots.len()
+        } else {
+            self.slots[idx + 1..]
+                .iter()
+                .position(|s| s.entry.is_none() && s.generation < u64::MAX)
+                .map_or(self.slots.len(), |offset| idx + 1 + offset)
+        };
+        Ok(handle)
     }
 
     /// Borrows the [`StoredKey`] referenced by `handle` after verifying table identity, slot
@@ -446,10 +438,10 @@ impl HandleTable {
             return Err(Error::PolicyViolation);
         }
         let entry = slot.entry.as_ref().ok_or(Error::PolicyViolation)?;
-        if entry.algorithm != expected_alg || entry.usage != expected_usage {
+        if entry.algorithm() != expected_alg || entry.usage() != expected_usage {
             return Err(Error::PolicyViolation);
         }
-        Ok(&entry.key)
+        Ok(entry)
     }
 
     /// Consumes a single-use ephemeral ML-KEM key inside a scoped closure `f`, unconditionally
@@ -464,74 +456,52 @@ impl HandleTable {
     where
         F: FnOnce(&StoredKey) -> Result<R>,
     {
-        if !expected_alg.is_ml_kem()
-            || handle.table_id != self.table_id
-            || handle.algorithm != expected_alg
-            || handle.usage != KeyUsage::MlKemEphemeral
-        {
+        if !expected_alg.is_ml_kem() {
             return Err(Error::PolicyViolation);
         }
-        let slot = self
-            .slots
-            .get_mut(handle.slot_index())
-            .ok_or(Error::PolicyViolation)?;
-        if slot.generation != handle.generation() {
-            return Err(Error::PolicyViolation);
-        }
-        let matches = slot
-            .entry
-            .as_ref()
-            .is_some_and(|e| e.algorithm == expected_alg && e.usage == KeyUsage::MlKemEphemeral);
-        if !matches {
-            return Err(Error::PolicyViolation);
-        }
-        let mut entry = slot.entry.take().ok_or(Error::PolicyViolation)?;
-        slot.generation = slot.generation.saturating_add(1);
-        self.active = self.active.saturating_sub(1);
-
-        // `entry.key` implements `Drop` -> `zeroize()`, guaranteeing cleanup even on panic unwind.
-        let res = f(&entry.key);
-        entry.key.zeroize();
+        let mut entry = self.take(handle, expected_alg, KeyUsage::MlKemEphemeral)?;
+        // StoredKey also zeroizes on Drop if the callback unwinds.
+        let res = f(&entry);
+        entry.zeroize();
         res
     }
 
     /// Destroys and zeroizes the single key referenced by `handle` and advances its slot generation.
     pub(crate) fn destroy(&mut self, handle: KeyHandle) -> Result<()> {
-        if handle.table_id != self.table_id {
-            return Err(Error::PolicyViolation);
+        self.take(handle, handle.algorithm, handle.usage)?.zeroize();
+        Ok(())
+    }
+
+    fn take(
+        &mut self,
+        handle: KeyHandle,
+        algorithm: KeyAlgorithm,
+        usage: KeyUsage,
+    ) -> Result<StoredKey> {
+        self.get(handle, algorithm, usage)?;
+        let idx = handle.slot_index();
+        let slot = &mut self.slots[idx];
+        let entry = slot.entry.take().ok_or(Error::PolicyViolation)?;
+        slot.generation = slot.generation.saturating_add(1);
+        if slot.generation < u64::MAX {
+            self.first_free = self.first_free.min(idx);
         }
-        let slot = self
-            .slots
-            .get_mut(handle.slot_index())
-            .ok_or(Error::PolicyViolation)?;
-        if slot.generation != handle.generation() {
-            return Err(Error::PolicyViolation);
-        }
-        let matches = slot
-            .entry
-            .as_ref()
-            .is_some_and(|e| e.algorithm == handle.algorithm && e.usage == handle.usage);
-        if !matches {
-            return Err(Error::PolicyViolation);
-        }
-        if let Some(mut entry) = slot.entry.take() {
-            entry.key.zeroize();
-            slot.generation = slot.generation.saturating_add(1);
-            self.active = self.active.saturating_sub(1);
-            Ok(())
-        } else {
-            Err(Error::PolicyViolation)
-        }
+        self.active = self.active.saturating_sub(1);
+        Ok(entry)
     }
 
     /// Zeroizes every stored key in the table and advances all occupied slot generations so no
     /// previously issued handle remains valid.
     #[inline(never)]
     pub(crate) fn zeroize_all(&mut self) {
-        for slot in &mut self.slots {
+        self.first_free = self.slots.len();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(mut entry) = slot.entry.take() {
-                entry.key.zeroize();
+                entry.zeroize();
                 slot.generation = slot.generation.saturating_add(1);
+            }
+            if slot.generation < u64::MAX {
+                self.first_free = self.first_free.min(idx);
             }
         }
         self.active = 0;
@@ -555,6 +525,10 @@ impl Drop for HandleTable {
 pub(crate) struct ZeroizingVec(Vec<u8>);
 
 impl ZeroizingVec {
+    pub(crate) fn from_vec(buf: Vec<u8>) -> Self {
+        Self(buf)
+    }
+
     /// Fallibly allocates a zero-initialized heap buffer of `len` bytes.
     pub(crate) fn try_zeroed(len: usize) -> Result<Self> {
         let mut buf = Vec::new();
@@ -599,5 +573,74 @@ impl Zeroize for ZeroizingVec {
 impl Drop for ZeroizingVec {
     fn drop(&mut self) {
         self.0.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(table: &mut HandleTable) -> Result<KeyHandle> {
+        table.insert(
+            KeyUsage::HmacSha256,
+            StoredKey::HmacSha256(Box::new(SecretBytes::new([7; 32]))),
+        )
+    }
+
+    #[test]
+    fn first_free_tracks_holes_and_rejects_forged_or_stale_handles() -> Result<()> {
+        let mut table = HandleTable::try_with_capacity(4)?;
+        let first = issue(&mut table)?;
+        let second = issue(&mut table)?;
+        let third = issue(&mut table)?;
+        let fourth = issue(&mut table)?;
+        assert!(!table.has_free_slot());
+        assert_eq!(issue(&mut table), Err(Error::PolicyViolation));
+        for forged in [
+            KeyHandle {
+                usage: KeyUsage::MlKemEphemeral,
+                ..first
+            },
+            KeyHandle {
+                algorithm: KeyAlgorithm::MlKem768,
+                ..first
+            },
+            KeyHandle {
+                slot: u32::MAX,
+                ..first
+            },
+        ] {
+            assert_eq!(table.destroy(forged), Err(Error::PolicyViolation));
+            assert!(!table.has_free_slot());
+        }
+        table.destroy(fourth)?;
+        table.destroy(second)?;
+        assert_eq!(issue(&mut table)?.slot, second.slot);
+        assert_eq!(table.destroy(second), Err(Error::PolicyViolation));
+        assert_eq!(issue(&mut table)?.slot, fourth.slot);
+        table.zeroize_all();
+        assert_eq!(table.active_count(), 0);
+        assert_eq!(issue(&mut table)?.slot, first.slot);
+        assert_eq!(table.destroy(first), Err(Error::PolicyViolation));
+        assert_eq!(table.destroy(third), Err(Error::PolicyViolation));
+        Ok(())
+    }
+
+    #[test]
+    fn generation_exhaustion_survives_destroy_and_reset() -> Result<()> {
+        let mut table = HandleTable::try_with_capacity(2)?;
+        table.slots[0].generation = u64::MAX - 1;
+        table.slots[1].generation = u64::MAX - 2;
+        let last = issue(&mut table)?;
+        assert_eq!(last.generation, u64::MAX);
+        table.destroy(last)?;
+        table.zeroize_all();
+        assert_eq!(issue(&mut table)?.slot, 1);
+        assert!(!table.has_free_slot());
+        table.zeroize_all();
+        assert!(!table.has_free_slot());
+        assert_eq!(issue(&mut table), Err(Error::PolicyViolation));
+        assert_eq!(table.active_count(), 0);
+        Ok(())
     }
 }

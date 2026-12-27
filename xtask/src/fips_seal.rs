@@ -1567,14 +1567,11 @@ pub fn verify_exports_and_needed(info: &ElfInspection) -> Result<(), String> {
         }
     }
 
-    let expected: BTreeSet<String> = ALLOWED_FIPS_EXPORTS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    let actual: BTreeSet<String> = info.exported_symbols.keys().cloned().collect();
+    let expected: BTreeSet<&str> = ALLOWED_FIPS_EXPORTS.iter().copied().collect();
+    let actual: BTreeSet<&str> = info.exported_symbols.keys().map(String::as_str).collect();
     if actual != expected {
-        let unexpected: Vec<&str> = actual.difference(&expected).map(String::as_str).collect();
-        let missing: Vec<&str> = expected.difference(&actual).map(String::as_str).collect();
+        let unexpected: Vec<&str> = actual.difference(&expected).copied().collect();
+        let missing: Vec<&str> = expected.difference(&actual).copied().collect();
         return Err(format!(
             "ELF .dynsym export allowlist mismatch (expected {} symbols, found {}): unexpected={unexpected:?}, missing={missing:?}",
             expected.len(),
@@ -1699,7 +1696,7 @@ pub fn seal_file(
         return verify_elf_bytes(&data, require_production);
     }
 
-    let _sealed_info = seal_elf_bytes(&mut data, require_production)?;
+    seal_elf_bytes(&mut data, require_production)?;
     let dest = out_path.unwrap_or(input_path);
     let parent = dest
         .parent()
@@ -1733,11 +1730,12 @@ pub fn seal_file(
         staging_file
             .seek(SeekFrom::Start(0))
             .map_err(|e| format!("failed to rewind staging file: {e}"))?;
-        let mut staged_bytes = Vec::with_capacity(data.len());
+        // Reuse only the allocation. Verification must see exactly the bytes read back.
+        data.clear();
         staging_file
-            .read_to_end(&mut staged_bytes)
+            .read_to_end(&mut data)
             .map_err(|e| format!("failed to re-read staging file handle: {e}"))?;
-        let verified = verify_elf_bytes(&staged_bytes, require_production)?;
+        let verified = verify_elf_bytes(&data, require_production)?;
         drop(staging_file);
 
         fs::rename(&staging_path, dest).map_err(|e| {
@@ -2426,6 +2424,25 @@ mod tests {
     }
 
     #[test]
+    fn seal_file_round_trip_matches_in_memory_output() -> Result<(), String> {
+        let mut expected = build_synthetic_elf(&SyntheticElfOptions::default());
+        let (path, mut file) = create_exclusive_staging_file(&std::env::temp_dir(), "test.so")?;
+        let result = (|| -> Result<(), String> {
+            file.write_all(&expected).map_err(|e| e.to_string())?;
+            drop(file);
+            seal_elf_bytes(&mut expected, true)?;
+            seal_file(&path, None, false, true)?;
+            seal_file(&path, None, true, true)?;
+            if fs::read(&path).map_err(|e| e.to_string())? != expected {
+                return Err(String::from("staged bytes differ from in-memory output"));
+            }
+            Ok(())
+        })();
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        result
+    }
+
+    #[test]
     fn seal_verify_and_tamper_detection_work_end_to_end() {
         let mut elf = build_synthetic_elf(&SyntheticElfOptions::default());
 
@@ -2439,21 +2456,16 @@ mod tests {
         assert_eq!(info.blob_file_len, elf.len() as u64);
         assert!(verify_exports_and_needed(&info).is_ok());
 
-        // Flip 1 byte in `.text` -> verification MUST fail.
-        let mut tampered = elf.clone();
-        tampered[0x1_0000] ^= 0x01;
-        assert!(verify_elf_bytes(&tampered, true).is_err());
-
-        // Flip 1 byte in trailing section header -> verification MUST fail.
-        let mut tampered_tail = elf.clone();
-        let last = tampered_tail.len() - 1;
-        tampered_tail[last] ^= 0x80;
-        assert!(verify_elf_bytes(&tampered_tail, true).is_err());
+        // Restore the sealed bytes after each independent change to .text or the last header.
+        for (pos, mask) in [(0x1_0000, 0x01), (elf.len() - 1, 0x80)] {
+            elf[pos] ^= mask;
+            assert!(verify_elf_bytes(&elf, true).is_err(), "offset {pos}");
+            elf[pos] ^= mask;
+        }
 
         // Appending 1 trailing byte -> verification MUST fail (file_len + HMAC mismatch).
-        let mut extended = elf;
-        extended.push(0x00);
-        assert!(verify_elf_bytes(&extended, true).is_err());
+        elf.push(0x00);
+        assert!(verify_elf_bytes(&elf, true).is_err());
     }
 
     #[test]

@@ -26,7 +26,7 @@
 // zero-copy caller-owned buffers.
 #![allow(clippy::large_stack_arrays)]
 
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 mod address;
@@ -158,11 +158,9 @@ macro_rules! define_slh_dsa_variant {
                             actual: bytes.len(),
                         });
                     }
-                    let mut arr = [0u8; SK_LEN];
-                    arr.copy_from_slice(bytes);
-                    let secret = SecretBytes::new(arr);
-                    arr.zeroize();
-                    Ok(Self { bytes: secret })
+                    let mut key = Self::zeroed();
+                    key.bytes.expose_secret_mut().copy_from_slice(bytes);
+                    Ok(key)
                 }
 
                 /// Exposes the raw `4n`-byte signing key (handle with extreme care!).
@@ -198,19 +196,7 @@ macro_rules! define_slh_dsa_variant {
                     crate::slhdsa::check_ctx(ctx)?;
                     let mut opt_rand = SecretBytes::new([0u8; N]);
                     rng.try_fill_bytes(opt_rand.expose_secret_mut())?;
-                    crate::slhdsa::sign_into::<
-                        { P::N },
-                        { P::H },
-                        { P::D },
-                        { P::HP },
-                        { P::A },
-                        { P::K },
-                        { P::M },
-                        { P::WOTS_LEN },
-                        SK_LEN,
-                        SIG_LEN,
-                    >(
-                        self.bytes.expose_secret(),
+                    self.sign_prepared_into(
                         Some(ctx),
                         msg,
                         Some(opt_rand.expose_secret()),
@@ -226,9 +212,10 @@ macro_rules! define_slh_dsa_variant {
                     ctx: &[u8],
                     rng: &mut R,
                 ) -> Result<Signature> {
-                    let mut sig = [0u8; SIG_LEN];
-                    self.sign_into(msg, ctx, rng, &mut sig)?;
-                    Ok(Signature { bytes: sig })
+                    crate::slhdsa::check_ctx(ctx)?;
+                    let mut opt_rand = SecretBytes::new([0u8; N]);
+                    rng.try_fill_bytes(opt_rand.expose_secret_mut())?;
+                    Ok(self.sign_prepared(Some(ctx), msg, Some(opt_rand.expose_secret())))
                 }
 
                 /// Signs `msg` with context `ctx` directly into `sig_out` in deterministic mode (`opt_rand = PK.seed`).
@@ -239,6 +226,39 @@ macro_rules! define_slh_dsa_variant {
                     sig_out: &mut [u8; SIG_LEN],
                 ) -> Result<()> {
                     crate::slhdsa::check_ctx(ctx)?;
+                    self.sign_prepared_into(Some(ctx), msg, None, sig_out);
+                    Ok(())
+                }
+
+                /// Signs `msg` with context `ctx` in deterministic mode (`opt_rand = PK.seed`).
+                pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Signature> {
+                    crate::slhdsa::check_ctx(ctx)?;
+                    Ok(self.sign_prepared(Some(ctx), msg, None))
+                }
+
+                // Initialize the large owned signature only after all fallible checks.
+                #[inline]
+                fn sign_prepared(
+                    &self,
+                    ctx: Option<&[u8]>,
+                    msg: &[u8],
+                    opt_rand: Option<&[u8; N]>,
+                ) -> Signature {
+                    let mut sig = Signature {
+                        bytes: [0; SIG_LEN],
+                    };
+                    self.sign_prepared_into(ctx, msg, opt_rand, &mut sig.bytes);
+                    sig
+                }
+
+                #[inline]
+                fn sign_prepared_into(
+                    &self,
+                    ctx: Option<&[u8]>,
+                    msg: &[u8],
+                    opt_rand: Option<&[u8; N]>,
+                    sig_out: &mut [u8; SIG_LEN],
+                ) {
                     crate::slhdsa::sign_into::<
                         { P::N },
                         { P::H },
@@ -250,15 +270,7 @@ macro_rules! define_slh_dsa_variant {
                         { P::WOTS_LEN },
                         SK_LEN,
                         SIG_LEN,
-                    >(self.bytes.expose_secret(), Some(ctx), msg, None, sig_out);
-                    Ok(())
-                }
-
-                /// Signs `msg` with context `ctx` in deterministic mode (`opt_rand = PK.seed`).
-                pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Signature> {
-                    let mut sig = [0u8; SIG_LEN];
-                    self.sign_deterministic_into(msg, ctx, &mut sig)?;
-                    Ok(Signature { bytes: sig })
+                    >(self.bytes.expose_secret(), ctx, msg, opt_rand, sig_out);
                 }
             }
 
@@ -370,20 +382,7 @@ macro_rules! define_slh_dsa_variant {
                     msg_prime: &[u8],
                     opt_rand: Option<&[u8; N]>,
                 ) -> Signature {
-                    let mut sig = [0u8; SIG_LEN];
-                    crate::slhdsa::sign_into::<
-                        { P::N },
-                        { P::H },
-                        { P::D },
-                        { P::HP },
-                        { P::A },
-                        { P::K },
-                        { P::M },
-                        { P::WOTS_LEN },
-                        SK_LEN,
-                        SIG_LEN,
-                    >(sk.expose_bytes(), None, msg_prime, opt_rand, &mut sig);
-                    Signature { bytes: sig }
+                    sk.sign_prepared(None, msg_prime, opt_rand)
                 }
 
                 /// FIPS 205 Algorithm 20: `slh_verify_internal(M', SIG, PK)`.
@@ -556,6 +555,65 @@ mod rng_failure_tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn largest_sign_into_preserves_output_on_input_and_rng_errors() {
+        use slh_dsa_shake_256f::{SIG_LEN, SigningKey};
+        let sk = SigningKey::zeroed();
+        let mut rng = FailAfterNCalls {
+            succeed_calls: 0,
+            calls: 0,
+        };
+        let mut storage = std::vec![0x7b; SIG_LEN];
+        let sig = storage
+            .first_chunk_mut::<SIG_LEN>()
+            .expect("signature buffer");
+        let long = [0; MAX_CTX_LEN + 1];
+        let invalid = Err(Error::ContextTooLong {
+            max: MAX_CTX_LEN,
+            actual: long.len(),
+        });
+        assert_eq!(sk.sign_into(b"msg", &long, &mut rng, sig), invalid);
+        assert_eq!(sk.sign_deterministic_into(b"msg", &long, sig), invalid);
+        assert_eq!(rng.calls, 0);
+        assert_eq!(
+            sk.sign_into(b"msg", &[], &mut rng, sig),
+            Err(Error::RngFailure)
+        );
+        assert_eq!(rng.calls, 1);
+        assert!(sig.iter().all(|&b| b == 0x7b));
+    }
+
+    #[test]
+    fn owned_signatures_validate_context_before_rng() {
+        let sk = slh_dsa_shake_256f::SigningKey::zeroed();
+        let long = [0; MAX_CTX_LEN + 1];
+        let invalid = Error::ContextTooLong {
+            max: MAX_CTX_LEN,
+            actual: long.len(),
+        };
+        let mut rng = FailAfterNCalls {
+            succeed_calls: 0,
+            calls: 0,
+        };
+        assert_eq!(sk.sign_deterministic(b"msg", &long).err(), Some(invalid));
+        assert_eq!(
+            SlhDsaShake256f::sign_deterministic(&sk, b"msg", &long).err(),
+            Some(invalid)
+        );
+        assert_eq!(sk.sign(b"msg", &long, &mut rng).err(), Some(invalid));
+        assert_eq!(
+            SlhDsaShake256f::sign(&sk, b"msg", &long, &mut rng).err(),
+            Some(invalid)
+        );
+        assert_eq!(rng.calls, 0);
+        assert_eq!(
+            SlhDsaShake256f::sign(&sk, b"msg", &[0; MAX_CTX_LEN], &mut rng).err(),
+            Some(Error::RngFailure)
+        );
+        assert_eq!(rng.calls, 1);
     }
 
     #[test]

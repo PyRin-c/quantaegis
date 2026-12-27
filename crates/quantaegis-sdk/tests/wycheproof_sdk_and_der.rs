@@ -10,7 +10,9 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../../tests/vector_blocks.rs"]
+mod vector_blocks;
+use vector_blocks::{b64_decode, load_blocks, to_hex};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit as _,
@@ -24,82 +26,10 @@ use quantaegis_sdk::{
 };
 use quantaegis_sha3::Sha3_256;
 
-fn b64_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    assert_eq!(bytes.len() % 4, 0, "invalid base64 length");
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let val = |c: u8| -> u8 {
-        match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("invalid base64 char: {c}"),
-        }
-    };
-    for chunk in bytes.as_chunks::<4>().0 {
-        let a = val(chunk[0]);
-        let b = val(chunk[1]);
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]);
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]);
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    out
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[usize::from(b >> 4)] as char);
-        s.push(HEX[usize::from(b & 0x0F)] as char);
-    }
-    s
-}
-
-fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel_path);
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let mut blocks = Vec::new();
-    let mut cur = BTreeMap::new();
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').expect("expected key=value line");
-        cur.insert(k.to_owned(), v.to_owned());
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
-    blocks
-}
-
 #[test]
 fn wycheproof_v1_rfc9881_spki_and_pkcs8_der_interop() {
     let blocks = load_blocks("tests/vectors/wycheproof_mldsa_der.txt");
-    assert_eq!(
-        blocks.len(),
-        133,
-        "expected all 133 Wycheproof RFC 9881 DER vectors"
-    );
+    let mut block_count = 0;
 
     let mut spki_valid = 0usize;
     let mut spki_invalid = 0usize;
@@ -107,7 +37,8 @@ fn wycheproof_v1_rfc9881_spki_and_pkcs8_der_interop() {
     let mut pkcs8_invalid = 0usize;
     let policy = SecurityPolicy::Permissive;
 
-    for blk in &blocks {
+    for blk in blocks {
+        block_count += 1;
         let kind = blk["kind"].as_str();
         let expected_valid = blk["valid"] == "1";
         let expected_alg = match blk["param"].as_str() {
@@ -165,7 +96,11 @@ fn wycheproof_v1_rfc9881_spki_and_pkcs8_der_interop() {
     assert!(spki_valid > 0 && spki_invalid > 0 && pkcs8_valid > 0);
     assert_eq!(
         spki_valid + spki_invalid + pkcs8_valid + pkcs8_invalid,
-        blocks.len()
+        block_count
+    );
+    assert_eq!(
+        block_count, 133,
+        "expected all 133 Wycheproof RFC 9881 DER vectors"
     );
 }
 
@@ -175,7 +110,7 @@ fn wycheproof_v1_aead_aes256gcm_and_chacha20poly1305() {
     let mut aes_count = 0usize;
     let mut chacha_count = 0usize;
 
-    for blk in &blocks {
+    for blk in blocks {
         let alg = blk["alg"].as_str();
         if alg != "AES-256-GCM" && alg != "ChaCha20-Poly1305" {
             continue;
@@ -291,7 +226,7 @@ fn verify_acvp_slh_dsa_block(
 ) -> bool {
     let pk_bytes = b64_decode(&blk["pk"]);
     let msg = b64_decode(&blk["msg"]);
-    let sig_bytes = b64_decode(&blk["sig"]);
+    let mut sig_bytes = b64_decode(&blk["sig"]);
     let ctx = blk.get("ctx").map(|s| b64_decode(s)).unwrap_or_default();
 
     let sig = match AgileSignature::from_raw(alg, &sig_bytes) {
@@ -314,10 +249,9 @@ fn verify_acvp_slh_dsa_block(
     let sig_rt = AgileSignature::from_wire_bytes(&sig_wire).expect("slh sig wire");
     assert_eq!(sig_rt, sig);
 
-    let mut ring = SignatureKeyring::new();
-    ring.add_key(vk_rt.clone());
-
     if passed {
+        let mut ring = SignatureKeyring::new();
+        ring.add_key(vk_rt.clone());
         assert_eq!(
             vk_rt.verify(policy, &msg, &ctx, &sig_rt),
             Ok(()),
@@ -328,9 +262,9 @@ fn verify_acvp_slh_dsa_block(
         assert_eq!(ring.verify(policy, &msg, &ctx, &sig_rt), Ok(alg));
 
         for pos in [0usize, sig_bytes.len() / 2, sig_bytes.len() - 1] {
-            let mut tampered = sig_bytes.clone();
-            tampered[pos] ^= 0x01;
-            let bad_sig = AgileSignature::from_raw(alg, &tampered).expect("tampered sig");
+            sig_bytes[pos] ^= 0x01;
+            let bad_sig = AgileSignature::from_raw(alg, &sig_bytes).expect("tampered sig");
+            sig_bytes[pos] ^= 0x01;
             assert_eq!(
                 vk_rt.verify(policy, &msg, &ctx, &bad_sig),
                 Err(Error::InvalidSignature),
@@ -362,7 +296,7 @@ fn acvp_fips205_slh_dsa_all_six_variants_agile_verify_and_tamper() {
     let mut verified_fail = BTreeMap::<&str, usize>::new();
 
     for file in files {
-        for blk in &load_blocks(file) {
+        for blk in load_blocks(file) {
             if blk.get("iface").map(String::as_str) != Some("external") {
                 continue;
             }
@@ -378,7 +312,7 @@ fn acvp_fips205_slh_dsa_all_six_variants_agile_verify_and_tamper() {
             if *counter >= 1 {
                 continue;
             }
-            if verify_acvp_slh_dsa_block(policy, alg, blk, passed) {
+            if verify_acvp_slh_dsa_block(policy, alg, &blk, passed) {
                 *counter += 1;
             }
         }

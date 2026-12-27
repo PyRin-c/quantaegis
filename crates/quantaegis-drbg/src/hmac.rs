@@ -18,9 +18,10 @@ use crate::sha256::Sha256;
 /// [`HmacSha256::uninitialized`] slot and initialize it in place via [`HmacSha256::init_into`],
 /// or use [`HmacSha256::mac_into`] / [`HmacSha256::mac_chunks_into`].
 pub struct HmacSha256 {
+    // The inner hash rejects updates and finalization until initialized
+    // and again after finalization or explicit zeroization.
     inner: Sha256,
     outer: Sha256,
-    finalized: bool,
 }
 
 impl HmacSha256 {
@@ -35,9 +36,8 @@ impl HmacSha256 {
     #[inline]
     pub const fn uninitialized() -> Self {
         Self {
-            inner: Sha256::new(),
-            outer: Sha256::new(),
-            finalized: true,
+            inner: Sha256::inactive(),
+            outer: Sha256::inactive(),
         }
     }
 
@@ -49,30 +49,27 @@ impl HmacSha256 {
     /// are zero-padded to 64 bytes. Approved-mode minimum key length policies (`>= 112` bits) are
     /// enforced by the FIPS module boundary layer.
     pub fn init_into(&mut self, key: &[u8]) {
-        self.zeroize();
-
-        let mut key_block = SecretBytes::new([0u8; Self::BLOCK_LEN]);
-        if key.len() > Self::BLOCK_LEN {
-            let mut hashed = SecretBytes::new([0u8; Self::TAG_LEN]);
-            Sha256::digest_into(key, hashed.expose_secret_mut());
-            key_block.expose_secret_mut()[..Self::TAG_LEN].copy_from_slice(hashed.expose_secret());
-        } else {
-            key_block.expose_secret_mut()[..key.len()].copy_from_slice(key);
-        }
-
-        let mut ipad = SecretBytes::new([0x36u8; Self::BLOCK_LEN]);
-        let mut opad = SecretBytes::new([0x5cu8; Self::BLOCK_LEN]);
-        for i in 0..Self::BLOCK_LEN {
-            let kb = key_block.expose_secret()[i];
-            ipad.expose_secret_mut()[i] ^= kb;
-            opad.expose_secret_mut()[i] ^= kb;
-        }
-
+        // reset() wipes the previous state and block before installing the IV.
         self.inner.reset();
-        self.inner.update(ipad.expose_secret());
         self.outer.reset();
-        self.outer.update(opad.expose_secret());
-        self.finalized = false;
+        let mut pad = SecretBytes::new([0u8; Self::BLOCK_LEN]);
+        if key.len() > Self::BLOCK_LEN {
+            let (halves, _) = pad.expose_secret_mut().as_chunks_mut::<{ Self::TAG_LEN }>();
+            Sha256::digest_into(key, &mut halves[0]);
+        } else {
+            pad.expose_secret_mut()[..key.len()].copy_from_slice(key);
+        }
+
+        // FIPS 198-1, Section 4. Absorb the entire inner pad before deriving
+        // the outer pad in the same zeroizing buffer.
+        for byte in pad.expose_secret_mut() {
+            *byte ^= 0x36;
+        }
+        self.inner.update(pad.expose_secret());
+        for byte in pad.expose_secret_mut() {
+            *byte ^= 0x36 ^ 0x5c;
+        }
+        self.outer.update(pad.expose_secret());
     }
 
     /// Initializes a new HMAC-SHA-256 context with `key`.
@@ -85,12 +82,36 @@ impl HmacSha256 {
         ctx
     }
 
+    // HMAC_DRBG step 4 only. The pad states belong to this request and
+    // are wiped before the next key update, including on an early exit.
+    pub(super) fn generate_blocks(
+        key: &[u8; Self::TAG_LEN],
+        value: &mut [u8; Self::TAG_LEN],
+        mut out: &mut [u8],
+    ) {
+        if out.is_empty() {
+            return;
+        }
+        let mut mac = Self::uninitialized();
+        mac.init_into(key);
+        while out.len() > Self::TAG_LEN {
+            let mut inner = SecretBytes::new([0; Self::TAG_LEN]);
+            mac.inner.finish_after_pad(value, inner.expose_secret_mut());
+            mac.outer.finish_after_pad(inner.expose_secret(), value);
+            let (dst, rest) = out.split_at_mut(Self::TAG_LEN);
+            dst.copy_from_slice(value);
+            out = rest;
+        }
+        // Consume the original contexts for the final (possibly partial)
+        // block. A one-block request never copies the pad states.
+        mac.update(value);
+        mac.finalize_into(value);
+        out.copy_from_slice(&value[..out.len()]);
+    }
+
     /// Absorbs `data` into the inner HMAC hash, rejecting uninitialized or finalized contexts.
     #[inline]
     pub fn try_update(&mut self, data: &[u8]) -> Result<()> {
-        if self.finalized {
-            return Err(Error::DrbgInvalidRequest);
-        }
         self.inner.try_update(data)
     }
 
@@ -103,15 +124,11 @@ impl HmacSha256 {
     /// Finalizes the authentication tag directly into `out`, zeroizes internal states, and marks
     /// the context finalized until [`Self::init_into`] is called again.
     pub fn try_finalize_into(&mut self, out: &mut [u8; Self::TAG_LEN]) -> Result<()> {
-        if self.finalized {
-            return Err(Error::DrbgInvalidRequest);
-        }
         let mut inner_digest = SecretBytes::new([0u8; Self::TAG_LEN]);
         self.inner
             .try_finalize_into(inner_digest.expose_secret_mut())?;
         self.outer.try_update(inner_digest.expose_secret())?;
         self.outer.try_finalize_into(out)?;
-        self.finalized = true;
         Ok(())
     }
 
@@ -222,7 +239,6 @@ impl Zeroize for HmacSha256 {
     fn zeroize(&mut self) {
         self.inner.zeroize();
         self.outer.zeroize();
-        self.finalized = true;
     }
 }
 
@@ -242,6 +258,48 @@ impl fmt::Debug for HmacSha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_blocks_match_individual_macs_and_preserve_tail() {
+        let key = [0x51; 32];
+        // Each request starts from the same value and consumes a prefix of
+        // the same sequence. Compute each independent reference MAC only once.
+        let mut values = [[0x23; 32]; 6];
+        for i in 1..values.len() {
+            values[i] = HmacSha256::mac(&key, &values[i - 1]);
+        }
+        let expected = values[1..].as_flattened();
+        for len in 0..=130 {
+            let mut value = values[0];
+            let mut actual = [0xa5; 131];
+            HmacSha256::generate_blocks(&key, &mut value, &mut actual[..len]);
+            assert_eq!(actual[..len], expected[..len], "len {len}");
+            assert!(actual[len..].iter().all(|&byte| byte == 0xa5), "len {len}");
+            assert_eq!(value, values[len.div_ceil(32)], "len {len}");
+        }
+    }
+
+    #[test]
+    fn rekey_live_and_zeroized_contexts() {
+        let mut ctx = HmacSha256::new(&[0x51; 32]);
+        ctx.update(&[2; 79]);
+        ctx.init_into(b"second");
+        ctx.update(b"test");
+        let mut out = [0; 32];
+        assert_eq!(ctx.try_finalize_into(&mut out), Ok(()));
+        assert_eq!(out, HmacSha256::mac(b"second", b"test"));
+        ctx.init_into(b"third");
+        ctx.update(b"unfinished");
+        ctx.zeroize();
+        assert_eq!(ctx.try_update(b"x"), Err(Error::DrbgInvalidRequest));
+        assert_eq!(
+            ctx.try_finalize_into(&mut out),
+            Err(Error::DrbgInvalidRequest)
+        );
+        assert_eq!(out, HmacSha256::mac(b"second", b"test"));
+        ctx.init_into(b"fourth");
+        assert_eq!(ctx.finalize(), HmacSha256::mac(b"fourth", b""));
+    }
 
     fn to_hex(bytes: &[u8; 32]) -> [u8; 64] {
         const HEX: &[u8; 16] = b"0123456789abcdef";

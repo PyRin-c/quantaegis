@@ -16,4 +16,14 @@ For files that also require sender authentication, try the [Rust vault CLI](http
 
 For lower-level operations, consult the crate documentation built from this checkout. [ML-KEM](../rustdoc/quantaegis_ml_kem/index.html) · [ML-DSA](../rustdoc/quantaegis_ml_dsa/index.html) · [SLH-DSA](../rustdoc/quantaegis_slh_dsa/index.html) · [Hybrid schemes](../rustdoc/quantaegis_hybrid/index.html) · [SHA-3](../rustdoc/quantaegis_sha3/index.html) · [DRBG](../rustdoc/quantaegis_drbg/index.html)
 
-`Envelope::open` checks the header's KEM against the policy and the recipient key before authenticating the body. A packet can therefore produce `Error::PolicyViolation` or `Error::InvalidDecapsulationKey` before AEAD verification. When calling primitives directly, provide your own `CryptoRng` implementation. For SLH-DSA on a small stack, use `sign_into` with a caller-supplied signature buffer.
+`Envelope::open` checks the header's KEM against the policy and the recipient key before authenticating the body. A packet can therefore produce `Error::PolicyViolation` or `Error::InvalidDecapsulationKey` before AEAD verification. When calling primitives directly, provide your own `CryptoRng` implementation.
+
+For streaming ML-DSA, `VerifyingKey::mu_hasher_from_bytes` and `SigningKey::mu_hasher_from_bytes` initialize the hasher from borrowed key bytes.
+
+On a small stack, use `sign_into`, `sign_deterministic_into`, and `verify_bytes` with a caller-supplied signature buffer for [ML-DSA](ml-dsa.md) and [SLH-DSA](slh-dsa.md).
+
+## SHAKE output and state reuse
+
+With `quantaegis_sha3::Shake128` and `Shake256`, pass each input chunk to `update` in order. To get the entire output in one call, use `finalize_xof_into`. It clears the internal state after writing the output. The next `update` starts a new message. Earlier versions left reuse after this call unspecified. If your code also runs on those versions, create a fresh instance for each message.
+
+To read successive parts of a single output stream, call `finalize_xof` and then call `squeeze` repeatedly on the reader it returns.

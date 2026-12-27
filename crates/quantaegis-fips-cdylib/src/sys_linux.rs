@@ -517,8 +517,11 @@ pub(crate) fn open_verified_proc_entry(rel_path_nul: &[u8]) -> Result<OwnedFd, c
 /// through the same verified `/proc` descriptor with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 /// RESOLVE_NO_XDEV`.
 pub(crate) fn open_verified_proc_self_maps() -> Result<OwnedFd, c_int> {
+    const LINK_CAP: usize = 32;
+    const SUFFIX: &[u8] = b"/maps\0";
     let proc_dir = open_verified_proc_root()?;
-    let mut link_buf = [0u8; 32];
+    let mut rel = [0u8; LINK_CAP + SUFFIX.len()];
+    let link_buf = &mut rel[..LINK_CAP];
     // SAFETY: `proc_dir` is an open verified procfs directory FD, `"self\0"` is NUL-terminated,
     // and `link_buf` is writable for `link_buf.len()` bytes.
     let rc = unsafe {
@@ -542,10 +545,9 @@ pub(crate) fn open_verified_proc_self_maps() -> Result<OwnedFd, c_int> {
     if !pid_bytes.iter().all(u8::is_ascii_digit) {
         return Err(22);
     }
-    let mut rel = Vec::with_capacity(len + 6);
-    rel.extend_from_slice(pid_bytes);
-    rel.extend_from_slice(b"/maps\0");
-    open_beneath_proc_root(&proc_dir, &rel)
+    let end = len + SUFFIX.len();
+    rel[len..end].copy_from_slice(SUFFIX);
+    open_beneath_proc_root(&proc_dir, &rel[..end])
 }
 
 fn verify_fd_is_procfs(fd: &OwnedFd) -> Result<(), c_int> {

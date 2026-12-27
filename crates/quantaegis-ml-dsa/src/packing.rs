@@ -31,9 +31,8 @@ pub(crate) fn pack_t1(poly: &Poly, out: &mut [u8]) {
 /// Unpacks 320 bytes into `t1` polynomial (256 coefficients in `[0, 1023]`).
 ///
 /// Implements FIPS 204 Algorithm 18 `SimpleBitUnpack(v, 2^{10} - 1)`.
-pub(crate) fn unpack_t1(bytes: &[u8]) -> Poly {
+pub(crate) fn unpack_t1(bytes: &[u8], poly: &mut Poly) {
     assert_eq!(bytes.len(), 320);
-    let mut poly = Poly::zero();
     for (k, dst) in poly.coeffs.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let chunk = &bytes[5 * k..5 * k + 5];
         let (b0, b1, b2, b3, b4) = (
@@ -48,42 +47,28 @@ pub(crate) fn unpack_t1(bytes: &[u8]) -> Poly {
         dst[2] = ((b2 >> 4) | (b3 << 4)) & 0x3FF;
         dst[3] = ((b3 >> 6) | (b4 << 2)) & 0x3FF;
     }
-    poly
 }
 
-/// Packs `t0` polynomial (256 signed coefficients in `(-4096, 4096]`) into 416 bytes (13 bits/coeff).
+/// Packs eight signed `t0` coefficients in `(-4096, 4096]` into 13 bytes.
 ///
 /// Implements FIPS 204 Algorithm 17 `BitPack(t0, 2^{12} - 1, 2^{12})` encoding `4096 - t0[i]`.
-pub(crate) fn pack_t0(t0: &[i32; N], out: &mut [u8]) {
-    assert_eq!(out.len(), 416);
-    // Index 13-byte groups explicitly rather than `out.as_chunks_mut::<13>()`: dividing an
-    // unknown slice length by 13 emits `i32.div_u` on wasm32 when `pack_t0` is not inlined.
-    for (k, chunk) in t0.as_chunks::<8>().0.iter().enumerate() {
-        let dst = &mut out[13 * k..13 * k + 13];
-        let u = [
-            (4096i32 - chunk[0]) as u32,
-            (4096i32 - chunk[1]) as u32,
-            (4096i32 - chunk[2]) as u32,
-            (4096i32 - chunk[3]) as u32,
-            (4096i32 - chunk[4]) as u32,
-            (4096i32 - chunk[5]) as u32,
-            (4096i32 - chunk[6]) as u32,
-            (4096i32 - chunk[7]) as u32,
-        ];
-        dst[0] = u[0] as u8;
-        dst[1] = ((u[0] >> 8) | (u[1] << 5)) as u8;
-        dst[2] = (u[1] >> 3) as u8;
-        dst[3] = ((u[1] >> 11) | (u[2] << 2)) as u8;
-        dst[4] = ((u[2] >> 6) | (u[3] << 7)) as u8;
-        dst[5] = (u[3] >> 1) as u8;
-        dst[6] = ((u[3] >> 9) | (u[4] << 4)) as u8;
-        dst[7] = (u[4] >> 4) as u8;
-        dst[8] = ((u[4] >> 12) | (u[5] << 1)) as u8;
-        dst[9] = ((u[5] >> 7) | (u[6] << 6)) as u8;
-        dst[10] = (u[6] >> 2) as u8;
-        dst[11] = ((u[6] >> 10) | (u[7] << 3)) as u8;
-        dst[12] = (u[7] >> 5) as u8;
-    }
+#[inline]
+pub(crate) fn pack_t0(chunk: &[i32; 8], dst: &mut [u8]) {
+    assert_eq!(dst.len(), 13);
+    let u = chunk.map(|low| (4096 - low) as u32);
+    dst[0] = u[0] as u8;
+    dst[1] = ((u[0] >> 8) | (u[1] << 5)) as u8;
+    dst[2] = (u[1] >> 3) as u8;
+    dst[3] = ((u[1] >> 11) | (u[2] << 2)) as u8;
+    dst[4] = ((u[2] >> 6) | (u[3] << 7)) as u8;
+    dst[5] = (u[3] >> 1) as u8;
+    dst[6] = ((u[3] >> 9) | (u[4] << 4)) as u8;
+    dst[7] = (u[4] >> 4) as u8;
+    dst[8] = ((u[4] >> 12) | (u[5] << 1)) as u8;
+    dst[9] = ((u[5] >> 7) | (u[6] << 6)) as u8;
+    dst[10] = (u[6] >> 2) as u8;
+    dst[11] = ((u[6] >> 10) | (u[7] << 3)) as u8;
+    dst[12] = (u[7] >> 5) as u8;
 }
 
 /// Unpacks 416 bytes into `t0` polynomial in canonical `Z_q` representation (`4096 - u`).
@@ -146,13 +131,17 @@ pub(crate) fn pack_eta<const ETA: u32>(poly: &Poly, out: &mut [u8]) {
 /// Unpacks secret polynomial `s` with strict coefficient range validation (`0 <= u <= 2*ETA`).
 ///
 /// Returns [`Error::InvalidSigningKey`] if any unpacked value exceeds `2 * ETA`.
-pub(crate) fn unpack_eta<const ETA: u32>(bytes: &[u8]) -> Result<Poly> {
-    let mut poly = Poly::zero();
+/// A no-op sink checks the encoding without materializing a secret polynomial.
+/// A decoding sink must write to storage that is cleared even on error.
+#[inline]
+pub(crate) fn unpack_eta<const ETA: u32>(
+    bytes: &[u8],
+    mut write: impl FnMut(usize, u32),
+) -> Result<()> {
     let mut invalid = 0u32;
     if ETA == 2 {
         assert_eq!(bytes.len(), 96);
-        for (k, dst) in poly.coeffs.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let c = &bytes[3 * k..3 * k + 3];
+        for (k, c) in bytes.as_chunks::<3>().0.iter().enumerate() {
             let (b0, b1, b2) = (u32::from(c[0]), u32::from(c[1]), u32::from(c[2]));
             let u = [
                 b0 & 7,
@@ -164,28 +153,28 @@ pub(crate) fn unpack_eta<const ETA: u32>(bytes: &[u8]) -> Result<Poly> {
                 (b2 >> 2) & 7,
                 (b2 >> 5) & 7,
             ];
-            for i in 0..8 {
-                let (_, lt_or_eq) = 4u32.overflowing_sub(u[i]);
-                invalid |= u32::from(lt_or_eq);
-                dst[i] = sub_mod(2, u[i]);
+            for (i, &value) in u.iter().enumerate() {
+                let (_, out_of_range) = 4u32.overflowing_sub(value);
+                invalid |= u32::from(out_of_range);
+                write(8 * k + i, sub_mod(2, value));
             }
         }
     } else {
         assert_eq!(bytes.len(), 128);
-        for (&b, dst) in bytes.iter().zip(poly.coeffs.as_chunks_mut::<2>().0) {
+        for (k, &b) in bytes.iter().enumerate() {
             let u0 = u32::from(b & 0x0F);
             let u1 = u32::from(b >> 4);
             let (_, bad0) = 8u32.overflowing_sub(u0);
             let (_, bad1) = 8u32.overflowing_sub(u1);
             invalid |= u32::from(bad0) | u32::from(bad1);
-            dst[0] = sub_mod(4, u0);
-            dst[1] = sub_mod(4, u1);
+            write(2 * k, sub_mod(4, u0));
+            write(2 * k + 1, sub_mod(4, u1));
         }
     }
     if invalid != 0 {
         return Err(Error::InvalidSigningKey);
     }
-    Ok(poly)
+    Ok(())
 }
 
 /// Byte length of one `z` / `y` polynomial for `GAMMA1`.
@@ -235,9 +224,17 @@ pub(crate) fn pack_z<const GAMMA1: u32>(poly: &Poly, out: &mut [u8]) {
 /// Implements FIPS 204 Algorithm 19 `BitUnpack(v, gamma1 - 1, gamma1)`.
 pub(crate) fn unpack_z<const GAMMA1: u32>(bytes: &[u8]) -> Poly {
     let mut poly = Poly::zero();
+    unpack_z_into::<GAMMA1>(bytes, &mut poly.coeffs);
+    poly
+}
+
+/// FIPS 204 Algorithm 19. Decode a whole number of four-coefficient groups.
+#[inline]
+pub(crate) fn unpack_z_into<const GAMMA1: u32>(bytes: &[u8], dst: &mut [u32]) {
+    assert_eq!(dst.len() % 4, 0);
     if GAMMA1 == GAMMA1_44 {
-        assert_eq!(bytes.len(), 576);
-        for (k, dst) in poly.coeffs.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        assert_eq!(bytes.len(), dst.len() / 4 * 9);
+        for (k, dst) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let c = &bytes[9 * k..9 * k + 9];
             let b: [u32; 9] = core::array::from_fn(|i| u32::from(c[i]));
             let u0 = (b[0] | (b[1] << 8) | (b[2] << 16)) & 0x3_FFFF;
@@ -250,8 +247,8 @@ pub(crate) fn unpack_z<const GAMMA1: u32>(bytes: &[u8]) -> Poly {
             dst[3] = sub_mod(GAMMA1, u3);
         }
     } else {
-        assert_eq!(bytes.len(), 640);
-        for (k, dst) in poly.coeffs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        assert_eq!(bytes.len(), dst.len() / 2 * 5);
+        for (k, dst) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let c = &bytes[5 * k..5 * k + 5];
             let b: [u32; 5] = core::array::from_fn(|i| u32::from(c[i]));
             let u0 = (b[0] | (b[1] << 8) | (b[2] << 16)) & 0xF_FFFF;
@@ -260,7 +257,6 @@ pub(crate) fn unpack_z<const GAMMA1: u32>(bytes: &[u8]) -> Poly {
             dst[1] = sub_mod(GAMMA1, u1);
         }
     }
-    poly
 }
 
 /// Byte length of one `w1` polynomial for `GAMMA2`.
@@ -270,14 +266,16 @@ pub(crate) const fn w1_poly_len<const GAMMA2: u32>() -> usize {
 }
 
 /// Packs one `w1` polynomial (FIPS 204 Algorithm 28 `w1Encode` per-poly step).
+/// The signer maps coefficients to high bits here. Verification already applied the hints.
 ///
 /// - ML-DSA-44 (`GAMMA2 = 95232`): 6 bits/coeff -> 192 bytes.
 /// - ML-DSA-65 / 87 (`GAMMA2 = 261888`): 4 bits/coeff -> 128 bytes.
-pub(crate) fn pack_w1<const GAMMA2: u32>(w1: &[u32; N], out: &mut [u8]) {
+pub(crate) fn pack_w1<const GAMMA2: u32>(w1: &[u32; N], out: &mut [u8], map: impl Fn(u32) -> u32) {
     if GAMMA2 == GAMMA2_44 {
         assert_eq!(out.len(), 192);
         for (k, c) in w1.as_chunks::<4>().0.iter().enumerate() {
             let dst = &mut out[3 * k..3 * k + 3];
+            let c = c.map(&map);
             dst[0] = (c[0] | (c[1] << 6)) as u8;
             dst[1] = ((c[1] >> 2) | (c[2] << 4)) as u8;
             dst[2] = ((c[2] >> 4) | (c[3] << 2)) as u8;
@@ -285,21 +283,21 @@ pub(crate) fn pack_w1<const GAMMA2: u32>(w1: &[u32; N], out: &mut [u8]) {
     } else {
         assert_eq!(out.len(), 128);
         for (c, dst) in w1.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
-            *dst = (c[0] | (c[1] << 4)) as u8;
+            *dst = (map(c[0]) | (map(c[1]) << 4)) as u8;
         }
     }
 }
 
 /// FIPS 204 Algorithm 20: `HintBitPack(h)`.
 ///
-/// Encodes a binary hint vector `h: [[u8; 256]; K]` (with total Hamming weight `<= OMEGA`)
+/// Encodes binary hints stored in the consumed `w` rows (with total Hamming weight `<= OMEGA`)
 /// into `out` of length `OMEGA + K`.
-pub(crate) fn hint_bit_pack<const K: usize, const OMEGA: usize>(h: &[[u8; N]; K], out: &mut [u8]) {
+pub(crate) fn hint_bit_pack<const K: usize, const OMEGA: usize>(h: &[Poly; K], out: &mut [u8]) {
     debug_assert_eq!(out.len(), OMEGA + K);
     out.fill(0);
     let mut index = 0usize;
     for (i, h_row) in h.iter().enumerate() {
-        for (j, &bit) in h_row.iter().enumerate() {
+        for (j, &bit) in h_row.coeffs.iter().enumerate() {
             if bit != 0 {
                 out[index] = j as u8;
                 index += 1;
@@ -310,39 +308,35 @@ pub(crate) fn hint_bit_pack<const K: usize, const OMEGA: usize>(h: &[[u8; N]; K]
 }
 
 /// FIPS 204 Algorithm 21: `HintBitUnpack(y)` with strict canonical encoding checks.
+/// Returns borrowed, sorted index lists so the verifier can expand one row at a time.
 ///
 /// Rejects (returns `None`) if:
 /// - cumulative counters are non-monotonic or exceed `OMEGA`,
 /// - coefficient indices within a polynomial are not strictly increasing,
 /// - any unused trailing byte in `y[index..OMEGA]` is non-zero.
-pub(crate) fn hint_bit_unpack<const K: usize, const OMEGA: usize>(
-    y: &[u8],
-) -> Option<[[u8; N]; K]> {
+pub(crate) fn hint_bit_unpack<const K: usize, const OMEGA: usize>(y: &[u8]) -> Option<[&[u8]; K]> {
     if y.len() != OMEGA + K {
         return None;
     }
-    let mut h = [[0u8; N]; K];
+    let mut rows = [&[][..]; K];
     let mut index = 0usize;
-    for (i, h_row) in h.iter_mut().enumerate() {
+    for (i, row) in rows.iter_mut().enumerate() {
         let limit = usize::from(y[OMEGA + i]);
         if limit < index || limit > OMEGA {
             return None;
         }
-        let first = index;
-        while index < limit {
-            if index > first && y[index - 1] >= y[index] {
-                return None;
-            }
-            h_row[usize::from(y[index])] = 1;
-            index += 1;
+        *row = &y[index..limit];
+        if row.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return None;
         }
+        index = limit;
     }
     for &trailing in &y[index..OMEGA] {
         if trailing != 0 {
             return None;
         }
     }
-    Some(h)
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -367,7 +361,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::similar_names, clippy::needless_range_loop)]
-    fn t1_t0_eta_z_w1_match_bit_reference_and_roundtrip() {
+    fn t1_t0_z_w1_match_bit_reference_and_roundtrip() {
         // t1 (10-bit)
         let mut t1 = Poly::zero();
         for i in 0..N {
@@ -378,7 +372,9 @@ mod tests {
         pack_t1(&t1, &mut buf_t1);
         simple_bit_pack_ref(&t1.coeffs, 10, &mut ref_t1);
         assert_eq!(buf_t1, ref_t1);
-        assert_eq!(unpack_t1(&buf_t1), t1);
+        let mut decoded = Poly::zero();
+        unpack_t1(&buf_t1, &mut decoded);
+        assert_eq!(decoded, t1);
 
         // t0 (13-bit signed in (-4096, 4096])
         let mut t0_signed = [0i32; N];
@@ -392,45 +388,17 @@ mod tests {
         }
         let mut buf_t0 = [0u8; 416];
         let mut ref_t0 = [0u8; 416];
-        pack_t0(&t0_signed, &mut buf_t0);
+        for (group, dst) in t0_signed
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(buf_t0.as_chunks_mut::<13>().0)
+        {
+            pack_t0(group, dst);
+        }
         simple_bit_pack_ref(&t0_raw_u, 13, &mut ref_t0);
         assert_eq!(buf_t0, ref_t0);
         assert_eq!(unpack_t0(&buf_t0), t0_poly);
-
-        // eta = 2 (3-bit)
-        let mut s_eta2 = Poly::zero();
-        let mut s_eta2_u = [0u32; N];
-        for i in 0..N {
-            let v = ((i as i32) % 5) - 2;
-            s_eta2.coeffs[i] = from_signed_small(v);
-            s_eta2_u[i] = (2 - v) as u32;
-        }
-        let mut buf_e2 = [0u8; 96];
-        let mut ref_e2 = [0u8; 96];
-        pack_eta::<2>(&s_eta2, &mut buf_e2);
-        simple_bit_pack_ref(&s_eta2_u, 3, &mut ref_e2);
-        assert_eq!(buf_e2, ref_e2);
-        assert_eq!(unpack_eta::<2>(&buf_e2), Ok(s_eta2));
-        // Reject out-of-range u = 5 in eta = 2
-        buf_e2[0] = 5;
-        assert_eq!(unpack_eta::<2>(&buf_e2), Err(Error::InvalidSigningKey));
-
-        // eta = 4 (4-bit)
-        let mut s_eta4 = Poly::zero();
-        let mut s_eta4_u = [0u32; N];
-        for i in 0..N {
-            let v = ((i as i32) % 9) - 4;
-            s_eta4.coeffs[i] = from_signed_small(v);
-            s_eta4_u[i] = (4 - v) as u32;
-        }
-        let mut buf_e4 = [0u8; 128];
-        let mut ref_e4 = [0u8; 128];
-        pack_eta::<4>(&s_eta4, &mut buf_e4);
-        simple_bit_pack_ref(&s_eta4_u, 4, &mut ref_e4);
-        assert_eq!(buf_e4, ref_e4);
-        assert_eq!(unpack_eta::<4>(&buf_e4), Ok(s_eta4));
-        buf_e4[0] = 9;
-        assert_eq!(unpack_eta::<4>(&buf_e4), Err(Error::InvalidSigningKey));
 
         // z (18-bit & 20-bit)
         let mut z18 = Poly::zero();
@@ -471,15 +439,70 @@ mod tests {
         }
         let mut buf_w44 = [0u8; 192];
         let mut ref_w44 = [0u8; 192];
-        pack_w1::<GAMMA2_44>(&w1_44, &mut buf_w44);
+        pack_w1::<GAMMA2_44>(&w1_44, &mut buf_w44, core::convert::identity);
         simple_bit_pack_ref(&w1_44, 6, &mut ref_w44);
         assert_eq!(buf_w44, ref_w44);
 
         let mut buf_w65 = [0u8; 128];
         let mut ref_w65 = [0u8; 128];
-        pack_w1::<GAMMA2_65_87>(&w1_65, &mut buf_w65);
+        pack_w1::<GAMMA2_65_87>(&w1_65, &mut buf_w65, core::convert::identity);
         simple_bit_pack_ref(&w1_65, 4, &mut ref_w65);
         assert_eq!(buf_w65, ref_w65);
+    }
+
+    #[test]
+    #[allow(clippy::similar_names, clippy::needless_range_loop)]
+    fn eta_matches_bit_reference_and_roundtrip() {
+        // eta = 2 (3-bit)
+        let mut s_eta2 = Poly::zero();
+        let mut s_eta2_u = [0u32; N];
+        for i in 0..N {
+            let v = ((i as i32) % 5) - 2;
+            s_eta2.coeffs[i] = from_signed_small(v);
+            s_eta2_u[i] = (2 - v) as u32;
+        }
+        let mut buf_e2 = [0u8; 96];
+        let mut ref_e2 = [0u8; 96];
+        pack_eta::<2>(&s_eta2, &mut buf_e2);
+        simple_bit_pack_ref(&s_eta2_u, 3, &mut ref_e2);
+        assert_eq!(buf_e2, ref_e2);
+        let mut decoded = Poly::zero();
+        assert_eq!(
+            unpack_eta::<2>(&buf_e2, |i, v| decoded.coeffs[i] = v),
+            Ok(())
+        );
+        assert_eq!(decoded, s_eta2);
+        // Reject out-of-range u = 5 in eta = 2
+        buf_e2[0] = 5;
+        assert_eq!(
+            unpack_eta::<2>(&buf_e2, |_, _| {}),
+            Err(Error::InvalidSigningKey)
+        );
+
+        // eta = 4 (4-bit)
+        let mut s_eta4 = Poly::zero();
+        let mut s_eta4_u = [0u32; N];
+        for i in 0..N {
+            let v = ((i as i32) % 9) - 4;
+            s_eta4.coeffs[i] = from_signed_small(v);
+            s_eta4_u[i] = (4 - v) as u32;
+        }
+        let mut buf_e4 = [0u8; 128];
+        let mut ref_e4 = [0u8; 128];
+        pack_eta::<4>(&s_eta4, &mut buf_e4);
+        simple_bit_pack_ref(&s_eta4_u, 4, &mut ref_e4);
+        assert_eq!(buf_e4, ref_e4);
+        let mut decoded = Poly::zero();
+        assert_eq!(
+            unpack_eta::<4>(&buf_e4, |i, v| decoded.coeffs[i] = v),
+            Ok(())
+        );
+        assert_eq!(decoded, s_eta4);
+        buf_e4[0] = 9;
+        assert_eq!(
+            unpack_eta::<4>(&buf_e4, |_, _| {}),
+            Err(Error::InvalidSigningKey)
+        );
     }
 
     #[test]
@@ -491,8 +514,18 @@ mod tests {
         h[2][255] = 1;
 
         let mut packed = [0u8; 84];
-        hint_bit_pack::<4, 80>(&h, &mut packed);
-        assert_eq!(hint_bit_unpack::<4, 80>(&packed), Some(h));
+        let rows = h.map(|row| Poly {
+            coeffs: row.map(u32::from),
+        });
+        hint_bit_pack::<4, 80>(&rows, &mut packed);
+        assert_eq!(
+            hint_bit_unpack::<4, 80>(&packed),
+            Some([&[3, 100][..], &[], &[0, 255], &[]])
+        );
+        assert_eq!(hint_bit_unpack::<4, 80>(&packed[..83]), None);
+        let mut backwards = packed;
+        backwards[81] = 1;
+        assert_eq!(hint_bit_unpack::<4, 80>(&backwards), None);
 
         // Non-zero trailing unused byte must be rejected.
         let mut bad_trailing = packed;

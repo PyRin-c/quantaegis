@@ -138,9 +138,7 @@ def sign_manifest_files(
         sig_path=sig_path,
     )
 
-    payload = read_payload_bounded(payload_path, PAYLOAD_MAX_BYTES)
-
-    digest = sha3_256(payload)
+    digest = sha3_256(read_payload_bounded(payload_path, PAYLOAD_MAX_BYTES))
     manifest = encode_manifest(product, version, digest)
 
     pk, sk = MlDsa65Ed25519.keygen()

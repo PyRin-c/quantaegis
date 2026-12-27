@@ -68,7 +68,24 @@ fn send_cmd<W: Write, R: BufRead>(
     stdout
         .read_line(&mut line)
         .map_err(|e| format!("read from go helper failed: {e}"))?;
-    Ok(line.trim().to_string())
+    line.truncate(line.trim_end().len());
+    let leading = line.len() - line.trim_start().len();
+    if leading > 0 {
+        line.drain(..leading);
+    }
+    Ok(line)
+}
+
+fn ok_fields<const N: usize>(line: &str) -> Option<[&str; N]> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "OK" {
+        return None;
+    }
+    let mut values = [""; N];
+    for value in &mut values {
+        *value = fields.next()?;
+    }
+    fields.next().is_none().then_some(values)
 }
 
 /// Environment variable enabling strict mode (every SKIP is a failure).
@@ -191,14 +208,13 @@ fn run_go(strict: bool) -> Result<(), String> {
             &mut stdout,
             &format!("ENCAPS 768 {}", to_hex(ek.as_bytes())),
         )?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 3 || parts[0] != "OK" {
+        let Some([ct_hex, ss_hex]) = ok_fields(&resp) else {
             return Err(format!(
                 "768 Rust->Go encaps failed at round {round}: {resp}"
             ));
-        }
-        let ct_bytes = from_hex(parts[1])?;
-        let ss_go = from_hex(parts[2])?;
+        };
+        let ct_bytes = from_hex(ct_hex)?;
+        let ss_go = from_hex(ss_hex)?;
         let ct = ml_kem_768::Ciphertext::from_bytes(&ct_bytes).map_err(|e| e.to_string())?;
         let ss_rust = MlKem768::decaps(&dk, &ct).map_err(|e| e.to_string())?;
         if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
@@ -220,12 +236,10 @@ fn run_go(strict: bool) -> Result<(), String> {
 
         // Direction B: Go KeyGen -> Rust Encaps -> Go Decaps
         let resp = send_cmd(&mut stdin, &mut stdout, "KEYGEN 768")?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 3 || parts[0] != "OK" {
+        let Some([go_seed_hex, ek_hex]) = ok_fields(&resp) else {
             return Err(format!("768 Go keygen failed at round {round}: {resp}"));
-        }
-        let go_seed_hex = parts[1];
-        let go_ek_bytes = from_hex(parts[2])?;
+        };
+        let go_ek_bytes = from_hex(ek_hex)?;
         let go_ek = ml_kem_768::EncapsulationKey::from_bytes(&go_ek_bytes)
             .map_err(|e| format!("Rust rejected valid Go ML-KEM-768 ek: {e}"))?;
         let (ct_rust, ss_rust) = MlKem768::encaps(&go_ek, &mut rng).map_err(|e| e.to_string())?;
@@ -235,11 +249,10 @@ fn run_go(strict: bool) -> Result<(), String> {
             &mut stdout,
             &format!("DECAPS 768 {go_seed_hex} {}", to_hex(ct_rust.as_bytes())),
         )?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 2 || parts[0] != "OK" {
+        let Some([ss_hex]) = ok_fields(&resp) else {
             return Err(format!("768 Go decaps failed at round {round}: {resp}"));
-        }
-        let ss_go = from_hex(parts[1])?;
+        };
+        let ss_go = from_hex(ss_hex)?;
         if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
             return Err(format!(
                 "768 Go->Rust shared secret mismatch at round {round}"
@@ -259,14 +272,13 @@ fn run_go(strict: bool) -> Result<(), String> {
             &mut stdout,
             &format!("ENCAPS 1024 {}", to_hex(ek.as_bytes())),
         )?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 3 || parts[0] != "OK" {
+        let Some([ct_hex, ss_hex]) = ok_fields(&resp) else {
             return Err(format!(
                 "1024 Rust->Go encaps failed at round {round}: {resp}"
             ));
-        }
-        let ct_bytes = from_hex(parts[1])?;
-        let ss_go = from_hex(parts[2])?;
+        };
+        let ct_bytes = from_hex(ct_hex)?;
+        let ss_go = from_hex(ss_hex)?;
         let ct = ml_kem_1024::Ciphertext::from_bytes(&ct_bytes).map_err(|e| e.to_string())?;
         let ss_rust = MlKem1024::decaps(&dk, &ct).map_err(|e| e.to_string())?;
         if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
@@ -277,12 +289,10 @@ fn run_go(strict: bool) -> Result<(), String> {
 
         // Direction B: Go KeyGen -> Rust Encaps -> Go Decaps
         let resp = send_cmd(&mut stdin, &mut stdout, "KEYGEN 1024")?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 3 || parts[0] != "OK" {
+        let Some([go_seed_hex, ek_hex]) = ok_fields(&resp) else {
             return Err(format!("1024 Go keygen failed at round {round}: {resp}"));
-        }
-        let go_seed_hex = parts[1];
-        let go_ek_bytes = from_hex(parts[2])?;
+        };
+        let go_ek_bytes = from_hex(ek_hex)?;
         let go_ek = ml_kem_1024::EncapsulationKey::from_bytes(&go_ek_bytes)
             .map_err(|e| format!("Rust rejected valid Go ML-KEM-1024 ek: {e}"))?;
         let (ct_rust, ss_rust) = MlKem1024::encaps(&go_ek, &mut rng).map_err(|e| e.to_string())?;
@@ -292,11 +302,10 @@ fn run_go(strict: bool) -> Result<(), String> {
             &mut stdout,
             &format!("DECAPS 1024 {go_seed_hex} {}", to_hex(ct_rust.as_bytes())),
         )?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 2 || parts[0] != "OK" {
+        let Some([ss_hex]) = ok_fields(&resp) else {
             return Err(format!("1024 Go decaps failed at round {round}: {resp}"));
-        }
-        let ss_go = from_hex(parts[1])?;
+        };
+        let ss_go = from_hex(ss_hex)?;
         if ss_rust.expose_secret().as_slice() != ss_go.as_slice() {
             return Err(format!(
                 "1024 Go->Rust shared secret mismatch at round {round}"
@@ -412,14 +421,13 @@ where
                 opt_hex(ctx.as_bytes())
             ),
         )?;
-        let parts: Vec<&str> = resp.split_whitespace().collect();
-        if parts.len() != 3 || parts[0] != "OK" {
+        let Some([vk_hex, sig_hex]) = ok_fields(&resp) else {
             return Err(format!(
                 "ML-DSA-{tag} Go keygen/sign failed at round {round}: {resp}"
             ));
-        }
-        let go_vk = parse_vk(&from_hex(parts[1])?).map_err(|e| e.to_string())?;
-        let go_sig = parse_sig(&from_hex(parts[2])?).map_err(|e| e.to_string())?;
+        };
+        let go_vk = parse_vk(&from_hex(vk_hex)?).map_err(|e| e.to_string())?;
+        let go_sig = parse_sig(&from_hex(sig_hex)?).map_err(|e| e.to_string())?;
         S::verify(&go_vk, msg.as_bytes(), ctx.as_bytes(), &go_sig).map_err(|e| {
             format!("ML-DSA-{tag} Rust rejected valid Go signature at round {round}: {e}")
         })?;
@@ -505,7 +513,22 @@ fn run_mldsa_interop(rng: &mut OsRng, strict: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_flag, skip};
+    use super::{ok_fields, parse_flag, send_cmd, skip};
+
+    #[test]
+    fn reply_fields_require_exact_arity_and_preserve_trimming() -> Result<(), String> {
+        let mut commands = Vec::new();
+        let mut replies = " \u{3000}OK\t aa  bb \r\n  \n".as_bytes();
+        let line = send_cmd(&mut commands, &mut replies, "TEST")?;
+        assert_eq!(line, "OK\t aa  bb");
+        assert_eq!(ok_fields(&line), Some(["aa", "bb"]));
+        assert_eq!(ok_fields::<1>(&line), None);
+        assert_eq!(ok_fields::<2>("OK aa"), None);
+        assert_eq!(ok_fields::<2>("ERR aa bb"), None);
+        assert_eq!(send_cmd(&mut commands, &mut replies, "NEXT")?, "");
+        assert_eq!(commands, b"TEST\nNEXT\n");
+        Ok(())
+    }
 
     #[test]
     fn skip_fails_only_in_strict_mode() {

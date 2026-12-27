@@ -5,85 +5,18 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::cast_possible_truncation)]
 
-use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../../tests/vector_blocks.rs"]
+mod vector_blocks;
+use vector_blocks::{b64_decode, load_blocks, to_hex};
 
 use quantaegis_sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
-
-fn b64_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    assert_eq!(bytes.len() % 4, 0, "invalid base64 length");
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let val = |c: u8| -> u8 {
-        match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("invalid base64 char: {c}"),
-        }
-    };
-    for chunk in bytes.as_chunks::<4>().0 {
-        let a = val(chunk[0]);
-        let b = val(chunk[1]);
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2]);
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3]);
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    out
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[usize::from(b >> 4)] as char);
-        s.push(HEX[usize::from(b & 0x0F)] as char);
-    }
-    s
-}
-
-fn load_blocks(rel_path: &str) -> Vec<BTreeMap<String, String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel_path);
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let mut blocks = Vec::new();
-    let mut cur = BTreeMap::new();
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            if !cur.is_empty() {
-                blocks.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').expect("expected key=value line");
-        cur.insert(k.to_owned(), v.to_owned());
-    }
-    if !cur.is_empty() {
-        blocks.push(cur);
-    }
-    blocks
-}
 
 #[test]
 fn nist_acvp_fips202_sha3_and_shake_aft_vectors() {
     let blocks = load_blocks("tests/vectors/acvp_fips202_sha3_shake.txt");
     let mut aft_count = 0usize;
 
-    for blk in &blocks {
+    for blk in blocks {
         if blk["type"] != "AFT" {
             continue;
         }
@@ -103,7 +36,7 @@ fn nist_acvp_fips202_sha3_and_shake_aft_vectors() {
                     h.update(part);
                 }
                 assert_eq!(h.finalize(), oneshot, "SHA3-256 streaming mismatch tc={tc}");
-                oneshot.to_vec()
+                to_hex(&oneshot)
             }
             "SHA3-512" => {
                 assert_eq!(out_len, 64);
@@ -113,7 +46,7 @@ fn nist_acvp_fips202_sha3_and_shake_aft_vectors() {
                     h.update(part);
                 }
                 assert_eq!(h.finalize(), oneshot, "SHA3-512 streaming mismatch tc={tc}");
-                oneshot.to_vec()
+                to_hex(&oneshot)
             }
             "SHAKE-128" => {
                 let mut h = Shake128::new();
@@ -126,12 +59,16 @@ fn nist_acvp_fips202_sha3_and_shake_aft_vectors() {
                     h2.update(part);
                 }
                 let mut r2 = h2.finalize_xof();
-                let mut out2 = vec![0u8; out_len];
-                for chunk in out2.chunks_mut(13) {
-                    r2.squeeze(chunk);
+                let mut chunk = [0u8; 13];
+                for expected_part in out.chunks(chunk.len()) {
+                    let actual = &mut chunk[..expected_part.len()];
+                    r2.squeeze(actual);
+                    assert_eq!(
+                        actual, expected_part,
+                        "SHAKE-128 multi-squeeze mismatch tc={tc}"
+                    );
                 }
-                assert_eq!(out2, out, "SHAKE-128 multi-squeeze mismatch tc={tc}");
-                out
+                to_hex(&out)
             }
             "SHAKE-256" => {
                 let mut h = Shake256::new();
@@ -143,17 +80,21 @@ fn nist_acvp_fips202_sha3_and_shake_aft_vectors() {
                     h2.update(part);
                 }
                 let mut r2 = h2.finalize_xof();
-                let mut out2 = vec![0u8; out_len];
-                for chunk in out2.chunks_mut(11) {
-                    r2.squeeze(chunk);
+                let mut chunk = [0u8; 11];
+                for expected_part in out.chunks(chunk.len()) {
+                    let actual = &mut chunk[..expected_part.len()];
+                    r2.squeeze(actual);
+                    assert_eq!(
+                        actual, expected_part,
+                        "SHAKE-256 multi-squeeze mismatch tc={tc}"
+                    );
                 }
-                assert_eq!(out2, out, "SHAKE-256 multi-squeeze mismatch tc={tc}");
-                out
+                to_hex(&out)
             }
             other => panic!("unexpected alg: {other}"),
         };
 
-        assert_eq!(to_hex(&got), expected, "ACVP {alg} AFT mismatch tc={tc}");
+        assert_eq!(got, expected, "ACVP {alg} AFT mismatch tc={tc}");
         aft_count += 1;
     }
 
@@ -168,7 +109,7 @@ fn nist_acvp_fips202_sha3_monte_carlo_tests() {
     let blocks = load_blocks("tests/vectors/acvp_fips202_sha3_shake.txt");
     let mut mct_count = 0usize;
 
-    for blk in &blocks {
+    for blk in blocks {
         if blk["type"] != "MCT" {
             continue;
         }
@@ -183,11 +124,17 @@ fn nist_acvp_fips202_sha3_monte_carlo_tests() {
 
         for j in 0..count {
             for _ in 0..1000 {
-                md = match alg {
-                    "SHA3-256" => Sha3_256::digest(&md).to_vec(),
-                    "SHA3-512" => Sha3_512::digest(&md).to_vec(),
+                match alg {
+                    "SHA3-256" => {
+                        let digest = Sha3_256::digest(&md);
+                        md.copy_from_slice(&digest);
+                    }
+                    "SHA3-512" => {
+                        let digest = Sha3_512::digest(&md);
+                        md.copy_from_slice(&digest);
+                    }
                     other => panic!("unexpected MCT alg: {other}"),
-                };
+                }
             }
             if j == 0 {
                 first = to_hex(&md);
@@ -209,4 +156,30 @@ fn nist_acvp_fips202_sha3_monte_carlo_tests() {
     }
 
     assert_eq!(mct_count, 2, "expected SHA3-256 and SHA3-512 MCT vectors");
+}
+
+#[test]
+fn vector_reader_handles_boundaries_and_final_record() {
+    let text = b"\r\n # head\r\nid=first\r\n# note\r\nx=a==\r\n\r\n\r\nid=last\nempty=";
+    let source = std::io::BufReader::with_capacity(3, text.as_slice());
+    let mut blocks = vector_blocks::read_blocks(source);
+    let first = blocks.next().expect("first block");
+    assert_eq!(first["id"], "first");
+    assert_eq!(first["x"], "a==");
+    let last = blocks.next().expect("final block");
+    assert_eq!(last["id"], "last");
+    assert_eq!(last["empty"], "");
+    assert!(blocks.next().is_none());
+    assert_eq!(
+        vector_blocks::read_blocks(b"# comment\n\n".as_slice()).count(),
+        0
+    );
+}
+
+#[test]
+#[should_panic(expected = "expected key=value line")]
+fn vector_reader_rejects_malformed_trailing_record() {
+    let mut blocks = vector_blocks::read_blocks(b"id=ok\n\nbroken".as_slice());
+    assert_eq!(blocks.next().expect("first block")["id"], "ok");
+    let _ = blocks.next();
 }

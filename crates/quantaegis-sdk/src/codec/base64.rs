@@ -71,97 +71,103 @@ const fn nonzero_mask(x: i16) -> i16 {
     (x | x.wrapping_neg()) >> 15
 }
 
-/// Base64-encodes `src`, passing each output character to `emit` in order.
+/// Base64-encodes `src`, passing each group of four output characters to `emit` in order.
 ///
 /// Only the position inside the input (a function of the public length) selects between data
 /// characters and `=` padding.
-pub(crate) fn encode(src: &[u8], mut emit: impl FnMut(u8)) {
+pub(crate) fn encode(src: &[u8], mut emit: impl FnMut([u8; 4])) {
     let (chunks, rem) = src.as_chunks::<3>();
     for chunk in chunks {
         let (b0, b1, b2) = (chunk[0], chunk[1], chunk[2]);
-        emit(encode_6bits(b0 >> 2));
-        emit(encode_6bits(((b0 << 4) | (b1 >> 4)) & 0x3F));
-        emit(encode_6bits(((b1 << 2) | (b2 >> 6)) & 0x3F));
-        emit(encode_6bits(b2 & 0x3F));
+        emit([
+            encode_6bits(b0 >> 2),
+            encode_6bits(((b0 << 4) | (b1 >> 4)) & 0x3F),
+            encode_6bits(((b1 << 2) | (b2 >> 6)) & 0x3F),
+            encode_6bits(b2 & 0x3F),
+        ]);
     }
     match *rem {
         [b0] => {
-            emit(encode_6bits(b0 >> 2));
-            emit(encode_6bits((b0 << 4) & 0x3F));
-            emit(b'=');
-            emit(b'=');
+            emit([
+                encode_6bits(b0 >> 2),
+                encode_6bits((b0 << 4) & 0x3F),
+                b'=',
+                b'=',
+            ]);
         }
         [b0, b1] => {
-            emit(encode_6bits(b0 >> 2));
-            emit(encode_6bits(((b0 << 4) | (b1 >> 4)) & 0x3F));
-            emit(encode_6bits((b1 << 2) & 0x3F));
-            emit(b'=');
+            emit([
+                encode_6bits(b0 >> 2),
+                encode_6bits(((b0 << 4) | (b1 >> 4)) & 0x3F),
+                encode_6bits((b1 << 2) & 0x3F),
+                b'=',
+            ]);
         }
         _ => {}
     }
 }
 
-/// Strictly decodes canonical padded base64 `src` (no whitespace) into a zeroize-on-drop buffer.
-///
-/// Rejects lengths that are not a multiple of 4, characters outside the alphabet, `=` anywhere but
-/// the final one or two positions, and non-zero unused bits in the last data character. The empty
-/// string decodes to an empty buffer. A decoded length above `max_len` is rejected before allocation.
+/// Decode exactly `len` non-whitespace characters into one zeroizing allocation.
+/// A missing character is decoded as an invalid byte. Check all quartets before
+/// reporting alphabet, padding, or unused-bit errors.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub(crate) fn decode(src: &[u8], max_len: usize) -> Result<SecretVec> {
-    let blocks = src.len() / 4;
-    if blocks * 4 != src.len() {
+pub(crate) fn decode(
+    mut src: impl DoubleEndedIterator<Item = u8> + Clone,
+    len: usize,
+    max_len: usize,
+) -> Result<SecretVec> {
+    let blocks = len / 4;
+    if blocks * 4 != len {
         return Err(Error::InvalidEncapsulationKey);
     }
     if blocks == 0 {
-        return Ok(SecretVec::with_capacity(0));
+        return if src.next().is_none() {
+            Ok(SecretVec::with_capacity(0))
+        } else {
+            Err(Error::InvalidEncapsulationKey)
+        };
     }
 
-    // Padding is only recognised in the last two characters. For well-formed input it is fixed
-    // by the public data length; the count is derived without branching on the characters.
-    let last = ct_eq_byte(src[src.len() - 1], b'=');
-    let second_last = ct_eq_byte(src[src.len() - 2], b'=') & last;
+    // For valid input the pad count depends only on the public data length.
+    let mut end = src.clone().rev();
+    let last = ct_eq_byte(end.next().unwrap_or(0), b'=');
+    let second_last = ct_eq_byte(end.next().unwrap_or(0), b'=') & last;
     let pad = usize::from(last) + usize::from(second_last);
-
     let decoded_len = blocks * 3 - pad;
     if decoded_len > max_len {
         return Err(Error::InvalidEncapsulationKey);
     }
-    let full_blocks = blocks - usize::from(pad != 0);
-    let mut out = SecretVec::with_capacity(decoded_len);
-    // Negative as soon as any decoded value is -1 (invalid) or a canonicality check fails.
+
+    let mut out = SecretVec::zeroed(decoded_len);
+    let (groups, tail) = out.as_chunks_mut::<3>();
     let mut err: i16 = 0;
-
-    for chunk in src[..full_blocks * 4].as_chunks::<4>().0 {
-        let c0 = decode_6bits(chunk[0]);
-        let c1 = decode_6bits(chunk[1]);
-        let c2 = decode_6bits(chunk[2]);
-        let c3 = decode_6bits(chunk[3]);
+    for dst in groups {
+        let c0 = decode_6bits(src.next().unwrap_or(0));
+        let c1 = decode_6bits(src.next().unwrap_or(0));
+        let c2 = decode_6bits(src.next().unwrap_or(0));
+        let c3 = decode_6bits(src.next().unwrap_or(0));
         err |= c0 | c1 | c2 | c3;
-        out.push(((c0 << 2) | (c1 >> 4)) as u8);
-        out.push(((c1 << 4) | (c2 >> 2)) as u8);
-        out.push(((c2 << 6) | c3) as u8);
+        dst[0] = ((c0 << 2) | (c1 >> 4)) as u8;
+        dst[1] = ((c1 << 4) | (c2 >> 2)) as u8;
+        dst[2] = ((c2 << 6) | c3) as u8;
     }
-
     if pad != 0 {
-        let tail = &src[full_blocks * 4..];
-        let c0 = decode_6bits(tail[0]);
-        let c1 = decode_6bits(tail[1]);
+        let c0 = decode_6bits(src.next().unwrap_or(0));
+        let c1 = decode_6bits(src.next().unwrap_or(0));
         err |= c0 | c1;
-        out.push(((c0 << 2) | (c1 >> 4)) as u8);
+        tail[0] = ((c0 << 2) | (c1 >> 4)) as u8;
         if pad == 1 {
-            let c2 = decode_6bits(tail[2]);
-            err |= c2;
-            out.push(((c1 << 4) | (c2 >> 2)) as u8);
-            // "xyz=" carries 16 bits in 18: the low 2 bits of `c2` must be zero.
-            err |= nonzero_mask(c2 & 0x03);
+            let c2 = decode_6bits(src.next().unwrap_or(0));
+            err |= c2 | nonzero_mask(c2 & 0x03);
+            tail[1] = ((c1 << 4) | (c2 >> 2)) as u8;
         } else {
-            // "xy==" carries 8 bits in 12: the low 4 bits of `c1` must be zero.
             err |= nonzero_mask(c1 & 0x0F);
         }
+        for _ in 0..pad {
+            err |= nonzero_mask(i16::from(src.next().unwrap_or(0) ^ b'='));
+        }
     }
-
-    if err < 0 {
-        // `out` is wiped on drop.
+    if err < 0 || src.next().is_some() {
         return Err(Error::InvalidEncapsulationKey);
     }
     Ok(out)
@@ -175,8 +181,31 @@ mod tests {
 
     fn enc(src: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(encoded_len(src.len()));
-        encode(src, |c| out.push(c));
+        encode(src, |group| out.extend_from_slice(&group));
         out
+    }
+
+    fn decode(input: &[u8], max: usize) -> Result<SecretVec> {
+        super::decode(input.iter().copied(), input.len(), max)
+    }
+
+    #[test]
+    fn iterator_lengths_and_padding() {
+        for len in 0..=257 {
+            let plain: Vec<_> = (0u8..=255).cycle().take(len).collect();
+            let input = enc(&plain);
+            let iter = input.iter().copied();
+            assert_eq!(
+                super::decode(iter.clone(), input.len(), len)
+                    .ok()
+                    .as_deref(),
+                Some(plain.as_slice())
+            );
+            assert!(super::decode(iter.clone(), input.len() + 4, len + 3).is_err());
+            if !input.is_empty() {
+                assert!(super::decode(iter, input.len() - 4, len).is_err());
+            }
+        }
     }
 
     fn dec(src: &[u8]) -> Option<Vec<u8>> {
@@ -268,12 +297,10 @@ mod tests {
         }
         // The canonical form of every one-byte and two-byte value is the only accepted one.
         for b in 0u8..=255 {
-            let canonical = enc(&[b]);
+            let mut tweaked = enc(&[b]);
+            let canonical = u8::try_from(decode_6bits(tweaked[1])).unwrap_or(0);
             for low in 1u8..16 {
-                let mut tweaked = canonical.clone();
-                let v = decode_6bits(tweaked[1]);
-                let v = u8::try_from(v).unwrap_or(0) | low;
-                tweaked[1] = encode_6bits(v & 0x3F);
+                tweaked[1] = encode_6bits((canonical | low) & 0x3F);
                 assert!(dec(&tweaked).is_none());
             }
         }

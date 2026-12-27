@@ -12,9 +12,11 @@
 //! 3. Every external crate originates solely from `crates.io-index` (no unpinned git/unknown registries).
 //! 4. Every package license satisfies the workspace permissive allow-list matching `deny.toml`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,16 +51,16 @@ const ALLOWED_LICENSES: &[&str] = &[
 // ============================================================================
 
 #[derive(Debug, Clone)]
-enum Json {
+enum Json<'a> {
     Null,
     Bool,
     Number,
-    Str(String),
+    Str(Cow<'a, str>),
     Array(Vec<Self>),
-    Object(Vec<(String, Self)>),
+    Object(Vec<(Cow<'a, str>, Self)>),
 }
 
-impl Json {
+impl Json<'_> {
     fn get(&self, key: &str) -> Option<&Self> {
         if let Self::Object(entries) = self {
             for (k, v) in entries {
@@ -72,7 +74,7 @@ impl Json {
 
     fn as_str(&self) -> Option<&str> {
         if let Self::Str(s) = self {
-            Some(s.as_str())
+            Some(s.as_ref())
         } else {
             None
         }
@@ -92,20 +94,17 @@ impl Json {
 }
 
 struct JsonParser<'a> {
-    bytes: &'a [u8],
+    input: &'a str,
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
+        Self { input, pos: 0 }
     }
 
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
+        while let Some(&b) = self.input.as_bytes().get(self.pos) {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
             } else {
@@ -115,11 +114,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.input.as_bytes().get(self.pos).copied()
     }
 
     fn bump(&mut self) -> Option<u8> {
-        let b = self.bytes.get(self.pos).copied()?;
+        let b = self.input.as_bytes().get(self.pos).copied()?;
         self.pos += 1;
         Some(b)
     }
@@ -133,7 +132,7 @@ impl<'a> JsonParser<'a> {
         Ok(())
     }
 
-    fn parse_value(&mut self) -> Result<Json, String> {
+    fn parse_value(&mut self) -> Result<Json<'a>, String> {
         self.skip_ws();
         match self.peek() {
             Some(b'n') => {
@@ -173,15 +172,26 @@ impl<'a> JsonParser<'a> {
         Ok(val)
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<Cow<'a, str>, String> {
         if self.bump() != Some(b'"') {
             return Err(format!("expected '\"' at byte {}", self.pos));
         }
+        // Quotes and backslashes are ASCII, so both ends of each run are
+        // UTF-8 boundaries. Only escaped strings need their own allocation.
         let mut out = String::new();
+        let mut start = self.pos;
         while let Some(b) = self.bump() {
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    let tail = &self.input[start..self.pos - 1];
+                    if out.is_empty() {
+                        return Ok(Cow::Borrowed(tail));
+                    }
+                    out.push_str(tail);
+                    return Ok(Cow::Owned(out));
+                }
                 b'\\' => {
+                    out.push_str(&self.input[start..self.pos - 1]);
                     let esc = self
                         .bump()
                         .ok_or_else(|| String::from("truncated JSON escape"))?;
@@ -215,32 +225,15 @@ impl<'a> JsonParser<'a> {
                         }
                         _ => return Err(format!("unknown JSON escape at byte {}", self.pos)),
                     }
+                    start = self.pos;
                 }
-                _ if b < 0x80 => out.push(char::from(b)),
-                _ => {
-                    // Valid UTF-8 multibyte sequence copied directly from `&str` source.
-                    let start = self.pos - 1;
-                    while let Some(&next) = self.bytes.get(self.pos) {
-                        if (next & 0xC0) == 0x80 {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let slice = self
-                        .bytes
-                        .get(start..self.pos)
-                        .ok_or_else(|| String::from("UTF-8 slice out of bounds"))?;
-                    let s = std::str::from_utf8(slice)
-                        .map_err(|_| String::from("invalid UTF-8 in JSON string"))?;
-                    out.push_str(s);
-                }
+                _ => {}
             }
         }
         Err(String::from("unterminated JSON string"))
     }
 
-    fn parse_number(&mut self) -> Result<Json, String> {
+    fn parse_number(&mut self) -> Result<Json<'a>, String> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -253,14 +246,15 @@ impl<'a> JsonParser<'a> {
             }
         }
         let slice = self
-            .bytes
+            .input
+            .as_bytes()
             .get(start..self.pos)
             .ok_or_else(|| String::from("JSON number slice error"))?;
         let _ = std::str::from_utf8(slice).map_err(|_| String::from("non-UTF-8 JSON number"))?;
         Ok(Json::Number)
     }
 
-    fn parse_array(&mut self) -> Result<Json, String> {
+    fn parse_array(&mut self) -> Result<Json<'a>, String> {
         self.bump(); // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -279,7 +273,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Json, String> {
+    fn parse_object(&mut self) -> Result<Json<'a>, String> {
         self.bump(); // '{'
         let mut entries = Vec::new();
         self.skip_ws();
@@ -306,11 +300,11 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn parse_json(input: &str) -> Result<Json, String> {
+fn parse_json(input: &str) -> Result<Json<'_>, String> {
     let mut parser = JsonParser::new(input);
     let val = parser.parse_value()?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
+    if parser.pos != parser.input.len() {
         return Err(format!("trailing bytes in JSON at offset {}", parser.pos));
     }
     Ok(val)
@@ -449,24 +443,31 @@ fn license_is_allowed(expr: &str) -> Result<bool, String> {
 // CycloneDX 1.5 SBOM Formatting
 // ============================================================================
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+/// Write quoted JSON directly into the document, copying ordinary UTF-8 in runs.
+struct JsonString<'a>(&'a str);
+
+impl std::fmt::Display for JsonString<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("\"")?;
+        let mut start = 0;
+        for (i, byte) in self.0.bytes().enumerate() {
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                continue;
             }
-            c => out.push(c),
+            out.write_str(&self.0[start..i])?;
+            match byte {
+                b'"' => out.write_str("\\\"")?,
+                b'\\' => out.write_str("\\\\")?,
+                b'\n' => out.write_str("\\n")?,
+                b'\r' => out.write_str("\\r")?,
+                b'\t' => out.write_str("\\t")?,
+                _ => write!(out, "\\u{byte:04x}")?,
+            }
+            start = i + 1;
         }
+        out.write_str(&self.0[start..])?;
+        out.write_str("\"")
     }
-    out.push('"');
-    out
 }
 
 fn layer_for_crate(name: &str) -> Option<&'static str> {
@@ -501,14 +502,17 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn normalize_notice_text(raw: &str) -> String {
-    let mut lines: Vec<&str> = raw.split('\n').map(str::trim_end).collect();
-    while lines.first().is_some_and(|l| l.is_empty()) {
-        lines.remove(0);
+    // lines() consumes CRLF as one delimiter. Also accept a lone CR.
+    let mut text = String::with_capacity(raw.len());
+    for line in raw.lines().flat_map(|line| line.split('\r')) {
+        let line = line.trim_end();
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
     }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
+    text.truncate(text.trim_end_matches('\n').len());
+    text
 }
 
 fn is_primary_notice_file(file_name: &str) -> bool {
@@ -567,7 +571,7 @@ fn collect_crate_notice_files(pkg: &PkgInfo) -> Result<Vec<(String, String)>, St
                 fname, pkg.name, pkg.version
             )
         })?;
-        let norm = normalize_notice_text(&raw.replace("\r\n", "\n").replace('\r', "\n"));
+        let norm = normalize_notice_text(&raw);
         if !norm.is_empty() {
             out.push((fname, norm));
         }
@@ -586,15 +590,16 @@ fn build_third_party_notices(pkg_list: &[PkgInfo]) -> Result<(String, usize, usi
     external.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
 
     // Deduplicate identical verbatim license/copyright texts across crates by SHA3-256 hash.
-    let mut by_hash: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    let mut by_hash: BTreeMap<[u8; 32], (String, Vec<String>)> = BTreeMap::new();
     for pkg in &external {
         for (fname, norm) in collect_crate_notice_files(pkg)? {
-            let hash = hex_lower(&Sha3_256::digest(norm.as_bytes()));
+            let hash = Sha3_256::digest(norm.as_bytes());
             let owner = format!("{} {} ({fname})", pkg.name, pkg.version);
             by_hash
                 .entry(hash)
-                .and_modify(|(_, owners)| owners.push(owner.clone()))
-                .or_insert_with(|| (norm, vec![owner]));
+                .or_insert_with(|| (norm, Vec::new()))
+                .1
+                .push(owner);
         }
     }
 
@@ -739,11 +744,11 @@ fn release_artifact_identity(
 }
 
 fn infer_pypi_version(file_name: &str, fallback: &str) -> String {
-    let parts: Vec<&str> = file_name.split('-').collect();
-    if parts.len() >= 2 && parts[0] == "quantaegis" {
-        return parts[1].trim_end_matches(".tar.gz").to_owned();
-    }
-    fallback.to_owned()
+    file_name
+        .strip_prefix("quantaegis-")
+        .and_then(|tail| tail.split('-').next())
+        .map_or(fallback, |v| v.trim_end_matches(".tar.gz"))
+        .to_owned()
 }
 
 fn write_components_and_deps(
@@ -761,27 +766,27 @@ fn write_components_and_deps(
         emitted += 1;
         sbom.push_str("    {\n");
         sbom.push_str("      \"type\": \"library\",\n");
-        let _ = writeln!(sbom, "      \"bom-ref\": {},", json_escape(&art.purl));
-        let _ = writeln!(sbom, "      \"name\": {},", json_escape(art.name));
-        let _ = writeln!(sbom, "      \"version\": {},", json_escape(&art.version));
-        let _ = writeln!(sbom, "      \"purl\": {},", json_escape(&art.purl));
+        let _ = writeln!(sbom, "      \"bom-ref\": {},", JsonString(&art.purl));
+        let _ = writeln!(sbom, "      \"name\": {},", JsonString(art.name));
+        let _ = writeln!(sbom, "      \"version\": {},", JsonString(&art.version));
+        let _ = writeln!(sbom, "      \"purl\": {},", JsonString(&art.purl));
         sbom.push_str("      \"hashes\": [\n");
         let _ = writeln!(
             sbom,
             "        {{ \"alg\": \"SHA-256\", \"content\": {} }},",
-            json_escape(&art.sha256)
+            JsonString(&art.sha256)
         );
         let _ = writeln!(
             sbom,
             "        {{ \"alg\": \"SHA3-256\", \"content\": {} }}",
-            json_escape(&art.sha3_256)
+            JsonString(&art.sha3_256)
         );
         sbom.push_str("      ],\n");
         sbom.push_str("      \"properties\": [\n");
         let _ = writeln!(
             sbom,
             "        {{ \"name\": \"quantaegis:artifact_file\", \"value\": {} }},",
-            json_escape(&art.file_name)
+            JsonString(&art.file_name)
         );
         let _ = writeln!(
             sbom,
@@ -801,12 +806,12 @@ fn write_components_and_deps(
         emitted += 1;
         sbom.push_str("    {\n");
         sbom.push_str("      \"type\": \"library\",\n");
-        let _ = writeln!(sbom, "      \"bom-ref\": {},", json_escape(&pkg.bom_ref));
-        let _ = writeln!(sbom, "      \"name\": {},", json_escape(&pkg.name));
-        let _ = writeln!(sbom, "      \"version\": {},", json_escape(&pkg.version));
-        let _ = writeln!(sbom, "      \"purl\": {},", json_escape(&pkg.bom_ref));
+        let _ = writeln!(sbom, "      \"bom-ref\": {},", JsonString(&pkg.bom_ref));
+        let _ = writeln!(sbom, "      \"name\": {},", JsonString(&pkg.name));
+        let _ = writeln!(sbom, "      \"version\": {},", JsonString(&pkg.version));
+        let _ = writeln!(sbom, "      \"purl\": {},", JsonString(&pkg.bom_ref));
         if let Some(ref desc) = pkg.description {
-            let _ = writeln!(sbom, "      \"description\": {},", json_escape(desc));
+            let _ = writeln!(sbom, "      \"description\": {},", JsonString(desc));
         }
         let _ = writeln!(
             sbom,
@@ -826,13 +831,13 @@ fn write_components_and_deps(
             let _ = writeln!(
                 sbom,
                 "      \"properties\": [{{ \"name\": \"cargo:source\", \"value\": {} }}],",
-                json_escape(src)
+                JsonString(src)
             );
         }
         let _ = writeln!(
             sbom,
             "      \"licenses\": [{{ \"expression\": {} }}]",
-            json_escape(&pkg.license)
+            JsonString(&pkg.license)
         );
         if emitted < total_components {
             sbom.push_str("    },\n");
@@ -859,14 +864,14 @@ fn write_components_and_deps(
 
 fn write_dep_edge(sbom: &mut String, src: &str, targets: &[String], has_more: bool) {
     sbom.push_str("    {\n");
-    let _ = writeln!(sbom, "      \"ref\": {},", json_escape(src));
+    let _ = writeln!(sbom, "      \"ref\": {},", JsonString(src));
     if targets.is_empty() {
         sbom.push_str("      \"dependsOn\": []\n");
     } else {
         sbom.push_str("      \"dependsOn\": [\n");
         for (t_idx, tgt) in targets.iter().enumerate() {
             let comma = if t_idx + 1 < targets.len() { "," } else { "" };
-            let _ = writeln!(sbom, "        {}{comma}", json_escape(tgt));
+            let _ = writeln!(sbom, "        {}{comma}", JsonString(tgt));
         }
         sbom.push_str("      ]\n");
     }
@@ -875,6 +880,28 @@ fn write_dep_edge(sbom: &mut String, src: &str, targets: &[String], has_more: bo
     } else {
         sbom.push_str("    }\n");
     }
+}
+
+fn artifact_hashes(mut reader: impl Read, buffer: &mut [u8]) -> io::Result<(String, String, u64)> {
+    let mut sha256 = Sha256::new();
+    let mut sha3 = Sha3_256::new();
+    let mut size = 0u64;
+    loop {
+        let n = match reader.read(buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        sha256.update(&buffer[..n]);
+        sha3.update(&buffer[..n]);
+        size += n as u64;
+    }
+    Ok((
+        hex_lower(&sha256.finalize()),
+        hex_lower(&sha3.finalize()),
+        size,
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -918,16 +945,16 @@ fn emit_release_artifact_sboms(
     }
 
     let mut artifacts: Vec<ReleaseArtifact> = Vec::with_capacity(file_paths.len());
+    let mut buffer = vec![0; 64 * 1024];
     for path in &file_paths {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("non-UTF-8 artifact filename: {}", path.display()))?
             .to_owned();
-        let data = fs::read(path)
+        let (sha256, sha3_256, size_bytes) = fs::File::open(path)
+            .and_then(|file| artifact_hashes(file, &mut buffer))
             .map_err(|e| format!("failed to read artifact {}: {e}", path.display()))?;
-        let sha256 = hex_lower(&Sha256::digest(&data));
-        let sha3_256 = hex_lower(&Sha3_256::digest(&data));
         let (name, crate_name, version, purl) =
             release_artifact_identity(&file_name, workspace_version)?;
         artifacts.push(ReleaseArtifact {
@@ -938,10 +965,11 @@ fn emit_release_artifact_sboms(
             purl,
             sha256,
             sha3_256,
-            size_bytes: data.len() as u64,
+            size_bytes,
         });
     }
 
+    drop(buffer);
     fs::create_dir_all(release_out)
         .map_err(|e| format!("failed to create {}: {e}", release_out.display()))?;
     let per_artifact_dir = release_out.join("artifacts");
@@ -949,8 +977,9 @@ fn emit_release_artifact_sboms(
         .map_err(|e| format!("failed to create {}: {e}", per_artifact_dir.display()))?;
 
     // 1. Emit per-artifact CycloneDX 1.5 SBOM (<filename>.cdx.json)
+    let mut doc = String::with_capacity(36 * 1024);
     for art in &artifacts {
-        let mut doc = String::with_capacity(36 * 1024);
+        doc.clear();
         doc.push_str("{\n");
         doc.push_str("  \"bomFormat\": \"CycloneDX\",\n");
         doc.push_str("  \"specVersion\": \"1.5\",\n");
@@ -961,33 +990,33 @@ fn emit_release_artifact_sboms(
         doc.push_str("        {\n");
         doc.push_str("          \"type\": \"application\",\n");
         doc.push_str("          \"name\": \"quantaegis-xtask-sbom\",\n");
-        let _ = writeln!(doc, "          \"version\": {}", json_escape(tool_version));
+        let _ = writeln!(doc, "          \"version\": {}", JsonString(tool_version));
         doc.push_str("        }\n");
         doc.push_str("      ]\n");
         doc.push_str("    },\n");
         doc.push_str("    \"component\": {\n");
         doc.push_str("      \"type\": \"library\",\n");
-        let _ = writeln!(doc, "      \"bom-ref\": {},", json_escape(&art.purl));
-        let _ = writeln!(doc, "      \"name\": {},", json_escape(art.name));
-        let _ = writeln!(doc, "      \"version\": {},", json_escape(&art.version));
-        let _ = writeln!(doc, "      \"purl\": {},", json_escape(&art.purl));
+        let _ = writeln!(doc, "      \"bom-ref\": {},", JsonString(&art.purl));
+        let _ = writeln!(doc, "      \"name\": {},", JsonString(art.name));
+        let _ = writeln!(doc, "      \"version\": {},", JsonString(&art.version));
+        let _ = writeln!(doc, "      \"purl\": {},", JsonString(&art.purl));
         doc.push_str("      \"hashes\": [\n");
         let _ = writeln!(
             doc,
             "        {{ \"alg\": \"SHA-256\", \"content\": {} }},",
-            json_escape(&art.sha256)
+            JsonString(&art.sha256)
         );
         let _ = writeln!(
             doc,
             "        {{ \"alg\": \"SHA3-256\", \"content\": {} }}",
-            json_escape(&art.sha3_256)
+            JsonString(&art.sha3_256)
         );
         doc.push_str("      ],\n");
         doc.push_str("      \"properties\": [\n");
         let _ = writeln!(
             doc,
             "        {{ \"name\": \"quantaegis:artifact_file\", \"value\": {} }},",
-            json_escape(&art.file_name)
+            JsonString(&art.file_name)
         );
         let _ = writeln!(
             doc,
@@ -1014,7 +1043,8 @@ fn emit_release_artifact_sboms(
     }
 
     // 2. Emit consolidated release-artifacts CycloneDX 1.5 SBOM
-    let mut bundle = String::with_capacity(48 * 1024);
+    let mut bundle = doc;
+    bundle.clear();
     bundle.push_str("{\n");
     bundle.push_str("  \"bomFormat\": \"CycloneDX\",\n");
     bundle.push_str("  \"specVersion\": \"1.5\",\n");
@@ -1028,7 +1058,7 @@ fn emit_release_artifact_sboms(
     let _ = writeln!(
         bundle,
         "          \"version\": {}",
-        json_escape(tool_version)
+        JsonString(tool_version)
     );
     bundle.push_str("        }\n");
     bundle.push_str("      ]\n");
@@ -1038,7 +1068,7 @@ fn emit_release_artifact_sboms(
     let _ = writeln!(
         bundle,
         "      \"bom-ref\": {},",
-        json_escape(&format!(
+        JsonString(&format!(
             "pkg:generic/quantaegis-release@{workspace_version}"
         ))
     );
@@ -1046,7 +1076,7 @@ fn emit_release_artifact_sboms(
     let _ = writeln!(
         bundle,
         "      \"version\": {},",
-        json_escape(workspace_version)
+        JsonString(workspace_version)
     );
     bundle.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
     bundle.push_str("    }\n");
@@ -1098,12 +1128,12 @@ pub(crate) fn workspace_member_specs() -> Result<BTreeMap<String, (String, PathB
     let raw_json = String::from_utf8(output.stdout)
         .map_err(|e| format!("`cargo metadata` output is not valid UTF-8: {e}"))?;
     let meta = parse_json(&raw_json)?;
-    let workspace_members: BTreeSet<String> = meta
+    let workspace_members: BTreeSet<&str> = meta
         .get("workspace_members")
         .and_then(Json::as_array)
         .ok_or_else(|| String::from("missing `workspace_members` in cargo metadata"))?
         .iter()
-        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .filter_map(Json::as_str)
         .collect();
     let packages = meta
         .get("packages")
@@ -1157,12 +1187,12 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
         .map_err(|e| format!("`cargo metadata` output is not valid UTF-8: {e}"))?;
     let meta = parse_json(&raw_json)?;
 
-    let workspace_members: BTreeSet<String> = meta
+    let workspace_members: BTreeSet<&str> = meta
         .get("workspace_members")
         .and_then(Json::as_array)
         .ok_or_else(|| String::from("missing `workspace_members` in cargo metadata"))?
         .iter()
-        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .filter_map(Json::as_str)
         .collect();
 
     let packages = meta
@@ -1171,21 +1201,19 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
         .ok_or_else(|| String::from("missing `packages` in cargo metadata"))?;
 
     let mut pkg_list: Vec<PkgInfo> = Vec::with_capacity(packages.len());
-    let mut id_to_bom_ref: BTreeMap<String, String> = BTreeMap::new();
-    let mut workspace_names: BTreeSet<String> = BTreeSet::new();
-    let mut license_counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Indices are valid until the component list is sorted below.
+    let mut indices = BTreeMap::new();
+    let mut name_to_ws_id = BTreeMap::new();
 
     for pkg in packages {
         let id = pkg
             .get("id")
             .and_then(Json::as_str)
-            .ok_or_else(|| String::from("package missing `id`"))?
-            .to_owned();
+            .ok_or_else(|| String::from("package missing `id`"))?;
         let name = pkg
             .get("name")
             .and_then(Json::as_str)
-            .ok_or_else(|| String::from("package missing `name`"))?
-            .to_owned();
+            .ok_or_else(|| String::from("package missing `name`"))?;
         let version = pkg
             .get("version")
             .and_then(Json::as_str)
@@ -1209,14 +1237,10 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
             .and_then(Json::as_str)
             .and_then(|p| Path::new(p).parent())
             .map(Path::to_path_buf);
-        let is_workspace = workspace_members.contains(&id);
-
-        if is_workspace {
-            workspace_names.insert(name.clone());
-        }
+        let is_workspace = workspace_members.contains(id);
 
         // Policy Rule 2: Forbid OpenSSL / native TLS linkage anywhere.
-        if FORBIDDEN_CRATES.contains(&name.as_str()) {
+        if FORBIDDEN_CRATES.contains(&name) {
             return Err(format!(
                 "forbidden crate `{name}@{version}` found in dependency tree"
             ));
@@ -1237,13 +1261,15 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
                 "crate `{name}@{version}` has unapproved or missing license `{license}`"
             ));
         }
-        *license_counts.entry(license.clone()).or_insert(0) += 1;
 
         let bom_ref = format!("pkg:cargo/{name}@{version}");
-        id_to_bom_ref.insert(id, bom_ref.clone());
+        indices.insert(id, pkg_list.len());
+        if is_workspace {
+            name_to_ws_id.insert(name, id);
+        }
         pkg_list.push(PkgInfo {
             bom_ref,
-            name,
+            name: name.to_owned(),
             version,
             license,
             source,
@@ -1253,22 +1279,8 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
         });
     }
 
-    // Build maps for transitive policy checks and reproducible SBOM graph.
-    // Membership is derived strictly from Cargo's `workspace_members` IDs (so an external
-    // source-less path dependency outside the workspace can never pass as a workspace member).
-    let mut id_to_pkg: BTreeMap<&str, &Json> = BTreeMap::new();
-    let mut id_is_workspace: BTreeMap<&str, bool> = BTreeMap::new();
-    let mut name_to_ws_id: BTreeMap<&str, &str> = BTreeMap::new();
-    for pkg in packages {
-        if let Some(id) = pkg.get("id").and_then(Json::as_str) {
-            let is_ws = workspace_members.contains(id);
-            id_to_pkg.insert(id, pkg);
-            id_is_workspace.insert(id, is_ws);
-            if is_ws && let Some(name) = pkg.get("name").and_then(Json::as_str) {
-                name_to_ws_id.insert(name, id);
-            }
-        }
-    }
+    // Membership comes strictly from Cargo's workspace IDs, including for path dependencies.
+    let by_id = |id: &str| indices.get(id).map(|&index| &pkg_list[index]);
 
     // Extract normal + build dependency edges by resolved package ID from `resolve.nodes`.
     let mut dep_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1280,21 +1292,20 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
     {
         for node in nodes {
             if let Some(id) = node.get("id").and_then(Json::as_str) {
-                if let Some(bom_ref) = id_to_bom_ref.get(id) {
+                if let Some(pkg) = by_id(id) {
                     let mut targets: Vec<String> = node
                         .get("dependencies")
                         .and_then(Json::as_array)
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|d| {
-                                    d.as_str().and_then(|s| id_to_bom_ref.get(s)).cloned()
-                                })
+                                .filter_map(|d| d.as_str().and_then(by_id))
+                                .map(|target| target.bom_ref.clone())
                                 .collect()
                         })
                         .unwrap_or_default();
                     targets.sort();
                     targets.dedup();
-                    dep_edges.insert(bom_ref.clone(), targets);
+                    dep_edges.insert(pkg.bom_ref.clone(), targets);
                 }
 
                 let nb_targets: Vec<&str> = node
@@ -1341,12 +1352,9 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
             if !visited.insert(cur_id) {
                 continue;
             }
-            if !id_is_workspace.get(cur_id).copied().unwrap_or(false) {
-                let dep_name = id_to_pkg
-                    .get(cur_id)
-                    .and_then(|p| p.get("name"))
-                    .and_then(Json::as_str)
-                    .unwrap_or(cur_id);
+            let current = by_id(cur_id);
+            if !current.is_some_and(|pkg| pkg.is_workspace) {
+                let dep_name = current.map_or(cur_id, |pkg| pkg.name.as_str());
                 return Err(format!(
                     "Layer 1 / FIPS crate `{root_name}` transitively depends on forbidden external crate `{dep_name}`"
                 ));
@@ -1366,6 +1374,13 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
             LAYER1_CRATES.len()
         ));
     }
+    // Only the owned component list and edges are needed for the output.
+    drop(normal_build_edges);
+    drop(indices);
+    drop(name_to_ws_id);
+    drop(workspace_members);
+    drop(meta);
+    drop(raw_json);
     verify_fips_resolved_no_hazmat()?;
 
     // Sort components deterministically for reproducible SBOM hashing.
@@ -1411,7 +1426,7 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
     sbom.push_str("        {\n");
     sbom.push_str("          \"type\": \"application\",\n");
     sbom.push_str("          \"name\": \"quantaegis-xtask-sbom\",\n");
-    let _ = writeln!(sbom, "          \"version\": {}", json_escape(tool_version));
+    let _ = writeln!(sbom, "          \"version\": {}", JsonString(tool_version));
     sbom.push_str("        }\n");
     sbom.push_str("      ]\n");
     sbom.push_str("    },\n");
@@ -1420,7 +1435,7 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
     let _ = writeln!(
         sbom,
         "      \"bom-ref\": {},",
-        json_escape(&format!(
+        JsonString(&format!(
             "pkg:cargo/quantaegis-workspace@{workspace_version}"
         ))
     );
@@ -1428,7 +1443,7 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
     let _ = writeln!(
         sbom,
         "      \"version\": {},",
-        json_escape(workspace_version)
+        JsonString(workspace_version)
     );
     sbom.push_str("      \"licenses\": [{ \"expression\": \"Apache-2.0\" }]\n");
     sbom.push_str("    }\n");
@@ -1480,6 +1495,8 @@ pub(crate) fn run(release_dir: Option<&str>, release_out: Option<&str>) -> Resul
         notices.len()
     );
 
+    drop(notices);
+    drop(sbom);
     if let Some(rel_dir) = release_dir {
         let out_root = release_out.map_or_else(|| out_dir.clone(), PathBuf::from);
         emit_release_artifact_sboms(
@@ -1585,7 +1602,67 @@ fn verify_fips_resolved_no_hazmat() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_tree_output_no_hazmat, release_artifact_identity};
+    use super::{
+        Cow, Json, JsonString, Read, artifact_hashes, check_tree_output_no_hazmat, io,
+        normalize_notice_text, parse_json, release_artifact_identity,
+    };
+
+    #[test]
+    fn json_strings_borrow_plain_utf8_and_round_trip_escapes() -> Result<(), String> {
+        assert!(matches!(
+            parse_json(r#""文字""#)?,
+            Json::Str(Cow::Borrowed("文字"))
+        ));
+        let value = "茶😀\\\"\n\t\r\u{1}尾";
+        let quoted = JsonString(value).to_string();
+        assert_eq!(quoted, r#""茶😀\\\"\n\t\r\u0001尾""#);
+        assert!(matches!(parse_json(&quoted)?, Json::Str(Cow::Owned(s)) if s == value));
+        assert_eq!(
+            parse_json(r#""茶\ud83d\ude00尾""#)?.as_str(),
+            Some("茶😀尾")
+        );
+        for invalid in [
+            r#""\ud800""#,
+            r#""\ud800\u0041""#,
+            r#""\udc00""#,
+            r#""漢\q""#,
+        ] {
+            assert!(parse_json(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn notice_line_endings_and_internal_blanks() {
+        assert_eq!(
+            normalize_notice_text("\r\n \r  A \r\n\rB\t\n\n"),
+            "  A\n\nB"
+        );
+        assert_eq!(normalize_notice_text(" \t\r\n\r"), "");
+        assert_eq!(normalize_notice_text("A\r\r\nB"), "A\n\nB");
+    }
+
+    #[test]
+    fn artifact_reads_handle_boundaries_interrupts_and_errors() -> io::Result<()> {
+        struct Reader(io::ErrorKind);
+        impl Read for Reader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let kind = std::mem::replace(&mut self.0, io::ErrorKind::Other);
+                Err(kind.into())
+            }
+        }
+        for size in [0, 1, 65535, 65536, 65537] {
+            let input = vec![0xAB; size];
+            let mut buffer = vec![0; 65536];
+            let result = artifact_hashes(&input[..], &mut buffer)?;
+            assert_eq!(result.2, size as u64);
+            assert_eq!(result, artifact_hashes(&input[..], &mut [0; 67])?);
+        }
+        let mut reader = Reader(io::ErrorKind::Interrupted);
+        let result = artifact_hashes(&mut reader, &mut [0; 8]);
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Other));
+        Ok(())
+    }
 
     #[test]
     fn fips_resolved_feature_check_accepts_clean_graph_and_rejects_hazmat() {

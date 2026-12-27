@@ -13,12 +13,20 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ### Added
 
+- The [Rust SDK](docs/en/sdk.md) can verify a borrowed `AgileSignatureRef` with a single key or a keyring, including metadata checks. KEM keys now support `parse_wire_bytes` and `checked_wire_header`. The new `wire_header` methods let callers write headers and payloads separately.
+- [ML-KEM](docs/en/ml-kem.md) adds `EncapsulationKeyRef`, key validation without retaining a copy, and `decaps_bytes_into` and `decaps_ciphertext_into` for caller-owned outputs. The deterministic `keygen_internal_into` and `encaps_internal_into` variants require `hazmat`. [X-Wing](docs/en/x-wing.md) adds key validation and `XWing::decaps_bytes` for borrowed ciphertext.
+- [ML-DSA](docs/en/ml-dsa.md) adds `from_seed_into`, `mu_hasher_from_bytes`, `sign_deterministic_into`, `verify_bytes`, and `verify_encoded`. [ML-DSA-65 + Ed25519](docs/en/composite.md) also supports `verify_encoded` for borrowed public keys and signatures.
+- The workspace FIPS module adds callbacks for ML-KEM key generation and encapsulation and ML-DSA key generation. The new `ml_dsa_sign_staged` and [`slh_dsa_sign_staged`](docs/en/slh-dsa.md) methods accept preallocated signature storage.
 - Standalone pure-Rust crypto migration toolkit CLI ([`tools/migrate/`](tools/migrate/README.md), `quantaegis-migrate`, independent Cargo workspace outside the root workspace, `#![forbid(unsafe_code)]`, zero OpenSSL, `deny.toml`-compliant) unifying Discover, Inventory, Rehearse, and Migrate workflows:
   - `cert-check`: offline X.509 v3 PEM/DER chain parser & auditor covering Chrome 164 / Edge 2027-03-15 ECDSA P-256 CA deprecation (distinguishing CA vs leaf keys and failing closed as `UNKNOWN` on unresolved off-wire roots unless resolved via `--root-store`), CNSA 1.0/2.0, NIST IR 8547, and CRYPTREC, rejecting private-key PEM blocks immediately.
   - `tls-probe`: pure-Rust TLS 1.3 handshake prober using `quantaegis-ml-kem` (`ML-KEM-768`) + `x25519-dalek` for live `X25519MLKEM768` (`0x11EC`) key exchange, encrypted `Certificate` flight decryption, secondary HRR PQC group probing (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `X25519Kyber768Draft00`), TLS 1.2 plaintext fallback, bounded batch concurrency, and `--deny-private-ip` SSRF guard.
   - `scan`: offline static repository scanner covering X.509 certs, SPKI/OpenSSH public keys, Nginx/Apache/Envoy/HAProxy/OpenSSL/YAML TLS configs, Python/Rust/Go/JS/TS classical crypto usage, dependency manifests, and repo private-key boundary exposure (emitting constant non-secret diagnostics without decoding or echoing key material).
   - `rehearse` & `migrate`: offline SDK `SecurityPolicy` transition dry-run emitting `quantaegis-usage-v1` JSON directly compatible with `tools/cbom/cbom.py`, plus safe no-clobber (`create_new`) `QAEN` v1 envelope inspection and `KemKeyring`-backed re-encryption (`ML-KEM-768` → `X-Wing`).
   - Table, versioned JSON (`quantaegis-cert-audit-v1`, `quantaegis-scan-v1`), OASIS SARIF 2.1.0, and OWASP CycloneDX 1.7 CBOM (`certificate`, `algorithm`, `protocol` assets using non-deprecated 1.7.2 schema fields) exporters, bilingual READMEs, updated user guides, and dedicated 3-OS CI workflow (`.github/workflows/migrate-tool.yml`).
+
+### Changed
+
+- [`Shake128::finalize_xof_into` and `Shake256::finalize_xof_into`](docs/en/rust.md) now clear the internal sponge state after writing the output so the next `update` starts a new message. Use the reader returned by `finalize_xof` to continue squeezing the same stream.
 
 ---
 

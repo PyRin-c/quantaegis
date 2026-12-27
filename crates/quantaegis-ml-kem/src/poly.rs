@@ -26,14 +26,12 @@ impl Poly {
         }
     }
 
-    /// Coefficient-wise subtraction returning a new polynomial: `self - rhs mod q`.
+    /// Coefficient-wise subtraction in place: `self -= rhs mod q`.
     #[inline]
-    pub(crate) fn sub(&self, rhs: &Self) -> Self {
-        let mut out = Self::zero();
+    pub(crate) fn sub_assign(&mut self, rhs: &Self) {
         for i in 0..N {
-            out.coeffs[i] = sub_mod(self.coeffs[i], rhs.coeffs[i]);
+            self.coeffs[i] = sub_mod(self.coeffs[i], rhs.coeffs[i]);
         }
-        out
     }
 }
 
@@ -63,14 +61,6 @@ impl<const K: usize> PolyVec<K> {
     pub(crate) const fn zero() -> Self {
         Self {
             polys: [const { Poly::zero() }; K],
-        }
-    }
-
-    /// Component-wise addition: `self += rhs mod q`.
-    #[inline]
-    pub(crate) fn add_assign(&mut self, rhs: &Self) {
-        for i in 0..K {
-            self.polys[i].add_assign(&rhs.polys[i]);
         }
     }
 }

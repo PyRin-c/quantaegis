@@ -659,32 +659,34 @@ pub(crate) fn self_test_fips202() -> Result<()> {
         0x57, 0x39,
     ];
 
-    let empty_sha3_256 = Sha3_256::digest(b"");
-    let empty_sha3_512 = Sha3_512::digest(b"");
-    let mut empty_shake128 = [0u8; 32];
-    Shake128::new().finalize_xof().squeeze(&mut empty_shake128);
-    let mut empty_shake256 = [0u8; 32];
-    Shake256::new().finalize_xof().squeeze(&mut empty_shake256);
+    // Keep each streaming reader in its own frame. All eight comparisons run.
+    #[inline(never)]
+    fn shake128_sample(input: &[u8]) -> [u8; 32] {
+        let mut out = [0; 32];
+        let mut state = Shake128::new();
+        state.update(input);
+        state.finalize_xof().squeeze(&mut out);
+        out
+    }
 
-    let abc_sha3_256 = Sha3_256::digest(b"abc");
-    let abc_sha3_512 = Sha3_512::digest(b"abc");
-    let mut abc_shake128 = [0u8; 32];
-    let mut s128 = Shake128::new();
-    s128.update(b"abc");
-    s128.finalize_xof().squeeze(&mut abc_shake128);
-    let mut abc_shake256 = [0u8; 32];
-    let mut s256 = Shake256::new();
-    s256.update(b"abc");
-    s256.finalize_xof().squeeze(&mut abc_shake256);
+    #[inline(never)]
+    fn shake256_sample(input: &[u8]) -> [u8; 32] {
+        let mut out = [0; 32];
+        let mut state = Shake256::new();
+        state.update(input);
+        state.finalize_xof().squeeze(&mut out);
+        out
+    }
 
-    let ok = ct_eq_slice(&empty_sha3_256, &EXP_EMPTY_SHA3_256)
-        & ct_eq_slice(&empty_sha3_512, &EXP_EMPTY_SHA3_512)
-        & ct_eq_slice(&empty_shake128, &EXP_EMPTY_SHAKE128)
-        & ct_eq_slice(&empty_shake256, &EXP_EMPTY_SHAKE256)
-        & ct_eq_slice(&abc_sha3_256, &EXP_ABC_SHA3_256)
-        & ct_eq_slice(&abc_sha3_512, &EXP_ABC_SHA3_512)
-        & ct_eq_slice(&abc_shake128, &EXP_ABC_SHAKE128)
-        & ct_eq_slice(&abc_shake256, &EXP_ABC_SHAKE256);
+    let ok = ct_eq_slice(&Sha3_256::digest(b""), &EXP_EMPTY_SHA3_256)
+        & ct_eq_slice(&Sha3_512::digest(b""), &EXP_EMPTY_SHA3_512)
+        & ct_eq_slice(&shake128_sample(b""), &EXP_EMPTY_SHAKE128)
+        & ct_eq_slice(&shake256_sample(b""), &EXP_EMPTY_SHAKE256)
+        & ct_eq_slice(&Sha3_256::digest(b"abc"), &EXP_ABC_SHA3_256)
+        & ct_eq_slice(&Sha3_512::digest(b"abc"), &EXP_ABC_SHA3_512)
+        & ct_eq_slice(&shake128_sample(b"abc"), &EXP_ABC_SHAKE128)
+        & ct_eq_slice(&shake256_sample(b"abc"), &EXP_ABC_SHAKE256);
+
     if ok.into_bool() {
         Ok(())
     } else {
@@ -1102,20 +1104,23 @@ mod internal_fault_and_unit_tests {
         let h_stat = table_a
             .insert(
                 KeyUsage::MlKemStatic,
-                StoredKey::MlKem768(Box::new(dk_stat)),
+                StoredKey::MlKem768(Box::new(dk_stat), KemKeyUsage::Static),
             )
             .expect("slot 0");
         assert_eq!(h_stat.algorithm(), KeyAlgorithm::MlKem768);
         let h_eph = table_a
             .insert(
                 KeyUsage::MlKemEphemeral,
-                StoredKey::MlKem768(Box::new(dk_eph1)),
+                StoredKey::MlKem768(Box::new(dk_eph1), KemKeyUsage::Ephemeral),
             )
             .expect("slot 1");
 
         let (_, dk_b) = MlKem768::keygen(&mut rng).expect("ml-kem-768 keygen");
         let _h_b = table_b
-            .insert(KeyUsage::MlKemStatic, StoredKey::MlKem768(Box::new(dk_b)))
+            .insert(
+                KeyUsage::MlKemStatic,
+                StoredKey::MlKem768(Box::new(dk_b), KemKeyUsage::Static),
+            )
             .expect("table_b slot 0");
         assert!(
             table_b
@@ -1156,7 +1161,7 @@ mod internal_fault_and_unit_tests {
         let h_new = table_a
             .insert(
                 KeyUsage::MlKemEphemeral,
-                StoredKey::MlKem768(Box::new(dk_eph2)),
+                StoredKey::MlKem768(Box::new(dk_eph2), KemKeyUsage::Ephemeral),
             )
             .expect("reuses slot 1 with bumped generation");
         assert_ne!(h_new, h_eph);

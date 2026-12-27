@@ -128,15 +128,14 @@ macro_rules! define_ml_dsa_variant {
             impl VerifyingKey {
                 /// Parses a verifying key from its exact byte encoding.
                 pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-                    if bytes.len() != PK_LEN {
-                        return Err(Error::InvalidLength {
-                            expected: PK_LEN,
-                            actual: bytes.len(),
-                        });
-                    }
-                    let mut arr = [0u8; PK_LEN];
-                    arr.copy_from_slice(bytes);
-                    Ok(Self { bytes: arr })
+                    Ok(Self::from_array(*Self::checked_bytes(bytes)?))
+                }
+
+                fn checked_bytes(bytes: &[u8]) -> Result<&[u8; PK_LEN]> {
+                    bytes.try_into().map_err(|_| Error::InvalidLength {
+                        expected: PK_LEN,
+                        actual: bytes.len(),
+                    })
                 }
 
                 /// Constructs a verifying key from a fixed-size byte array.
@@ -169,27 +168,43 @@ macro_rules! define_ml_dsa_variant {
                     MuHasher::new(&self.tr(), ctx)
                 }
 
+                /// Starts a streaming [`MuHasher`] from an encoded verifying key.
+                /// Checks the key as in [`Self::from_bytes`] before checking the context.
+                /// The hasher does not retain the input slice.
+                pub fn mu_hasher_from_bytes(pk: &[u8], ctx: &[u8]) -> Result<MuHasher> {
+                    let pk = Self::checked_bytes(pk)?;
+                    MuHasher::new(&crate::mldsa::compute_tr(pk), ctx)
+                }
+
                 /// Verifies `sig` against a precomputed 64-byte External-mu representative `mu`.
                 pub fn verify_mu(&self, mu: &[u8; MU_LEN], sig: &Signature) -> Result<()> {
-                    crate::mldsa::verify_mu_internal::<
-                        { P::K },
-                        { P::L },
-                        { P::TAU },
-                        { P::BETA },
-                        { P::GAMMA1 },
-                        { P::GAMMA2 },
-                        { P::OMEGA },
-                        { P::C_TILDE_LEN },
-                        { P::W1_LEN },
-                        PK_LEN,
-                        SIG_LEN,
-                    >(&self.bytes, mu, &sig.bytes)
+                    Self::verify_mu_raw(&self.bytes, mu, sig.as_bytes())
                 }
 
                 /// Verifies `sig` over `msg` and domain-separation context `ctx` (`|ctx| <= 255`).
                 pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &Signature) -> Result<()> {
-                    let tr = self.tr();
-                    let mu = crate::mldsa::compute_pure_mu(&tr, msg, ctx)?;
+                    self.verify_bytes(msg, ctx, sig.as_bytes())
+                }
+
+                /// Verifies a borrowed signature without copying it into a [`Signature`].
+                /// Checks that the input is exactly [`SIG_LEN`] bytes before processing the context.
+                pub fn verify_bytes(&self, msg: &[u8], ctx: &[u8], sig: &[u8]) -> Result<()> {
+                    Self::verify_encoded(&self.bytes, msg, ctx, sig)
+                }
+
+                /// Verifies directly from encoded public key and signature slices.
+                /// Checks key length, signature length, then context length, in that order.
+                pub fn verify_encoded(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Result<()> {
+                    let pk = Self::checked_bytes(pk)?;
+                    let encoded = sig.try_into().map_err(|_| Error::InvalidLength {
+                        expected: SIG_LEN,
+                        actual: sig.len(),
+                    })?;
+                    let mu = crate::mldsa::compute_pure_mu(&crate::mldsa::compute_tr(pk), msg, ctx)?;
+                    Self::verify_mu_raw(pk, &mu, encoded)
+                }
+
+                fn verify_mu_raw(pk: &[u8; PK_LEN], mu: &[u8; MU_LEN], sig: &[u8; SIG_LEN]) -> Result<()> {
                     crate::mldsa::verify_mu_internal::<
                         { P::K },
                         { P::L },
@@ -199,10 +214,10 @@ macro_rules! define_ml_dsa_variant {
                         { P::GAMMA2 },
                         { P::OMEGA },
                         { P::C_TILDE_LEN },
-                        { P::W1_LEN },
+                        { P::W1_LEN / P::K },
                         PK_LEN,
                         SIG_LEN,
-                    >(&self.bytes, &mu, &sig.bytes)
+                    >(pk, mu, sig)
                 }
             }
 
@@ -223,23 +238,19 @@ macro_rules! define_ml_dsa_variant {
                 ///
                 /// Validates that secret polynomial vectors `s1` and `s2` decode within `[−η, η]`.
                 pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-                    if bytes.len() != SK_LEN {
-                        return Err(Error::InvalidLength {
-                            expected: SK_LEN,
-                            actual: bytes.len(),
-                        });
-                    }
-                    let mut arr = [0u8; SK_LEN];
-                    arr.copy_from_slice(bytes);
-                    let res =
-                        crate::mldsa::validate_sk::<{ P::K }, { P::L }, { P::ETA }, SK_LEN>(&arr);
-                    if let Err(e) = res {
-                        arr.zeroize();
-                        return Err(e);
-                    }
-                    let secret = SecretBytes::new(arr);
-                    arr.zeroize();
-                    Ok(Self { bytes: secret })
+                    let encoded = Self::checked_bytes(bytes)?;
+                    let mut key = Self::zeroed();
+                    key.bytes.expose_secret_mut().copy_from_slice(encoded);
+                    Ok(key)
+                }
+
+                fn checked_bytes(bytes: &[u8]) -> Result<&[u8; SK_LEN]> {
+                    let encoded: &[u8; SK_LEN] = bytes.try_into().map_err(|_| Error::InvalidLength {
+                        expected: SK_LEN,
+                        actual: bytes.len(),
+                    })?;
+                    crate::mldsa::validate_sk::<{ P::K }, { P::L }, { P::ETA }, SK_LEN>(encoded)?;
+                    Ok(encoded)
                 }
 
                 /// Exposes the raw expanded signing key bytes (handle with extreme care!).
@@ -265,6 +276,14 @@ macro_rules! define_ml_dsa_variant {
                 /// Creates a streaming [`MuHasher`] bound to this signing key's public key hash `tr` and `ctx`.
                 pub fn mu_hasher(&self, ctx: &[u8]) -> Result<MuHasher> {
                     MuHasher::new(&self.tr(), ctx)
+                }
+
+                /// Starts a streaming [`MuHasher`] from an expanded signing key.
+                /// Validates the key as in [`Self::from_bytes`] before checking the context.
+                /// The hasher does not retain the input slice.
+                pub fn mu_hasher_from_bytes(sk: &[u8], ctx: &[u8]) -> Result<MuHasher> {
+                    let sk = Self::checked_bytes(sk)?;
+                    MuHasher::new(&crate::mldsa::sk_tr(sk), ctx)
                 }
 
                 /// Signs a precomputed 64-byte External-mu `mu` in hedged mode (fresh randomness).
@@ -348,6 +367,16 @@ macro_rules! define_ml_dsa_variant {
                     let mu = crate::mldsa::compute_pure_mu(&tr, msg, ctx)?;
                     let mut rnd = SecretBytes::new([0u8; RND_LEN]);
                     rng.try_fill_bytes(rnd.expose_secret_mut())?;
+                    self.sign_mu_into(&mu, rnd.expose_secret(), out_arr, matrix)
+                }
+
+                fn sign_mu_into(
+                    &self,
+                    mu: &[u8; MU_LEN],
+                    rnd: &[u8; RND_LEN],
+                    out: &mut [u8; SIG_LEN],
+                    matrix: Option<&mut [[u32; crate::params::N]]>,
+                ) -> Result<()> {
                     crate::mldsa::sign_mu_internal_into::<
                         { P::K },
                         { P::L },
@@ -358,14 +387,14 @@ macro_rules! define_ml_dsa_variant {
                         { P::GAMMA2 },
                         { P::OMEGA },
                         { P::C_TILDE_LEN },
-                        { P::W1_LEN },
+                        { P::W1_LEN / P::K },
                         SK_LEN,
                         SIG_LEN,
                     >(
                         self.bytes.expose_secret(),
-                        &mu,
-                        rnd.expose_secret(),
-                        out_arr,
+                        mu,
+                        rnd,
+                        out,
                         matrix,
                     )
                 }
@@ -385,24 +414,27 @@ macro_rules! define_ml_dsa_variant {
 
                 /// Signs `msg` with context `ctx` in deterministic mode (`rnd = [0; 32]`, FIPS 204).
                 pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Signature> {
-                    let rnd = [0u8; RND_LEN];
-                    let tr = self.tr();
-                    let mu = crate::mldsa::compute_pure_mu(&tr, msg, ctx)?;
-                    let bytes = crate::mldsa::sign_mu_internal::<
-                        { P::K },
-                        { P::L },
-                        { P::ETA },
-                        { P::TAU },
-                        { P::BETA },
-                        { P::GAMMA1 },
-                        { P::GAMMA2 },
-                        { P::OMEGA },
-                        { P::C_TILDE_LEN },
-                        { P::W1_LEN },
-                        SK_LEN,
-                        SIG_LEN,
-                    >(self.bytes.expose_secret(), &mu, &rnd)?;
+                    let mut bytes = [0u8; SIG_LEN];
+                    self.sign_deterministic_into(msg, ctx, &mut bytes)?;
                     Ok(Signature { bytes })
+                }
+
+                /// Signs deterministically as in [`Self::sign_deterministic`] directly into
+                /// `sig_out`. The buffer must be exactly [`SIG_LEN`] bytes. Length is checked
+                /// before context processing, and errors leave the buffer unchanged.
+                pub fn sign_deterministic_into(
+                    &self,
+                    msg: &[u8],
+                    ctx: &[u8],
+                    sig_out: &mut [u8],
+                ) -> Result<()> {
+                    let actual = sig_out.len();
+                    let out = sig_out.try_into().map_err(|_| Error::InvalidLength {
+                        expected: SIG_LEN,
+                        actual,
+                    })?;
+                    let mu = crate::mldsa::compute_pure_mu(&self.tr(), msg, ctx)?;
+                    self.sign_mu_into(&mu, &[0u8; RND_LEN], out, None)
                 }
             }
 
@@ -484,20 +516,8 @@ macro_rules! define_ml_dsa_variant {
                 mu: &[u8; MU_LEN],
                 rnd: &[u8; RND_LEN],
             ) -> Result<Signature> {
-                let bytes = crate::mldsa::sign_mu_internal::<
-                    { P::K },
-                    { P::L },
-                    { P::ETA },
-                    { P::TAU },
-                    { P::BETA },
-                    { P::GAMMA1 },
-                    { P::GAMMA2 },
-                    { P::OMEGA },
-                    { P::C_TILDE_LEN },
-                    { P::W1_LEN },
-                    SK_LEN,
-                    SIG_LEN,
-                >(sk.expose_bytes(), mu, rnd)?;
+                let mut bytes = [0u8; SIG_LEN];
+                sk.sign_mu_into(mu, rnd, &mut bytes, None)?;
                 Ok(Signature { bytes })
             }
 
@@ -550,19 +570,7 @@ macro_rules! define_ml_dsa_variant {
                     mu: &[u8; MU_LEN],
                     sig: &Signature,
                 ) -> Result<()> {
-                    crate::mldsa::verify_mu_internal::<
-                        { P::K },
-                        { P::L },
-                        { P::TAU },
-                        { P::BETA },
-                        { P::GAMMA1 },
-                        { P::GAMMA2 },
-                        { P::OMEGA },
-                        { P::C_TILDE_LEN },
-                        { P::W1_LEN },
-                        PK_LEN,
-                        SIG_LEN,
-                    >(vk.as_bytes(), mu, sig.as_bytes())
+                    vk.verify_mu(mu, sig)
                 }
             }
         }
@@ -576,12 +584,23 @@ macro_rules! define_ml_dsa_variant {
             /// FIPS 204 seed `xi` (recommended format in RFC 9881).
             ///
             /// Note: returning `SigningKey` by value in safe Rust can leave an unzeroized copy in
-            /// the callee's return staging slot; FIPS/zeroization-critical callers should prefer
-            /// [`Self::keygen_into`] directly into caller-owned storage.
+            /// the callee's return staging slot. For caller-owned storage use
+            /// [`Self::from_seed_into`] with a seed or [`Self::keygen_into`] with fresh randomness.
             pub fn from_seed(
                 seed: &[u8; SEED_LEN],
             ) -> ($mod_name::VerifyingKey, $mod_name::SigningKey) {
                 $mod_name::keygen_raw(seed)
+            }
+
+            /// Derives the same keys as [`Self::from_seed`] directly in caller-owned storage.
+            /// Both outputs are fully overwritten. The caller retains the secret seed and
+            /// is responsible for clearing it when no longer needed.
+            pub fn from_seed_into(
+                seed: &[u8; SEED_LEN],
+                vk_out: &mut $mod_name::VerifyingKey,
+                sk_out: &mut $mod_name::SigningKey,
+            ) {
+                $mod_name::keygen_raw_into(seed, vk_out, sk_out);
             }
 
             /// Generates a fresh key pair directly into caller-owned storage and volatile-zeroizes
@@ -643,16 +662,10 @@ macro_rules! define_ml_dsa_variant {
             fn keygen<R: CryptoRng + ?Sized>(
                 rng: &mut R,
             ) -> Result<(Self::VerifyingKey, Self::SigningKey)> {
-                let mut res = Ok((
-                    $mod_name::VerifyingKey::zeroed(),
-                    $mod_name::SigningKey::zeroed(),
-                ));
-                if let Ok((ref mut vk, ref mut sk)) = res
-                    && let Err(e) = Self::keygen_into(rng, vk, sk)
-                {
-                    res = Err(e);
-                }
-                res
+                // Do not construct (and then clear) a key pair on RNG failure.
+                let mut xi = SecretBytes::new([0u8; SEED_LEN]);
+                rng.try_fill_bytes(xi.expose_secret_mut())?;
+                Ok($mod_name::keygen_raw(xi.expose_secret()))
             }
 
             fn sign<R: CryptoRng + ?Sized>(
@@ -704,6 +717,50 @@ define_ml_dsa_variant! {
 #[allow(clippy::expect_used)]
 mod streaming_mu_tests {
     use super::*;
+
+    #[test]
+    fn streaming_from_bytes_checks_keys_before_context() {
+        macro_rules! check {
+            ($alg:ident, $variant:ident) => {{
+                use $variant::{SigningKey, VerifyingKey};
+                let (vk, sk) = $alg::from_seed(&[0x24; SEED_LEN]);
+                let pk = vk.as_bytes();
+                let raw = sk.expose_bytes();
+                let ctx = [0x11; 255];
+                let mut public = VerifyingKey::mu_hasher_from_bytes(pk, &ctx).expect("valid pk");
+                let mut private = SigningKey::mu_hasher_from_bytes(raw, &ctx).expect("valid sk");
+                let mut owned = sk.mu_hasher(&ctx).expect("valid ctx");
+                public.update(b"stream");
+                private.update(b"str");
+                private.update(b"eam");
+                owned.update(b"stream");
+                let expected = owned.finalize();
+                assert_eq!(public.finalize(), expected);
+                assert_eq!(private.finalize(), expected);
+
+                let long = &[0; 256];
+                let short = &pk[1..];
+                assert_eq!(
+                    VerifyingKey::mu_hasher_from_bytes(short, long).err(),
+                    VerifyingKey::from_bytes(short).err()
+                );
+                let invalid = &[0xff; $variant::SK_LEN];
+                for bad in [&raw[1..], invalid.as_slice()] {
+                    let err = SigningKey::from_bytes(bad).expect_err("invalid key");
+                    assert_eq!(SigningKey::mu_hasher_from_bytes(bad, long).err(), Some(err));
+                }
+                let ctx_err = Some(Error::ContextTooLong {
+                    max: 255,
+                    actual: 256,
+                });
+                assert_eq!(VerifyingKey::mu_hasher_from_bytes(pk, long).err(), ctx_err);
+                assert_eq!(SigningKey::mu_hasher_from_bytes(raw, long).err(), ctx_err);
+            }};
+        }
+        check!(MlDsa44, ml_dsa_44);
+        check!(MlDsa65, ml_dsa_65);
+        check!(MlDsa87, ml_dsa_87);
+    }
 
     #[test]
     fn streaming_mu_hasher_matches_oneshot_pure_ml_dsa() {

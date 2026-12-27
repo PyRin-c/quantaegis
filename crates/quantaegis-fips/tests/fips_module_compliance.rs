@@ -366,10 +366,13 @@ fn approved_ml_kem_static_ephemeral_and_error_handling() {
 
         // Invalid encapsulation key (modulus violation: 0xFF bytes) is a normal error.
         let bad_ek = vec![0xFFu8; param.ek_len()];
+        let previous_ct = ct.clone();
         assert_eq!(
             m.ml_kem_encaps(param, &bad_ek, &mut ct, &mut ss_wrong),
             Err(Error::InvalidEncapsulationKey)
         );
+        assert_eq!(ct, previous_ct);
+        assert_eq!(ss_wrong, [0xEE; 32]);
         assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
 
         // 2. Ephemeral single-use keygen + rejection by static decaps + single-use consumption.
@@ -411,6 +414,7 @@ fn approved_ml_kem_static_ephemeral_and_error_handling() {
             m.ml_kem_decaps_ephemeral(h_eph_bad, &ct_eph[..10], &mut ss_wrong),
             Err(Error::InvalidLength { .. })
         ));
+        assert_eq!(ss_wrong, [0xEE; 32]);
         assert_eq!(
             m.ml_kem_decaps_ephemeral(h_eph_bad, &ct_eph, &mut ss_wrong),
             Err(Error::PolicyViolation)
@@ -453,6 +457,25 @@ fn approved_ml_dsa_all_parameter_sets_and_error_handling() {
             Err(Error::InvalidSignature)
         );
         let long_ctx = [0x41u8; 256];
+        // The service checks the context first, then the encoded key and signature.
+        assert!(matches!(
+            m.ml_dsa_verify(param, &[], b"msg", &long_ctx, &[]),
+            Err(Error::ContextTooLong { .. })
+        ));
+        assert_eq!(
+            m.ml_dsa_verify(param, &[], b"msg", b"", &[]),
+            Err(Error::InvalidLength {
+                expected: param.pk_len(),
+                actual: 0
+            })
+        );
+        assert_eq!(
+            m.ml_dsa_verify(param, &vk, b"msg", b"", &[]),
+            Err(Error::InvalidLength {
+                expected: param.sig_len(),
+                actual: 0
+            })
+        );
         assert_eq!(
             m.ml_dsa_sign(h_sk, b"msg", &long_ctx, &mut sig),
             Err(Error::ContextTooLong {
@@ -496,16 +519,152 @@ fn approved_slh_dsa_all_6_parameter_sets_and_error_handling() {
             .expect("slh-dsa verify ok");
 
         // Tampered signature returns InvalidSignature while keeping OperationalApproved.
-        let mut bad_sig = sig.clone();
-        bad_sig[0] ^= 0x01;
+        sig[0] ^= 0x01;
         assert_eq!(
-            m.slh_dsa_verify(param, &vk, b"fips-205-payload", b"ctx-slh", &bad_sig),
+            m.slh_dsa_verify(param, &vk, b"fips-205-payload", b"ctx-slh", &sig),
             Err(Error::InvalidSignature)
         );
         assert_eq!(m.show_status().state, FipsModuleState::OperationalApproved);
 
         m.destroy_handle(h_sk).expect("destroy slh sk");
     }
+}
+
+#[test]
+fn public_output_callbacks_are_single_commit_and_keep_errors_private() {
+    let mut m = new_operational_module(0xA11C_E000);
+    let p = MlKemParam::MlKem768;
+    let mut ek = vec![0; p.ek_len()];
+    let mut ct = vec![0; p.ct_len()];
+    let mut ss = [0xa5; 32];
+    let mut calls = 0;
+    let (h, _) = m
+        .ml_kem_keygen_with(p, KemKeyUsage::Static, ek.len(), |key| {
+            ek.copy_from_slice(key);
+            calls += 1;
+        })
+        .expect("keygen");
+    assert!(
+        m.ml_kem_encaps_with(p, &ek, ct.len() - 1, &mut ss, |_| calls += 1)
+            .is_err()
+    );
+    assert!(
+        m.ml_kem_encaps_with(p, &ek[..ek.len() - 1], ct.len(), &mut ss, |_| calls += 1)
+            .is_err()
+    );
+    assert_eq!(ss, [0xa5; 32]);
+    m.ml_kem_encaps_with(p, &ek, ct.len(), &mut ss, |bytes| {
+        ct.copy_from_slice(bytes);
+        calls += 1;
+    })
+    .expect("encaps");
+    let mut recovered = [0; 32];
+    m.ml_kem_decaps(h, &ct, &mut recovered).expect("decaps");
+    assert!(
+        ss.as_slice() == recovered.as_slice(),
+        "shared secret mismatch"
+    );
+    m.destroy_handle(h).expect("destroy");
+    assert_eq!(calls, 2);
+
+    let p = MlDsaParam::MlDsa65;
+    let mut vk = vec![0; p.pk_len()];
+    let (h, _) = m
+        .ml_dsa_keygen_with(p, vk.len(), |key| {
+            vk.copy_from_slice(key);
+            calls += 1;
+        })
+        .expect("keygen");
+    let mut sig = vec![0; p.sig_len()];
+    let stage = vec![0x7b; sig.len()];
+    let original = stage.as_ptr();
+    m.ml_dsa_sign_staged(h, b"message", b"", stage, |bytes| {
+        assert_eq!(original, bytes.as_ptr());
+        sig.copy_from_slice(bytes);
+        calls += 1;
+    })
+    .expect("sign");
+    m.ml_dsa_verify(p, &vk, b"message", b"", &sig)
+        .expect("verify");
+    assert!(
+        m.ml_dsa_sign_staged(h, b"", &[0; 256], vec![0; sig.len()], |_| calls += 1)
+            .is_err()
+    );
+    assert!(
+        m.ml_dsa_sign_staged(h, b"", b"", vec![0; sig.len() - 1], |_| calls += 1)
+            .is_err()
+    );
+    m.destroy_handle(h).expect("destroy");
+    assert!(
+        m.ml_dsa_sign_staged(h, b"", b"", vec![0; sig.len()], |_| calls += 1)
+            .is_err()
+    );
+    assert_eq!(calls, 4);
+    assert_eq!(m.show_status().active_handles, 0);
+}
+
+#[test]
+#[allow(clippy::panic)] // Inject a failure inside the output callback.
+fn keygen_callback_unwind_leaves_no_registered_key() {
+    let mut m = new_operational_module(0xA11C_E001);
+    let p = MlKemParam::MlKem512;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = m.ml_kem_keygen_with(p, KemKeyUsage::Static, p.ek_len(), |_| {
+            panic!("simulated sink failure");
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(m.show_status().state, FipsModuleState::ErrorState);
+    assert_eq!(m.show_status().active_handles, 0);
+}
+
+#[test]
+fn staged_slh_dsa_reuses_storage_and_only_commits_after_success() {
+    let mut m = new_operational_module(0xABCD_0005);
+    let p = SlhDsaParam::Shake256f;
+    let mut vk = vec![0; p.pk_len()];
+    let (h, _) = m.slh_dsa_keygen(p, &mut vk).expect("generate");
+    let buf = vec![0xa5; p.sig_len()];
+    let ptr = buf.as_ptr();
+    let mut sig = vec![0; p.sig_len()];
+    let ind = m
+        .slh_dsa_sign_staged(h, b"msg", b"ctx", buf, |result| {
+            assert_eq!(ptr, result.as_ptr());
+            sig.copy_from_slice(result);
+        })
+        .expect("sign");
+    assert_eq!(
+        ind,
+        ServiceIndicator::Approved {
+            standard: "FIPS 205"
+        }
+    );
+    m.slh_dsa_verify(p, &vk, b"msg", b"ctx", &sig)
+        .expect("verify");
+    let mut called = false;
+    let mut attempt = |m: &mut FipsModule<TestIntegrity, TestParentRbg>, ctx: &[u8], len| {
+        m.slh_dsa_sign_staged(h, b"msg", ctx, vec![0; len], |_| called = true)
+    };
+    assert_eq!(
+        attempt(&mut m, &[], p.sig_len() - 1),
+        Err(Error::InvalidLength {
+            expected: p.sig_len(),
+            actual: p.sig_len() - 1,
+        })
+    );
+    assert_eq!(
+        attempt(&mut m, &[1; 256], p.sig_len()),
+        Err(Error::ContextTooLong {
+            max: 255,
+            actual: 256,
+        })
+    );
+    m.destroy_handle(h).expect("destroy");
+    assert_eq!(
+        attempt(&mut m, &[], p.sig_len()),
+        Err(Error::PolicyViolation)
+    );
+    assert!(!called);
 }
 
 #[test]
@@ -633,57 +792,70 @@ fn scheduled_periodic_self_test_failure_through_integrity_verifier_locks_module(
 fn shake_streaming_matches_oneshot_across_chunk_and_rate_boundaries() {
     let mut m = new_operational_module(0x5A4E_0001);
     let messages: [&[u8]; 3] = [b"", b"abc", &[0xA3u8; 200]];
-    let lengths = [0usize, 1, 32, 48, 136, 168, 1023, 1024, 1025, 2048, 4097];
+    let lengths = [
+        0usize, 1, 32, 48, 127, 128, 129, 136, 168, 256, 1023, 1024, 1025, 2048, 4097,
+    ];
 
+    let max_len = *lengths.iter().max().expect("nonempty length list");
+    let mut reference = vec![0u8; max_len];
+    let mut output = vec![0u8; max_len];
     for msg in messages {
         for &len in &lengths {
             // SHAKE128: slice API and streaming API both match reference one-shot XOF.
-            let mut expected128 = vec![0u8; len];
-            quantaegis_sha3::Shake128::xof(msg, &mut expected128);
+            let expected = &mut reference[..len];
+            expected.fill(0);
+            quantaegis_sha3::Shake128::xof(msg, expected);
 
-            let mut actual128 = vec![0x5Au8; len];
-            let ind = m.shake128(msg, &mut actual128).expect("shake128");
+            let actual = &mut output[..len];
+            actual.fill(0x5A);
+            let ind = m.shake128(msg, actual).expect("shake128");
             assert_eq!(
                 ind,
                 ServiceIndicator::Approved {
                     standard: "FIPS 202"
                 }
             );
-            assert_eq!(actual128, expected128);
+            assert_eq!(actual, expected);
 
-            let mut streamed128 = Vec::with_capacity(len);
+            let mut offset = 0;
             let ind_stream = m
                 .shake128_stream(msg, len, |chunk| {
                     assert_ne!(chunk, []);
-                    streamed128.extend_from_slice(chunk);
+                    assert_eq!(chunk.len(), (len - offset).min(1024));
+                    assert_eq!(chunk, &expected[offset..offset + chunk.len()]);
+                    offset += chunk.len();
                 })
                 .expect("shake128_stream");
             assert_eq!(ind_stream, ind);
-            assert_eq!(streamed128, expected128);
+            assert_eq!(offset, len);
 
             // SHAKE256: slice API and streaming API both match reference one-shot XOF.
-            let mut expected256 = vec![0u8; len];
-            quantaegis_sha3::Shake256::xof(msg, &mut expected256);
+            let expected = &mut reference[..len];
+            expected.fill(0);
+            quantaegis_sha3::Shake256::xof(msg, expected);
 
-            let mut actual256 = vec![0xA5u8; len];
-            let ind = m.shake256(msg, &mut actual256).expect("shake256");
+            let actual = &mut output[..len];
+            actual.fill(0xA5);
+            let ind = m.shake256(msg, actual).expect("shake256");
             assert_eq!(
                 ind,
                 ServiceIndicator::Approved {
                     standard: "FIPS 202"
                 }
             );
-            assert_eq!(actual256, expected256);
+            assert_eq!(actual, expected);
 
-            let mut streamed256 = Vec::with_capacity(len);
+            let mut offset = 0;
             let ind_stream = m
                 .shake256_stream(msg, len, |chunk| {
                     assert_ne!(chunk, []);
-                    streamed256.extend_from_slice(chunk);
+                    assert_eq!(chunk.len(), (len - offset).min(1024));
+                    assert_eq!(chunk, &expected[offset..offset + chunk.len()]);
+                    offset += chunk.len();
                 })
                 .expect("shake256_stream");
             assert_eq!(ind_stream, ind);
-            assert_eq!(streamed256, expected256);
+            assert_eq!(offset, len);
         }
     }
 }

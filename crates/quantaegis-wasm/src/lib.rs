@@ -16,7 +16,7 @@
 use core::slice;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 
-use quantaegis_core::{CryptoRng, Error, Kem, Result, Signature, Zeroize};
+use quantaegis_core::{CryptoRng, Error, Kem, Result, SharedSecret, Signature, Zeroize};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
@@ -125,6 +125,36 @@ unsafe fn write_u32_out(ptr: *mut u32, value: u32) -> core::result::Result<(), i
 unsafe fn write_len_out(ptr: *mut u32, len: usize) -> core::result::Result<(), i32> {
     let len_u32 = u32::try_from(len).map_err(|_| -2)?;
     unsafe { write_u32_out(ptr, len_u32) }
+}
+
+// The caller validates the nonempty payload and supplies writable output and
+// length pointers (unless null). The header is local, disjoint from the output.
+// The payload can be in the destination buffer, with no active borrow at write time.
+unsafe fn write_key_output(
+    header: &[u8],
+    payload: *const u8,
+    payload_len: usize,
+    out: *mut u8,
+    cap: usize,
+    written: *mut u32,
+) -> core::result::Result<(), i32> {
+    if written.is_null() {
+        return Err(-1);
+    }
+    let len = header.len().checked_add(payload_len).ok_or(-2)?;
+    if cap > MAX_SLICE_LEN || len > cap {
+        return Err(-2);
+    }
+    if out.is_null() {
+        return Err(-1);
+    }
+    // SAFETY: the checked ranges fit. Move first so prepending the header
+    // cannot overwrite an overlapping input before it has been read.
+    unsafe {
+        core::ptr::copy(payload, out.add(header.len()), payload_len);
+        core::ptr::copy_nonoverlapping(header.as_ptr(), out, header.len());
+        write_len_out(written, len)
+    }
 }
 
 unsafe fn write_var_out(
@@ -271,22 +301,16 @@ pub unsafe extern "C" fn quantaegis_wasm_zeroize_free(ptr: *mut u8, len: usize) 
     unsafe { quantaegis_wasm_free(ptr, len) };
 }
 
-/// Overwrites `depth * 16 KiB` of unused shadow stack below the current WASM stack frame
-/// using `Zeroize`, clearing transient secret copies left
-/// by earlier Rust/LLVM stack frames in linear memory.
-///
-/// The post-recursion zeroize prevents tail-call optimization so all `depth` stack frames are
-/// guaranteed to be materialized downward through the `wasm32` shadow stack.
+/// Use one contiguous frame so the wipe needs no recursive calls.
+/// Keep the zeroization barrier in the common byte-slice implementation.
 #[inline(never)]
-fn scrub_stack_frames(depth: usize) {
-    let mut frame = [0u8; 16 * 1024];
+#[allow(
+    clippy::large_stack_arrays,
+    reason = "Only a stack allocation can scrub the WASM shadow stack"
+)]
+fn scrub_stack_frames() {
+    let mut frame = [0u8; 128 * 1024];
     frame.zeroize();
-    core::hint::black_box(&frame);
-    if depth > 1 {
-        scrub_stack_frames(depth - 1);
-    }
-    frame.zeroize();
-    core::hint::black_box(&frame);
 }
 
 /// Scrubs up to 128 KiB of the WASM shadow stack in linear memory after secret-handling calls.
@@ -296,7 +320,7 @@ fn scrub_stack_frames(depth: usize) {
 /// both this 128 KiB scrub window and the default 1 MiB `wasm32` shadow stack.
 #[unsafe(no_mangle)]
 pub extern "C" fn quantaegis_wasm_scrub_stack() {
-    scrub_stack_frames(8);
+    scrub_stack_frames();
 }
 
 /// Computes `SHA3-256(input)` into 32-byte `out`.
@@ -385,10 +409,11 @@ macro_rules! define_wasm_ml_kem {
                 Err(rc) => return rc,
             };
             let mut rng = HostRng;
-            let (ek, dk) = match $scheme::keygen(&mut rng) {
-                Ok(p) => p,
-                Err(e) => return map_err(e),
-            };
+            let mut ek = $mod_name::EncapsulationKey::zeroed();
+            let mut dk = $mod_name::DecapsulationKey::zeroed();
+            if let Err(e) = $scheme::keygen_into(&mut rng, &mut ek, &mut dk) {
+                return map_err(e);
+            }
             ek_dst.copy_from_slice(ek.as_bytes());
             dk_dst.copy_from_slice(dk.expose_bytes());
             0
@@ -416,15 +441,16 @@ macro_rules! define_wasm_ml_kem {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
-            let parsed_ek = match $mod_name::EncapsulationKey::from_bytes(ek_bytes) {
+            let parsed_ek = match $mod_name::EncapsulationKeyRef::from_bytes(ek_bytes) {
                 Ok(v) => v,
                 Err(e) => return map_err(e),
             };
             let mut rng = HostRng;
-            let (ct, ss) = match $scheme::encaps(&parsed_ek, &mut rng) {
-                Ok(p) => p,
-                Err(e) => return map_err(e),
-            };
+            let mut ct = $mod_name::Ciphertext::zeroed();
+            let mut ss = SharedSecret::new([0; 32]);
+            if let Err(e) = parsed_ek.encaps_into(&mut rng, &mut ct, &mut ss) {
+                return map_err(e);
+            }
             ct_dst.copy_from_slice(ct.as_bytes());
             ss_dst.copy_from_slice(ss.expose_secret());
             0
@@ -452,18 +478,10 @@ macro_rules! define_wasm_ml_kem {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
-            let parsed_dk = match $mod_name::DecapsulationKey::from_bytes(dk_bytes) {
-                Ok(v) => v,
-                Err(e) => return map_err(e),
-            };
-            let parsed_ct = match $mod_name::Ciphertext::from_bytes(ct_bytes) {
-                Ok(v) => v,
-                Err(e) => return map_err(e),
-            };
-            let ss = match $scheme::decaps(&parsed_dk, &parsed_ct) {
-                Ok(s) => s,
-                Err(e) => return map_err(e),
-            };
+            let mut ss = SharedSecret::new([0; 32]);
+            if let Err(e) = $scheme::decaps_bytes_into(dk_bytes, ct_bytes, &mut ss) {
+                return map_err(e);
+            }
             ss_dst.copy_from_slice(ss.expose_secret());
             0
         }
@@ -475,8 +493,8 @@ macro_rules! define_wasm_ml_kem {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
-            match $mod_name::EncapsulationKey::from_bytes(ek_bytes) {
-                Ok(_) => 0,
+            match $mod_name::EncapsulationKey::validate_bytes(ek_bytes) {
+                Ok(()) => 0,
                 Err(e) => map_err(e),
             }
         }
@@ -488,8 +506,8 @@ macro_rules! define_wasm_ml_kem {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
-            match $mod_name::DecapsulationKey::from_bytes(dk_bytes) {
-                Ok(_) => 0,
+            match $mod_name::DecapsulationKey::validate_bytes(dk_bytes) {
+                Ok(()) => 0,
                 Err(e) => map_err(e),
             }
         }
@@ -682,11 +700,7 @@ pub unsafe extern "C" fn quantaegis_wasm_xwing_decaps(
         Ok(v) => v,
         Err(e) => return map_err(e),
     };
-    let parsed_ct = match xwing::Ciphertext::from_bytes(ct_bytes) {
-        Ok(v) => v,
-        Err(e) => return map_err(e),
-    };
-    let ss = match XWing::decaps(&parsed_dk, &parsed_ct) {
+    let ss = match XWing::decaps_bytes(&parsed_dk, ct_bytes) {
         Ok(s) => s,
         Err(e) => return map_err(e),
     };
@@ -701,8 +715,8 @@ pub unsafe extern "C" fn quantaegis_wasm_xwing_validate_ek(ek: *const u8, ek_len
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    match xwing::EncapsulationKey::from_bytes(ek_bytes) {
-        Ok(_) => 0,
+    match xwing::EncapsulationKey::validate_bytes(ek_bytes) {
+        Ok(()) => 0,
         Err(e) => map_err(e),
     }
 }
@@ -750,12 +764,30 @@ pub unsafe extern "C" fn quantaegis_wasm_agile_kem_keygen(
         Ok(v) => v,
         Err(e) => return map_err(e),
     };
-    let pk_wire = kp.public.to_wire_bytes();
-    let sk_wire = SecretVec(kp.secret.expose_wire_bytes());
-    if let Err(rc) = unsafe { write_var_out(&pk_wire, pk_out, pk_cap, pk_len_out) } {
+    let ek = kp.public.raw_bytes();
+    let dk = kp.secret.expose_raw_bytes();
+    if let Err(rc) = unsafe {
+        write_key_output(
+            &kp.public.wire_header(),
+            ek.as_ptr(),
+            ek.len(),
+            pk_out,
+            pk_cap,
+            pk_len_out,
+        )
+    } {
         return rc;
     }
-    if let Err(rc) = unsafe { write_var_out(&sk_wire.0, sk_out, sk_cap, sk_len_out) } {
+    if let Err(rc) = unsafe {
+        write_key_output(
+            &kp.secret.wire_header(),
+            dk.as_ptr(),
+            dk.len(),
+            sk_out,
+            sk_cap,
+            sk_len_out,
+        )
+    } {
         return rc;
     }
     0
@@ -858,11 +890,11 @@ pub unsafe extern "C" fn quantaegis_wasm_agile_kem_inspect_public_key(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    let parsed_pk = match AgilePublicKey::from_wire_bytes(policy, pk_bytes) {
+    let (alg, _) = match AgilePublicKey::parse_wire_bytes(policy, pk_bytes) {
         Ok(v) => v,
         Err(e) => return map_err(e),
     };
-    match unsafe { write_u32_out(kem_wire_id_out, u32::from(parsed_pk.algorithm().wire_id())) } {
+    match unsafe { write_u32_out(kem_wire_id_out, u32::from(alg.wire_id())) } {
         Ok(()) => 0,
         Err(rc) => rc,
     }
@@ -913,12 +945,11 @@ pub unsafe extern "C" fn quantaegis_wasm_agile_kem_public_from_raw(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    let pk = match AgilePublicKey::from_raw(policy, kem, raw_bytes) {
+    let header = match AgilePublicKey::checked_wire_header(policy, kem, raw_bytes) {
         Ok(v) => v,
         Err(e) => return map_err(e),
     };
-    let wire = pk.to_wire_bytes();
-    match unsafe { write_var_out(&wire, pk_out, pk_cap, pk_len_out) } {
+    match unsafe { write_key_output(&header, raw_ek, raw_ek_len, pk_out, pk_cap, pk_len_out) } {
         Ok(()) => 0,
         Err(rc) => rc,
     }
@@ -948,12 +979,11 @@ pub unsafe extern "C" fn quantaegis_wasm_agile_kem_secret_from_raw(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    let sk = match AgileSecretKey::from_raw(policy, kem, raw_bytes) {
+    let header = match AgileSecretKey::checked_wire_header(policy, kem, raw_bytes) {
         Ok(v) => v,
         Err(e) => return map_err(e),
     };
-    let wire = SecretVec(sk.expose_wire_bytes());
-    match unsafe { write_var_out(&wire.0, sk_out, sk_cap, sk_len_out) } {
+    match unsafe { write_key_output(&header, raw_dk, raw_dk_len, sk_out, sk_cap, sk_len_out) } {
         Ok(()) => 0,
         Err(rc) => rc,
     }
@@ -977,11 +1007,12 @@ pub unsafe extern "C" fn quantaegis_wasm_agile_kem_public_to_raw(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    let parsed = match AgilePublicKey::from_wire_bytes(policy, pk_bytes) {
-        Ok(v) => v,
+    let len = match AgilePublicKey::parse_wire_bytes(policy, pk_bytes) {
+        Ok((_, raw)) => raw.len(),
         Err(e) => return map_err(e),
     };
-    match unsafe { write_var_out(parsed.raw_bytes(), raw_ek_out, raw_ek_cap, raw_ek_len_out) } {
+    let payload = pk.wrapping_add(pk_len - len);
+    match unsafe { write_key_output(&[], payload, len, raw_ek_out, raw_ek_cap, raw_ek_len_out) } {
         Ok(()) => 0,
         Err(rc) => rc,
     }
@@ -1005,18 +1036,12 @@ pub unsafe extern "C" fn quantaegis_wasm_agile_kem_secret_to_raw(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    let parsed = match AgileSecretKey::from_wire_bytes(policy, sk_bytes) {
-        Ok(v) => v,
+    let len = match AgileSecretKey::parse_wire_bytes(policy, sk_bytes) {
+        Ok((_, raw)) => raw.len(),
         Err(e) => return map_err(e),
     };
-    match unsafe {
-        write_var_out(
-            parsed.expose_raw_bytes(),
-            raw_dk_out,
-            raw_dk_cap,
-            raw_dk_len_out,
-        )
-    } {
+    let payload = sk.wrapping_add(sk_len - len);
+    match unsafe { write_key_output(&[], payload, len, raw_dk_out, raw_dk_cap, raw_dk_len_out) } {
         Ok(()) => 0,
         Err(rc) => rc,
     }
@@ -1181,10 +1206,11 @@ macro_rules! define_wasm_ml_dsa {
                 Err(rc) => return rc,
             };
             let mut rng = HostRng;
-            let (vk, sk) = match $scheme::keygen(&mut rng) {
-                Ok(p) => p,
-                Err(e) => return map_err(e),
-            };
+            let mut vk = $mod_name::VerifyingKey::zeroed();
+            let mut sk = $mod_name::SigningKey::zeroed();
+            if let Err(e) = $scheme::keygen_into(&mut rng, &mut vk, &mut sk) {
+                return map_err(e);
+            }
             pk_dst.copy_from_slice(vk.as_bytes());
             sk_dst.copy_from_slice(sk.expose_bytes());
             0
@@ -1212,7 +1238,9 @@ macro_rules! define_wasm_ml_dsa {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
-            let (vk, sk) = $scheme::from_seed(seed_arr);
+            let mut vk = $mod_name::VerifyingKey::zeroed();
+            let mut sk = $mod_name::SigningKey::zeroed();
+            $scheme::from_seed_into(seed_arr, &mut vk, &mut sk);
             pk_dst.copy_from_slice(vk.as_bytes());
             sk_dst.copy_from_slice(sk.expose_bytes());
             0
@@ -1252,12 +1280,10 @@ macro_rules! define_wasm_ml_dsa {
                 Err(e) => return map_err(e),
             };
             let mut rng = HostRng;
-            let sig = match $scheme::sign(&parsed_sk, msg_bytes, ctx_bytes, &mut rng) {
-                Ok(s) => s,
-                Err(e) => return map_err(e),
-            };
-            sig_dst.copy_from_slice(sig.as_bytes());
-            0
+            match parsed_sk.sign_into(msg_bytes, ctx_bytes, &mut rng, sig_dst) {
+                Ok(()) => 0,
+                Err(e) => map_err(e),
+            }
         }
 
         /// Signs `msg` with context `ctx` in deterministic mode (`rnd = 0`).
@@ -1293,12 +1319,10 @@ macro_rules! define_wasm_ml_dsa {
                 Ok(v) => v,
                 Err(e) => return map_err(e),
             };
-            let sig = match $scheme::sign_deterministic(&parsed_sk, msg_bytes, ctx_bytes) {
-                Ok(s) => s,
-                Err(e) => return map_err(e),
-            };
-            sig_dst.copy_from_slice(sig.as_bytes());
-            0
+            match parsed_sk.sign_deterministic_into(msg_bytes, ctx_bytes, sig_dst) {
+                Ok(()) => 0,
+                Err(e) => map_err(e),
+            }
         }
 
         /// Verifies an ML-DSA signature over `msg` and `ctx`.
@@ -1334,11 +1358,7 @@ macro_rules! define_wasm_ml_dsa {
                 Ok(v) => v,
                 Err(e) => return map_err(e),
             };
-            let parsed_sig = match $mod_name::Signature::from_bytes(sig_bytes) {
-                Ok(v) => v,
-                Err(e) => return map_err(e),
-            };
-            match $scheme::verify(&parsed_vk, msg_bytes, ctx_bytes, &parsed_sig) {
+            match parsed_vk.verify_bytes(msg_bytes, ctx_bytes, sig_bytes) {
                 Ok(()) => 0,
                 Err(e) => map_err(e),
             }
@@ -1540,15 +1560,7 @@ pub unsafe extern "C" fn quantaegis_wasm_mldsa65_ed25519_verify(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    let parsed_vk = match mldsa65_ed25519::VerifyingKey::from_bytes(pk_bytes) {
-        Ok(v) => v,
-        Err(e) => return map_err(e),
-    };
-    let parsed_sig = match mldsa65_ed25519::Signature::from_bytes(sig_bytes) {
-        Ok(v) => v,
-        Err(e) => return map_err(e),
-    };
-    match MlDsa65Ed25519::verify(&parsed_vk, msg_bytes, ctx_bytes, &parsed_sig) {
+    match mldsa65_ed25519::VerifyingKey::verify_encoded(pk_bytes, msg_bytes, ctx_bytes, sig_bytes) {
         Ok(()) => 0,
         Err(e) => map_err(e),
     }
@@ -1952,6 +1964,62 @@ mod tests {
                 ),
                 -2
             );
+        }
+    }
+
+    #[test]
+    fn kem_conversions_preserve_overlapping_inputs_and_reject_short_outputs() {
+        let alg = u32::from(KemAlgorithm::XWing.wire_id());
+        let mut buf = [0xa5; xwing::DK_LEN + 9];
+        let raw = [0xa5; xwing::DK_LEN];
+        let p = buf.as_mut_ptr();
+        let mut written = 123u32;
+        let n = raw.len();
+        unsafe {
+            assert_eq!(
+                quantaegis_wasm_agile_kem_secret_from_raw(3, alg, p, n, p, n + 6, &raw mut written),
+                -2
+            );
+            assert_eq!(written, 123);
+            assert_eq!(buf, [0xa5; xwing::DK_LEN + 9]);
+            assert_eq!(
+                quantaegis_wasm_agile_kem_secret_from_raw(3, alg, p, n, p, n + 7, &raw mut written),
+                0
+            );
+            assert_eq!(written as usize, n + 7);
+            assert_eq!(&buf[7..n + 7], &raw);
+            let wire = buf;
+            assert_eq!(
+                quantaegis_wasm_agile_kem_secret_to_raw(3, p, n + 7, p, n - 1, &raw mut written),
+                -2
+            );
+            assert_eq!(buf, wire);
+            assert_eq!(written as usize, n + 7);
+            assert_eq!(
+                quantaegis_wasm_agile_kem_secret_to_raw(3, p, n + 7, p, n, &raw mut written),
+                0
+            );
+            assert_eq!(written as usize, n);
+            assert_eq!(&buf[..n], &raw);
+            assert_eq!(&buf[n..], &wire[n..]);
+        }
+        // A valid ML-KEM polynomial encoding, followed by the X25519 bytes.
+        let mut public = [0; xwing::EK_LEN + 7];
+        let n = xwing::EK_LEN;
+        public[3] = 0x21;
+        let original = public;
+        let p = public.as_mut_ptr();
+        unsafe {
+            assert_eq!(
+                quantaegis_wasm_agile_kem_public_from_raw(3, alg, p, n, p, n + 7, &raw mut written),
+                0
+            );
+            assert_eq!(&public[7..], &original[..n]);
+            assert_eq!(
+                quantaegis_wasm_agile_kem_public_to_raw(3, p, n + 7, p.add(1), n, &raw mut written),
+                0
+            );
+            assert_eq!(&public[1..=n], &original[..n]);
         }
     }
 

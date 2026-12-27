@@ -65,6 +65,18 @@ python docs/examples/rotate_signing_keys.py
 
 `HYBRID_REQUIRED` が制限するのは方式です。同じ方式で旧鍵の受け付けを終了する場合は、信頼する鍵リングからその鍵を外します。過去の配布物を引き続き検証する運用では、その配布物用の検証鍵とポリシーを維持してください。この例の `AgileSignature.sign` は方式識別子付きの QuantAegis 署名を返します。生の ML-DSA 署名が必要な場合は、個別 API の[署名の例](sign.md)を使えます。[Rust の署名 API](../rustdoc/quantaegis_sdk/signature_agility/index.html)
 
+### Rust で署名をコピーせずに検証する
+
+`AgileSignatureRef::from_wire_bytes` は方式識別子付きの署名、`from_raw` は方式と生の署名を受け取り、長さを確認して元のバイト列を借用します。解析しただけでは署名の正当性は確認できません。メッセージとコンテキスト、ポリシーを指定して、単一の検証鍵なら `AgileVerifyingKey::verify_ref`、鍵のリストなら `verify_with_keyring_ref`、構造化鍵リングなら `SignatureKeyring::verify_ref_with_metadata` で検証します。鍵リングの試行上限は所有型を渡す場合と同じです。
+
+署名、検証鍵、署名鍵の `wire_header()` は 11 バイトのヘッダーを返します。署名は `AgileSignatureRef` を使います。ヘッダーに続けて生のバイト列を書けば、中間の `Vec` を確保せずに同じ形式で出力できます。署名鍵を出力した場合、出力先の保護と消去は呼び出し側で行ってください。
+
+### Rust で KEM 鍵のバッファを再利用する
+
+`AgilePublicKey` と `AgileSecretKey` の `parse_wire_bytes(policy, bytes)` は、ヘッダー、ポリシー、鍵本体を検査し、方式と入力内の鍵への参照を返します。秘密鍵の `wire_algorithm` はヘッダーのみを読みます。
+
+生の鍵から書き出すときは `checked_wire_header(policy, algorithm, raw)` が返す 7 バイトの直後に、検査した同じ `raw` を書き込みます。すでに鍵オブジェクトがあれば `wire_header()` を使えます。秘密鍵を格納した入出力バッファは呼び出し側が保護し、使用後に消去してください。
+
 ## 既存の公開鍵を SDK に取り込む
 
 受信者の ML-KEM 公開鍵を SPKI PEM で受け取った場合は、まずコーデックで方式名と生の公開鍵を取り出します。次に `AgileKem.public_from_raw` で `Envelope.seal` が受け取る鍵形式に変換します。例では受信者が手元でサンプル鍵を作り、送信者に渡す PEM を用意します。
