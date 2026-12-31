@@ -358,18 +358,15 @@ fn find_openssl_cms_kem() -> Option<PathBuf> {
     None
 }
 
-fn run_openssl(ossl: &PathBuf, args: &[&str]) -> std::process::Output {
+fn run_openssl(ossl: &PathBuf, label: &str, args: &[&str]) -> std::process::Output {
     let out = Command::new(ossl)
         .args(args)
         .output()
         .expect("spawn openssl");
     assert!(
         out.status.success(),
-        "openssl {:?} failed ({:?}):\nstdout: {}\nstderr: {}",
-        args,
+        "openssl {label} failed with exit code {:?}",
         out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
     );
     out
 }
@@ -401,6 +398,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
 
     run_openssl(
         &ossl,
+        "genpkey CA",
         &[
             "genpkey",
             "-algorithm",
@@ -411,6 +409,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
     );
     run_openssl(
         &ossl,
+        "req CA cert",
         &[
             "req",
             "-x509",
@@ -437,6 +436,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
         let crt_path = tmp.join(format!("{alg_name}.crt"));
         run_openssl(
             &ossl,
+            "genpkey recipient",
             &[
                 "genpkey",
                 "-algorithm",
@@ -447,6 +447,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
         );
         run_openssl(
             &ossl,
+            "pkey pubout",
             &[
                 "pkey",
                 "-in",
@@ -458,6 +459,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
         );
         run_openssl(
             &ossl,
+            "x509 sign recipient",
             &[
                 "x509",
                 "-new",
@@ -496,6 +498,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
     let ossl_cms_ski = tmp.join("ossl_ski.cms");
     run_openssl(
         &ossl,
+        "cms -encrypt (SKI+UKM)",
         &[
             "cms",
             "-encrypt",
@@ -569,6 +572,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
     let ossl_cms_ias = tmp.join("ossl_ias.cms");
     run_openssl(
         &ossl,
+        "cms -encrypt (IssuerAndSerialNumber)",
         &[
             "cms",
             "-encrypt",
@@ -627,6 +631,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
         let out_path = tmp.join(format!("ossl_dec_{idx}.bin"));
         run_openssl(
             &ossl,
+            "cms -decrypt (DER)",
             &[
                 "cms",
                 "-decrypt",
@@ -678,6 +683,7 @@ fn live_bidirectional_openssl_cms_mlkem_interop() {
     std::fs::write(&qa_pem_path, qa_pem).expect("write qa_ias.pem");
     run_openssl(
         &ossl,
+        "cms -decrypt (PEM)",
         &[
             "cms",
             "-decrypt",
