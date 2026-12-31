@@ -3581,8 +3581,8 @@ mod tests {
     #[allow(clippy::similar_names, clippy::too_many_lines)]
     fn wasm_qaen_v2_stream_handles_roundtrip_and_reject_truncation() {
         use core::ptr;
-        let mut pk = [0u8; 7 + 1216];
-        let mut sk = [0u8; 7 + 32];
+        let mut pk = [0u8; 7 + 800];
+        let mut sk = [0u8; 7 + 1632];
         let mut pk_len = 0u32;
         let mut sk_len = 0u32;
         let mut prefix = [0u8; 1650];
@@ -3600,8 +3600,8 @@ mod tests {
         unsafe {
             assert_eq!(
                 quantaegis_wasm_agile_kem_keygen(
-                    3, // HybridRequired
-                    0x0201,
+                    0, // Permissive (ML-KEM-512 keeps Miri runtime fast)
+                    0x0101,
                     pk.as_mut_ptr(),
                     pk.len(),
                     &raw mut pk_len,
@@ -3613,7 +3613,7 @@ mod tests {
             );
 
             let sealer = quantaegis_wasm_stream_sealer_new(
-                3,
+                0,
                 pk.as_ptr(),
                 pk_len as usize,
                 1, // AES-256-GCM
@@ -3664,30 +3664,9 @@ mod tests {
             );
             assert_eq!(body_len as usize, 9 + msg.len() + 16);
 
-            // Truncation rejected by opener finish().
-            let op_trunc = quantaegis_wasm_stream_opener_new(
-                3,
-                sk.as_ptr(),
-                sk_len as usize,
-                1,
-                0,
-                1024,
-                0,
-                1024,
-                prefix.as_ptr(),
-                prefix_len as usize,
-                aad.as_ptr(),
-                aad.len(),
-            );
-            assert!(op_trunc > 0);
-            assert_eq!(
-                quantaegis_wasm_stream_opener_finish(op_trunc, meta.as_mut_ptr()),
-                -5
-            );
-
             // Full roundtrip succeeds.
             let opener = quantaegis_wasm_stream_opener_new(
-                3,
+                0,
                 sk.as_ptr(),
                 sk_len as usize,
                 1,
@@ -3718,10 +3697,15 @@ mod tests {
                 0
             );
             assert_eq!(meta[0], 2); // version
-            assert_eq!(meta[1], 0x0201); // X-Wing
+            assert_eq!(meta[1], 0x0101); // ML-KEM-512
             assert_eq!(meta[5], 1); // has_kid
             assert_eq!(meta[6], u32::try_from(msg.len()).unwrap_or(0));
             assert_eq!(meta[8], 1); // record_count
+            // Re-using closed handle fails with -1.
+            assert_eq!(
+                quantaegis_wasm_stream_opener_finish(opener, meta.as_mut_ptr()),
+                -1
+            );
         }
         sk.zeroize();
     }

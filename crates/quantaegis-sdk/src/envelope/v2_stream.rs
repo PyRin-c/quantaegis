@@ -550,7 +550,9 @@ impl EnvelopeStreamSealer {
                 key,
                 base_nonce,
                 aead_aad_buf,
-                pending: SecretVec::with_capacity(STREAM_CHUNK_LEN),
+                // Start empty and grow via `SecretVec` (which wipes old buffers on growth) so
+                // small streams do not allocate/zeroize 1 MiB unnecessarily.
+                pending: SecretVec::with_capacity(0),
                 next_index: 0,
                 total_plaintext_len: 0,
                 poisoned: false,
