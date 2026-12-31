@@ -11,6 +11,10 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Extended `xtask asm-audit` (`xtask/src/asm_audit/caller_zeroize.rs`) with pre-link cross-crate Fat-LTO (`-C lto=fat -C codegen-units=1`, `opt-level = 3`) caller-side zeroization verification while preserving `#![forbid(unsafe_code)]` across Layer 1 and Layer 2: audits a `#![no_std]` probe on all four CI targets (`x86_64`, `aarch64`, `wasm32`, `thumbv7em`) checking normal and early-return error paths on two branching probes, exact call-length arguments (`len=32`), transitive `zeroize_*` reachability, and a negative plain-`fill(0)` control, plus pre-link Fat-LTO assemblies of `quantaegis-ffi` (`staticlib` on `x86_64`/`aarch64`) and `quantaegis-wasm` (`cdylib` on `wasm32`) with validated per-target audit output directories. Updated [SECURITY.md](SECURITY.md) and bilingual verification guides (`docs/{en,ja}/verification.md`).
+
 ### Changed
 
 - Updated `README.md`, `README.ja.md`, and bilingual architecture/Python guides (`docs/{en,ja}/architecture.md`, `docs/{en,ja}/python.md`) to reflect `quantaegis-wasm`'s dependency on `quantaegis-sdk` (`QAEN` v1 `Envelope` / `AgileKem` / `SecurityPolicy`), the `0.3.1` Wasm binary size (`~395 KiB` / `404,221 B`), per-language binding scope, and the Python PKCS#8 seed-export workflow.
