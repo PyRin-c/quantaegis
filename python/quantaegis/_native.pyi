@@ -16,6 +16,7 @@ from typing import Final, final
 __all__ = [
     "AgileKem",
     "AgileSignature",
+    "CmsAuthEnvelopedData",
     "DecryptionError",
     "Envelope",
     "EnvelopeStreamOpener",
@@ -808,6 +809,67 @@ class HpkeBase:
         aad: bytes | None = None,
         policy: str = "cryptrec_category3_plus",
     ) -> bytes: ...
+
+@final
+class CmsAuthEnvelopedData:
+    """Standards-track CMS ``AuthEnvelopedData`` + ``KEMRecipientInfo`` adapter for ML-KEM (RFC 9629 / RFC 9936)."""
+
+    @staticmethod
+    def encrypt(
+        recipients: Sequence[tuple[bytes, bytes, bytes | None]],
+        plaintext: bytes,
+        *,
+        content_aead: str = "aes-256-gcm",
+        policy: str = "cryptrec_category3_plus",
+        wrap: str | None = None,
+        auth_attrs_der: bytes | None = None,
+        max_plaintext_len: int = 16_777_216,
+        max_recipients: int = 64,
+    ) -> bytes: ...
+    @staticmethod
+    def encrypt_pem(
+        recipients: Sequence[tuple[bytes, bytes, bytes | None]],
+        plaintext: bytes,
+        *,
+        content_aead: str = "aes-256-gcm",
+        policy: str = "cryptrec_category3_plus",
+        wrap: str | None = None,
+        auth_attrs_der: bytes | None = None,
+        max_plaintext_len: int = 16_777_216,
+        max_recipients: int = 64,
+    ) -> str: ...
+    @staticmethod
+    def encode_pem(der: bytes) -> str: ...
+    @staticmethod
+    def decode_pem(pem: str) -> bytes: ...
+    @staticmethod
+    def inspect(
+        der: bytes,
+    ) -> tuple[str, bool, int, list[tuple[str, str, str, bytes, bool]]]: ...
+    @staticmethod
+    def inspect_pem(
+        pem: str,
+    ) -> tuple[str, bool, int, list[tuple[str, str, str, bytes, bool]]]: ...
+    @staticmethod
+    def decrypt(
+        secret_key: bytes,
+        der: bytes,
+        *,
+        expected_ski: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        max_plaintext_len: int = 16_777_216,
+        max_recipients: int = 64,
+    ) -> tuple[bytes, str, str, str, int, bool, bool]: ...
+    @staticmethod
+    def decrypt_pem(
+        secret_key: bytes,
+        pem: str,
+        *,
+        expected_ski: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        max_plaintext_len: int = 16_777_216,
+        max_recipients: int = 64,
+    ) -> tuple[bytes, str, str, str, int, bool, bool]: ...
 
 @final
 class AgileKem:

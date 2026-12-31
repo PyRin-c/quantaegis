@@ -2020,3 +2020,109 @@ test("QAEN v2 streaming handles, TransformStream, keyring, and adversarial rejec
     ring.close();
   }
 });
+
+test("WASM CMS AuthEnvelopedData (RFC 9629 / RFC 9936): official Appendix C vector + multi-recipient", async () => {
+  const { glue } = await initWithMemory();
+
+  // Official RFC 9936 Appendix C CMS PEM & Bob ML-KEM-512 PKCS#8 DER.
+  const appendixCCmsPem = [
+    "-----BEGIN CMS-----",
+    "MIID4gYLKoZIhvcNAQkQARegggPRMIIDzQIBADGCA3ikggN0BgsqhkiG9w0BCRAN",
+    "AzCCA2MCAQCAFFmXiMN67UAO5AXRsqM2arF9gkpRMAsGCWCGSAFlAwQEAQSCAwA+",
+    "pA/GygkOLIr3bicnqzjgZS2VFZhv4YaCf+hOWW5CG4X9RZzHiZc3LJ3jHRkbOcHV",
+    "o+tt21aq3t52XMOQ/bvC+IyxdWgdQgG4HM38sk/vE68vWhq8+NivOE8CoBCm6Rnx",
+    "mHpemxwOLT8H9YqfpTnOhswUmRChaSwMpM4Ozk7u0uZpnLl2MyRS3koutcph97CB",
+    "Mww0eY73EqJOWcM86h8fnm1PvzdDo4RnQwARM29i2HB5K4Zr780dGzZb7RlSZz06",
+    "Wwwgs4a079HPY/03a9R8zEasTdjsZrBHxMlaz/HP0CikGbAC/aG2F8umHS6Rz+j/",
+    "+8uP/U1fatixWMIZ423FFAXcDAsjSXmsZY5yvd8bZ3O5ayrj5NB76GBIBAwBZ0Nv",
+    "qDnnUpsAzJq1Wi8l22PMn1V1lOaRwR5VPUo+vHYPXxnl/hRIOLTH0VkdqbXUZ0lP",
+    "2crFLMVQQGA5nb23IpjrmkwBewB4b9x9nXqletu4thw03h4oiyq3KBcdzhQ80WlT",
+    "+YTBrtVZ5WuqDOZY0yzOQvRAdQTNelea0O+bdxNeqjm2+To6LlmXgH8GNhyD9OZ/",
+    "jj+c9oMWARUU9dhaGBzq1xTNSUDk66wB1mUo2jL4nOoEKOjrytz4qhiMn2LoWxlX",
+    "ZVt/4rjXlzt6cia2bZO/eyMvPc9lPIS07PGpkg2xlJrXULVGpVUqIOVJCXGbjAwH",
+    "BW/LfldK0qMuyVAB3ehEgb530DntW/dCYuzzmB8bANM2apwuBhxH4kGgYcYklWDS",
+    "uERqSAw4woupidn2itxLuvKiC0fkkjEoxyNC1Zf9olneC4PCBW1rd+eZsxkySqUL",
+    "HWWcKlYCm3RTxfO6UkPZ+nSdkXxA2dEB5FO8ixDkKnwIkyPAJveD4QC5+m5wFEJN",
+    "pvo3kryVfughnQFrdz8o/tzJYqSFq6/+wCMoGXHimqaJg57P0mGekih80jDbJqJQ",
+    "fMUA6xx6UpO1/pF64pvxrTUBJPijEWNSFLQR259n07hb1xUBhTfqRbQfQbTGYFEw",
+    "DQYLKoZIhvcNAQkQAxwCARAwCwYJYIZIAWUDBAEFBBjAUOQ5L5wU3QrCIgID8xfX",
+    "AflPndknePUwOgYJKoZIhvcNAQcBMB4GCWCGSAFlAwQBBjARBAxcpXRouBvwO42n",
+    "GGwCARCADZTIaJqZ0sOOGS+muggEEFzxeGxXx0ArVPyTwwpKRTM=",
+    "-----END CMS-----",
+  ].join("\n");
+  const bobPkcs8Der = Uint8Array.from(
+    Buffer.from(
+      "MFQCAQAwCwYJYIZIAWUDBAQBBEKAQAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+      "base64",
+    ),
+  );
+  const bobSki = Uint8Array.from(Buffer.from("599788C37AED400EE405D1B2A3366AB17D824A51", "hex"));
+
+  const rfcOut = glue.Cms.decryptPem(bobPkcs8Der, appendixCCmsPem, {
+    expectedSki: bobSki,
+    policy: SecurityPolicy.PERMISSIVE,
+  });
+  assert.equal(new TextDecoder().decode(rfcOut.plaintext), "Hello, world!");
+  assert.equal(rfcOut.contentAead, "AES-128-GCM");
+  assert.equal(rfcOut.kem, "ML-KEM-512");
+  assert.equal(rfcOut.wrap, "AES-128-KW");
+  assert.equal(rfcOut.recipientIndex, 0);
+  assert.equal(rfcOut.hasUkm, false);
+  assert.equal(rfcOut.hasAuthAttrs, false);
+
+  // Multi-recipient ML-KEM-768 + ML-KEM-1024 roundtrip (PEM + DER + UKM).
+  const kp768 = glue.Envelope.generateKeypair({
+    algorithm: "ml-kem-768",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const kp1024 = glue.Envelope.generateKeypair({
+    algorithm: "ml-kem-1024",
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  const ski768 = Uint8Array.from({ length: 20 }, (_, i) => 0x10 + i);
+  const ski1024 = Uint8Array.from({ length: 20 }, (_, i) => 0x80 + i);
+  const cmsPem = glue.Cms.encryptPem(
+    [
+      { publicKey: kp768.publicKey, ski: ski768, ukm: "wasm-ukm-768" },
+      { publicKey: kp1024.publicKey, ski: ski1024 },
+    ],
+    "Multi-recipient WASM CMS AuthEnvelopedData",
+    { contentAead: "aes-256-gcm", policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS },
+  );
+  assert.ok(cmsPem.startsWith("-----BEGIN CMS-----\n"));
+
+  const d1 = glue.Cms.decryptPem(kp768.secretKey, cmsPem, {
+    expectedSki: ski768,
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  assert.equal(new TextDecoder().decode(d1.plaintext), "Multi-recipient WASM CMS AuthEnvelopedData");
+  assert.equal(d1.kem, "ML-KEM-768");
+  assert.equal(d1.wrap, "AES-256-KW");
+  assert.equal(d1.hasUkm, true);
+
+  const d2 = glue.Cms.decrypt(kp1024.secretKey, glue.Cms.decodePem(cmsPem), {
+    expectedSki: ski1024,
+    policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+  });
+  assert.equal(new TextDecoder().decode(d2.plaintext), "Multi-recipient WASM CMS AuthEnvelopedData");
+  assert.equal(d2.kem, "ML-KEM-1024");
+  assert.equal(d2.hasUkm, false);
+
+  // Wrong SKI rejected with -14; AES-128-GCM under CRYPTREC rejected with -11.
+  assert.throws(
+    () =>
+      glue.Cms.decryptPem(kp768.secretKey, cmsPem, {
+        expectedSki: new Uint8Array(20),
+        policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -14,
+  );
+  assert.throws(
+    () =>
+      glue.Cms.encrypt([{ publicKey: kp768.publicKey, ski: ski768 }], "blocked", {
+        contentAead: "aes-128-gcm",
+        policy: SecurityPolicy.CRYPTREC_CATEGORY3_PLUS,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -11,
+  );
+});

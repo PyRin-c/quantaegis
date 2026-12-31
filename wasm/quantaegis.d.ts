@@ -316,6 +316,62 @@ export interface HpkeBaseApi {
   openConcat(secretKey: Uint8Array, combined: Uint8Array, options?: HpkeBaseOptions): Uint8Array;
 }
 
+export type CmsContentAeadName = "aes-128-gcm" | "aes-256-gcm" | "AES-128-GCM" | "AES-256-GCM";
+export type CmsWrapName = "aes-128-kw" | "aes-256-kw" | "AES-128-KW" | "AES-256-KW";
+
+export interface CmsRecipientInput {
+  /** Recipient ML-KEM public key (`QAPK` wire bytes or RFC 9935 SPKI DER). */
+  readonly publicKey: Uint8Array;
+  /** Recipient `subjectKeyIdentifier` bytes. */
+  readonly ski: Uint8Array;
+  /** Optional RFC 9629 `UserKeyingMaterial` bound into KDF `CMSORIforKEMOtherInfo`. */
+  readonly ukm?: BytesLike;
+  /** Optional RFC 3394 key-wrap override (`aes-128-kw` or `aes-256-kw`). */
+  readonly wrap?: CmsWrapName;
+}
+
+export interface CmsEncryptOptions {
+  readonly contentAead?: CmsContentAeadName;
+  readonly policy?: SecurityPolicyName;
+  readonly authAttrsDer?: Uint8Array;
+  readonly maxPlaintextLen?: number;
+  readonly maxRecipients?: number;
+}
+
+export interface CmsDecryptOptions {
+  readonly expectedSki?: Uint8Array;
+  readonly policy?: SecurityPolicyName;
+  readonly maxPlaintextLen?: number;
+  readonly maxRecipients?: number;
+}
+
+export interface CmsDecryptResult {
+  readonly plaintext: Uint8Array;
+  readonly contentAead: "AES-128-GCM" | "AES-256-GCM";
+  readonly kem: KemAlgorithmName;
+  readonly wrap: "AES-128-KW" | "AES-256-KW";
+  readonly recipientIndex: number;
+  readonly hasUkm: boolean;
+  readonly hasAuthAttrs: boolean;
+}
+
+export interface CmsApi {
+  encrypt(
+    recipients: readonly CmsRecipientInput[],
+    plaintext: BytesLike,
+    options?: CmsEncryptOptions,
+  ): Uint8Array;
+  encryptPem(
+    recipients: readonly CmsRecipientInput[],
+    plaintext: BytesLike,
+    options?: CmsEncryptOptions,
+  ): string;
+  encodePem(der: Uint8Array): string;
+  decodePem(pem: string): Uint8Array;
+  decrypt(secretKey: Uint8Array, cmsDer: Uint8Array, options?: CmsDecryptOptions): CmsDecryptResult;
+  decryptPem(secretKey: Uint8Array, cmsPem: string, options?: CmsDecryptOptions): CmsDecryptResult;
+}
+
 export interface XWingHazmatApi {
   /** Length in bytes of the `eseed` accepted by {@link XWingHazmatApi.encapsDerand}. */
   readonly ENCAPS_SEED_LEN: 64;
@@ -396,6 +452,7 @@ export interface QuantAegisWasmInstance {
   readonly AgileKem: AgileKemApi;
   readonly Envelope: EnvelopeApi;
   readonly HpkeBase: HpkeBaseApi;
+  readonly Cms: CmsApi;
   readonly MlDsa44: SeededSignatureApi;
   readonly MlDsa65: SeededSignatureApi;
   readonly MlDsa87: SeededSignatureApi;

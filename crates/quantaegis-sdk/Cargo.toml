@@ -21,6 +21,8 @@ default = ["os-rng"]
 os-rng = ["dep:getrandom"]
 # Experimental IETF HPKE Base one-shot API (RFC 9180 + draft-ietf-hpke-pq-05 + draft-connolly-cfrg-xwing-kem-11).
 hpke = ["dep:sha2"]
+# Standards-track CMS AuthEnvelopedData + KEMRecipientInfo adapter for ML-KEM (RFC 9629 + RFC 9936 + RFC 5083/5084).
+cms = ["dep:sha2"]
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }

@@ -12,6 +12,7 @@
 | `Envelope.inspect(envelope)` / `Envelope.inspect_detailed(envelope)` | 認証前ヘッダを取得（`inspect` は従来の 3 要素、`inspect_detailed` は版・`flags`・`kid` を追加） |
 | `EnvelopeStreamSealer` / `EnvelopeStreamOpener` / `seal_stream_iter` / `open_stream_iter` | QAEN v2 ストリーミング暗号化・復号（非終端 1 MiB、必須終端レコード、`KemKeyring.open_stream`、コンテキストマネージャによる終了時消去）。`finish()` で EOF と余剰バイトなしを確認するまで各片は仮出力として扱う |
 | `HpkeBase.seal(public_key, plaintext, *, suite=..., info=..., aad=..., policy=...)` | 実験的 IETF HPKE Base 単発 `(enc, ct_tag)`（`ML-KEM-768` は `open` に 2,400 B 展開済み秘密鍵を使用・64 B 標準シードではない、`MLKEM768-X25519` は 32 B シード。生鍵または `QAPK`/`QASK` 対応、`seal_concat` / `open_concat` も提供） |
+| `CmsAuthEnvelopedData.encrypt(recipients, plaintext, ...)` / `decrypt(...)` | 標準規格の複数受信者 CMS `AuthEnvelopedData`（`RFC 9629` + `RFC 9936`）。ML-KEM-512/768/1024、`AES-256-GCM` / `AES-128-GCM`、`AES-KW`、`HKDF-SHA256`、任意 `ukm`・`auth_attrs_der`、DER / PEM に対応（`QAPK`/`QASK` または RFC 9935 SPKI/PKCS#8 DER 鍵を受付） |
 | `MlDsa65.sign(sk, msg, ctx=...)` | 本文と用途名への署名を `bytes` で返す |
 | `MlDsa65.verify(pk, msg, sig, ctx=...)` | 成功時は `None`。本文または署名の不一致で `VerificationError` |
 

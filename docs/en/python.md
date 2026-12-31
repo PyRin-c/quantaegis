@@ -11,6 +11,7 @@ Import names from the public `quantaegis` module. Keys, packets, messages and si
 | `Envelope.inspect(packet)` / `Envelope.inspect_detailed(packet)` | Unauthenticated header metadata (`inspect` keeps the 3-tuple `(kem, aead, kem_ct_len)`; `inspect_detailed` adds `(version, ..., flags, kid)`) |
 | `EnvelopeStreamSealer` / `EnvelopeStreamOpener` / `seal_stream_iter` / `open_stream_iter` | Incremental QAEN v2 streaming (`1 MiB` non-final chunks, mandatory `final = 1` record, `KemKeyring.open_stream`, context managers wiping state on exit). Treat yielded chunks as provisional until `finish()` confirms EOF and zero trailing bytes |
 | `HpkeBase.seal(public_key, plaintext, suite=..., info=..., aad=..., policy=...)` | Experimental IETF HPKE Base one-shot `(enc, ct_tag)` for `ML-KEM-768` (expanded 2,400-byte DK for `open`, not 64-byte standard seed) or `MLKEM768-X25519` (32-byte seed); accepts raw or `QAPK`/`QASK` keys (also `seal_concat` / `open_concat`) |
+| `CmsAuthEnvelopedData.encrypt(recipients, plaintext, ...)` / `decrypt(...)` | Standards-track multi-recipient CMS `AuthEnvelopedData` (`RFC 9629` + `RFC 9936`) for ML-KEM-512/768/1024 (`AES-256-GCM` / `AES-128-GCM`, `AES-KW`, `HKDF-SHA256`, optional `ukm` and `auth_attrs_der`, DER & `-----BEGIN CMS-----` PEM; accepts `QAPK`/`QASK` or RFC 9935 SPKI/PKCS#8 DER) |
 | `MlDsa65.sign(signing_key, message, ctx=...)` | Signature bytes |
 | `MlDsa65.verify(verify_key, message, signature, ctx=...)` | `None` on success. A mismatched signature raises `VerificationError` |
 

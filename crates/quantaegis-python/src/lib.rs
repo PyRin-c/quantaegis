@@ -30,7 +30,8 @@ use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MuHasher, ml_dsa_44, ml_dsa_6
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{
     AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, AgileSignature, AgileSignatureRef,
-    AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey, DEFAULT_MAX_KEYRING_ATTEMPTS,
+    AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey, CmsAuthEnvelopedData, CmsContentAead,
+    CmsKeyWrap, CmsOptions, CmsRecipient, CmsRecipientId, DEFAULT_MAX_KEYRING_ATTEMPTS,
     DEFAULT_MAX_STREAM_PLAINTEXT_LEN, Envelope, EnvelopeOptions, EnvelopeStreamOpener,
     EnvelopeStreamSealer, HARD_MAX_STREAM_PLAINTEXT_LEN, HpkeBase, HpkeSuite, KEY_ID_LEN,
     KemAlgorithm, KemKeyring, KeyId, KeyringInsertOutcome, KidMode, STREAM_CHUNK_LEN,
@@ -1778,6 +1779,314 @@ impl PyHpkeBase {
                 .map_err(map_decryption_err)
         })?;
         Ok(copy_to_py_bytes(py, &pt)?.unbind())
+    }
+}
+
+fn parse_cms_content_aead(name: &str) -> PyResult<CmsContentAead> {
+    match name.to_ascii_lowercase().as_str() {
+        "aes-128-gcm" | "aes_128_gcm" | "aes128-gcm" => Ok(CmsContentAead::Aes128Gcm),
+        "aes-256-gcm" | "aes_256_gcm" | "aes256-gcm" => Ok(CmsContentAead::Aes256Gcm),
+        other => Err(UnsupportedAlgorithmError::new_err(format!(
+            "unsupported CMS content AEAD '{other}' (expected 'aes-128-gcm' or 'aes-256-gcm')"
+        ))),
+    }
+}
+
+fn parse_cms_wrap(name: &str) -> PyResult<CmsKeyWrap> {
+    match name.to_ascii_lowercase().as_str() {
+        "aes-128-kw" | "aes128-wrap" | "aes_128_kw" => Ok(CmsKeyWrap::Aes128Wrap),
+        "aes-256-kw" | "aes256-wrap" | "aes_256_kw" => Ok(CmsKeyWrap::Aes256Wrap),
+        other => Err(UnsupportedAlgorithmError::new_err(format!(
+            "unsupported CMS key wrap '{other}' (expected 'aes-128-kw' or 'aes-256-kw')"
+        ))),
+    }
+}
+
+fn parse_cms_public_key(pol: SecurityPolicy, bytes: &[u8]) -> PyResult<AgilePublicKey> {
+    if bytes.starts_with(b"QAPK") {
+        AgilePublicKey::from_wire_bytes(pol, bytes).map_err(map_key_err)
+    } else {
+        rfc9935::decode_spki_der(pol, bytes).map_err(map_key_err)
+    }
+}
+
+fn parse_cms_secret_key(pol: SecurityPolicy, bytes: &[u8]) -> PyResult<AgileSecretKey> {
+    if bytes.starts_with(b"QASK") {
+        AgileSecretKey::from_wire_bytes(pol, bytes).map_err(map_key_err)
+    } else {
+        rfc9935::decode_pkcs8_der(pol, bytes).map_err(map_key_err)
+    }
+}
+
+type PyCmsRecipientInput = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+/// Standards-track **CMS `AuthEnvelopedData` + `KEMRecipientInfo`** adapter for ML-KEM
+/// (`RFC 9629`, `RFC 9936`, `RFC 5083`, `RFC 5084`, `RFC 3394`).
+#[pyclass(name = "CmsAuthEnvelopedData", frozen)]
+struct PyCmsAuthEnvelopedData;
+
+#[pymethods]
+impl PyCmsAuthEnvelopedData {
+    /// Encrypts `plaintext` into DER-encoded CMS `AuthEnvelopedData` for one or more recipients.
+    ///
+    /// Each entry in `recipients` is `(public_key, ski, ukm_or_none)`, where `public_key` is
+    /// either `QAPK` wire bytes or an RFC 9935 SPKI DER public key for ML-KEM-512/768/1024.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        recipients,
+        plaintext,
+        *,
+        content_aead = "aes-256-gcm",
+        policy = "cryptrec_category3_plus",
+        wrap = None,
+        auth_attrs_der = None,
+        max_plaintext_len = 16_777_216,
+        max_recipients = 64,
+    ))]
+    fn encrypt(
+        py: Python<'_>,
+        recipients: Vec<PyCmsRecipientInput>,
+        plaintext: &[u8],
+        content_aead: &str,
+        policy: &str,
+        wrap: Option<&str>,
+        auth_attrs_der: Option<Vec<u8>>,
+        max_plaintext_len: usize,
+        max_recipients: usize,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let aead = parse_cms_content_aead(content_aead)?;
+        let wrap_opt = match wrap {
+            Some(w) => Some(parse_cms_wrap(w)?),
+            None => None,
+        };
+        let mut opts = CmsOptions::new()
+            .with_max_plaintext_len(max_plaintext_len)
+            .with_max_recipients(max_recipients);
+        if let Some(aa) = auth_attrs_der {
+            opts = opts.with_auth_attrs_body_der(aa);
+        }
+        let der = py.detach(|| -> PyResult<Vec<u8>> {
+            let mut parsed_pks = Vec::with_capacity(recipients.len());
+            for (pk_bytes, _, _) in &recipients {
+                parsed_pks.push(parse_cms_public_key(pol, pk_bytes)?);
+            }
+            let mut cms_recips = Vec::with_capacity(recipients.len());
+            for ((_, ski, ukm), pk) in recipients.iter().zip(parsed_pks.iter()) {
+                let mut r = CmsRecipient::with_ski(ski.clone(), pk);
+                if let Some(u) = ukm.as_deref() {
+                    r = r.with_ukm(u);
+                }
+                if let Some(w) = wrap_opt {
+                    r = r.with_wrap(w);
+                }
+                cms_recips.push(r);
+            }
+            CmsAuthEnvelopedData::encrypt(pol, aead, &cms_recips, plaintext, &opts)
+                .map_err(map_qa_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &der)?.unbind())
+    }
+
+    /// Encrypts `plaintext` into a PEM-encoded `-----BEGIN CMS-----` message.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        recipients,
+        plaintext,
+        *,
+        content_aead = "aes-256-gcm",
+        policy = "cryptrec_category3_plus",
+        wrap = None,
+        auth_attrs_der = None,
+        max_plaintext_len = 16_777_216,
+        max_recipients = 64,
+    ))]
+    fn encrypt_pem(
+        py: Python<'_>,
+        recipients: Vec<PyCmsRecipientInput>,
+        plaintext: &[u8],
+        content_aead: &str,
+        policy: &str,
+        wrap: Option<&str>,
+        auth_attrs_der: Option<Vec<u8>>,
+        max_plaintext_len: usize,
+        max_recipients: usize,
+    ) -> PyResult<String> {
+        let der = Self::encrypt(
+            py,
+            recipients,
+            plaintext,
+            content_aead,
+            policy,
+            wrap,
+            auth_attrs_der,
+            max_plaintext_len,
+            max_recipients,
+        )?;
+        CmsAuthEnvelopedData::encode_pem(der.as_bytes(py)).map_err(map_serialization_err)
+    }
+
+    /// Encodes CMS DER bytes into a `-----BEGIN CMS-----` PEM block.
+    #[staticmethod]
+    fn encode_pem(der: &[u8]) -> PyResult<String> {
+        CmsAuthEnvelopedData::encode_pem(der).map_err(map_serialization_err)
+    }
+
+    /// Decodes a `-----BEGIN CMS-----` PEM block into CMS DER bytes.
+    #[staticmethod]
+    fn decode_pem(py: Python<'_>, pem: &str) -> PyResult<Py<PyBytes>> {
+        let der = CmsAuthEnvelopedData::decode_pem(pem).map_err(map_decryption_err)?;
+        Ok(copy_to_py_bytes(py, &der)?.unbind())
+    }
+
+    /// Inspects unauthenticated metadata from DER-encoded CMS `AuthEnvelopedData`:
+    /// `(content_aead, has_auth_attrs, total_recipient_infos, [(rid_kind, kem, wrap, rid_bytes, has_ukm), ...])`.
+    #[staticmethod]
+    #[allow(clippy::type_complexity)]
+    fn inspect(
+        py: Python<'_>,
+        der: &[u8],
+    ) -> PyResult<(
+        &'static str,
+        bool,
+        usize,
+        Vec<(&'static str, &'static str, &'static str, Py<PyBytes>, bool)>,
+    )> {
+        let info = CmsAuthEnvelopedData::inspect(der).map_err(map_decryption_err)?;
+        let mut recips = Vec::with_capacity(info.kem_recipients().len());
+        for r in info.kem_recipients() {
+            let (kind, raw_id) = match r.rid() {
+                CmsRecipientId::SubjectKeyIdentifier(ski) => ("ski", ski.as_slice()),
+                CmsRecipientId::IssuerAndSerialNumber { serial_number, .. } => {
+                    ("issuer_and_serial", serial_number.as_slice())
+                }
+            };
+            recips.push((
+                kind,
+                r.kem().name(),
+                r.wrap().name(),
+                copy_to_py_bytes(py, raw_id)?.unbind(),
+                r.has_ukm(),
+            ));
+        }
+        Ok((
+            info.content_aead().name(),
+            info.has_auth_attrs(),
+            info.total_recipient_infos(),
+            recips,
+        ))
+    }
+
+    /// Inspects unauthenticated metadata from a PEM-encoded `-----BEGIN CMS-----` message.
+    #[staticmethod]
+    #[allow(clippy::type_complexity)]
+    fn inspect_pem(
+        py: Python<'_>,
+        pem: &str,
+    ) -> PyResult<(
+        &'static str,
+        bool,
+        usize,
+        Vec<(&'static str, &'static str, &'static str, Py<PyBytes>, bool)>,
+    )> {
+        let der = CmsAuthEnvelopedData::decode_pem(pem).map_err(map_decryption_err)?;
+        Self::inspect(py, &der)
+    }
+
+    /// Decrypts DER-encoded CMS `AuthEnvelopedData` with `secret_key` (`QASK` or RFC 9935 PKCS#8 DER),
+    /// returning `(plaintext, content_aead, kem, wrap, recipient_index, has_ukm, has_auth_attrs)`.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (
+        secret_key,
+        der,
+        *,
+        expected_ski = None,
+        policy = "cryptrec_category3_plus",
+        max_plaintext_len = 16_777_216,
+        max_recipients = 64,
+    ))]
+    fn decrypt(
+        py: Python<'_>,
+        secret_key: &[u8],
+        der: &[u8],
+        expected_ski: Option<&[u8]>,
+        policy: &str,
+        max_plaintext_len: usize,
+        max_recipients: usize,
+    ) -> PyResult<(
+        Py<PyBytes>,
+        &'static str,
+        &'static str,
+        &'static str,
+        usize,
+        bool,
+        bool,
+    )> {
+        let pol = parse_policy(policy)?;
+        let opts = CmsOptions::new()
+            .with_max_plaintext_len(max_plaintext_len)
+            .with_max_recipients(max_recipients);
+        let expected_rid = expected_ski.map(|s| CmsRecipientId::SubjectKeyIdentifier(s.to_vec()));
+        let (pt, meta) = py.detach(|| -> PyResult<_> {
+            let sk = parse_cms_secret_key(pol, secret_key)?;
+            let (pt, meta) =
+                CmsAuthEnvelopedData::decrypt(pol, &sk, expected_rid.as_ref(), der, &opts)
+                    .map_err(map_decryption_err)?;
+            Ok((SecretVec(pt), meta))
+        })?;
+        Ok((
+            copy_to_py_bytes(py, &pt)?.unbind(),
+            meta.content_aead().name(),
+            meta.kem().name(),
+            meta.wrap().name(),
+            meta.recipient_index(),
+            meta.has_ukm(),
+            meta.has_auth_attrs(),
+        ))
+    }
+
+    /// Decrypts a PEM-encoded `-----BEGIN CMS-----` message with `secret_key` (`QASK` or RFC 9935 PKCS#8 DER).
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (
+        secret_key,
+        pem,
+        *,
+        expected_ski = None,
+        policy = "cryptrec_category3_plus",
+        max_plaintext_len = 16_777_216,
+        max_recipients = 64,
+    ))]
+    fn decrypt_pem(
+        py: Python<'_>,
+        secret_key: &[u8],
+        pem: &str,
+        expected_ski: Option<&[u8]>,
+        policy: &str,
+        max_plaintext_len: usize,
+        max_recipients: usize,
+    ) -> PyResult<(
+        Py<PyBytes>,
+        &'static str,
+        &'static str,
+        &'static str,
+        usize,
+        bool,
+        bool,
+    )> {
+        let der = CmsAuthEnvelopedData::decode_pem(pem).map_err(map_decryption_err)?;
+        Self::decrypt(
+            py,
+            secret_key,
+            &der,
+            expected_ski,
+            policy,
+            max_plaintext_len,
+            max_recipients,
+        )
     }
 }
 
@@ -3573,6 +3882,10 @@ fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<PyEnvelopeStreamOpener>(),
     )?;
     m.add("HpkeBase", py.get_type::<PyHpkeBase>())?;
+    m.add(
+        "CmsAuthEnvelopedData",
+        py.get_type::<PyCmsAuthEnvelopedData>(),
+    )?;
     m.add("AgileKem", py.get_type::<PyAgileKem>())?;
     m.add("AgileSignature", py.get_type::<PyAgileSignature>())?;
     m.add("KemKeyring", py.get_type::<PyKemKeyring>())?;
