@@ -172,21 +172,82 @@ export interface KemKeyringOpenResult {
   readonly hasKid: boolean;
 }
 
+export interface EnvelopeStreamSealOptions {
+  readonly aad?: BytesLike;
+  readonly aead?: AeadAlgorithmName;
+  readonly policy?: SecurityPolicyName;
+  readonly kidMode?: KidModeName;
+  readonly kid?: Uint8Array;
+  readonly requireKid?: boolean;
+  readonly allowedAead?: AeadAlgorithmName;
+  readonly maxTotalPlaintextLen?: number;
+  readonly maxAadLen?: number;
+}
+
+export interface EnvelopeStreamOpenOptions {
+  readonly aad?: BytesLike;
+  readonly policy?: SecurityPolicyName;
+  readonly allowedAead?: AeadAlgorithmName;
+  readonly requireKid?: boolean;
+  readonly maxTotalPlaintextLen?: number;
+  readonly maxAadLen?: number;
+}
+
+export interface StreamOpenOutcome {
+  readonly version: number;
+  readonly kem: KemAlgorithmName;
+  readonly aead: AeadAlgorithmName;
+  readonly keyIndex: number;
+  readonly attempts: number;
+  readonly hasKid: boolean;
+  readonly totalPlaintextLen: number;
+  readonly recordCount: number;
+}
+
+export interface EnvelopeStreamSealerHandle {
+  /** Stream `H || C[32]` prefix bytes to emit before any records from `push()` / `finish()`. */
+  readonly prefix: Uint8Array;
+  push(plaintext: BytesLike): Uint8Array;
+  finish(): Uint8Array;
+  /** Zeroizes and frees the WASM stream sealer handle. */
+  close(): void;
+}
+
+export interface EnvelopeStreamOpenerHandle {
+  /**
+   * Feeds ciphertext record bytes and returns provisional authenticated plaintext bytes.
+   * Do not commit output durably until `finish()` succeeds (confirming EOF and zero trailing bytes).
+   */
+  push(ciphertext: Uint8Array): Uint8Array;
+  finish(): StreamOpenOutcome;
+  /** Zeroizes and frees the WASM stream opener handle. */
+  close(): void;
+}
+
 export interface KemKeyringHandle {
   readonly size: number;
   addKey(secretKey: Uint8Array, options?: KemKeyringAddOptions): KemKeyringAddResult;
   open(envelope: Uint8Array, options?: EnvelopeAutoOpenOptions): Uint8Array;
   openWithMetadata(envelope: Uint8Array, options?: EnvelopeAutoOpenOptions): KemKeyringOpenResult;
+  /** Opens a QAEN v2 stream from its `H || C[32]` prefix using this indexed keyring handle. */
+  openStream(prefix: Uint8Array, options?: EnvelopeStreamOpenOptions): EnvelopeStreamOpenerHandle;
   /** Zeroizes and frees all keys held by this WASM keyring handle. */
   close(): void;
 }
 
 export interface EnvelopeApi {
+  readonly STREAM_CHUNK_LEN: 1048576;
+  readonly DEFAULT_MAX_STREAM_PLAINTEXT_LEN: 4294967296;
+  readonly HARD_MAX_STREAM_PLAINTEXT_LEN: 68719476736;
   generateKeypair(options?: AgileKemKeygenOptions): AgileKemKeyPair;
   /** Inspects a `QAEN` v1/v2 header without decrypting. Values are unauthenticated until `open` succeeds. */
   inspect(envelope: Uint8Array): EnvelopeHeader;
   /** Inspects detailed (unauthenticated) `QAEN` v1/v2 header fields including `flags` and optional `kid`. */
   inspectDetailed(envelope: Uint8Array): DetailedEnvelopeHeader;
+  /** Returns the exact `H || C[32]` prefix byte length once 11 bytes are available, or `null` if more bytes are needed. */
+  streamPrefixLen(buf: Uint8Array): number | null;
+  /** Inspects unauthenticated metadata from a QAEN v2 streaming header (`H` or `H || C || ...`). */
+  inspectStreamHeader(buf: Uint8Array): DetailedEnvelopeHeader;
   /** Computes the deterministic 16-byte QAEN v2 Key ID from a `QAPK` wire public key. */
   deriveKid(publicKey: Uint8Array, options?: PolicyOptions): Uint8Array;
   /** Computes the deterministic 16-byte QAEN v2 Key ID from a `QASK` wire secret key. */
@@ -207,6 +268,27 @@ export interface EnvelopeApi {
   ): Uint8Array;
   /** Creates an indexed WASM `KemKeyring` handle supporting O(1) QAEN v2 `kid` lookup and explicit `close()` zeroization. */
   createKeyring(options?: KemKeyringCreateOptions): KemKeyringHandle;
+  /** Creates a WASM QAEN v2 streaming sealer handle (`push` -> `finish` / `close`). */
+  createStreamSealer(publicKey: Uint8Array, options?: EnvelopeStreamSealOptions): EnvelopeStreamSealerHandle;
+  /** Creates a WASM QAEN v2 streaming opener handle from a `QASK` wire secret key and `H || C[32]` prefix. */
+  createStreamOpener(
+    secretKey: Uint8Array,
+    prefix: Uint8Array,
+    options?: EnvelopeStreamOpenOptions,
+  ): EnvelopeStreamOpenerHandle;
+  /** Creates a Web Streams `TransformStream` that encrypts incoming `Uint8Array` chunks into a QAEN v2 stream. */
+  createSealTransformStream(
+    publicKey: Uint8Array,
+    options?: EnvelopeStreamSealOptions,
+  ): TransformStream<BytesLike, Uint8Array>;
+  /**
+   * Creates a Web Streams `TransformStream` that decrypts a QAEN v2 stream using a `QASK` key or
+   * indexed `KemKeyringHandle`. Emitted chunks are provisional until stream flush completes without error.
+   */
+  createOpenTransformStream(
+    secretKeyOrKeyring: Uint8Array | KemKeyringHandle,
+    options?: EnvelopeStreamOpenOptions,
+  ): TransformStream<Uint8Array, Uint8Array>;
 }
 
 export type HpkeSuiteName =

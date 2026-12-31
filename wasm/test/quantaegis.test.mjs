@@ -1811,3 +1811,212 @@ test("WASM QAEN v2 sealV2/openAuto, indexed KemKeyring handle with close() zeroi
     (err) => err instanceof QuantAegisWasmError && err.code === -14,
   );
 });
+
+test("QAEN v2 streaming handles, TransformStream, keyring, and adversarial rejections", async () => {
+  const { glue } = await initWithMemory();
+  assert.equal(glue.Envelope.STREAM_CHUNK_LEN, 1024 * 1024);
+  assert.equal(glue.Envelope.DEFAULT_MAX_STREAM_PLAINTEXT_LEN, 4 * 1024 * 1024 * 1024);
+
+  const kp = glue.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const aad = "wasm-stream-aad";
+  const derivedKid = glue.Envelope.deriveKid(kp.publicKey, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+
+  // 1. Exact 1 MiB and > 1 MiB handle roundtrip (also empty 0 B).
+  for (const [len, expectedRecords] of [
+    [0, 1],
+    [1024 * 1024, 2],
+    [1024 * 1024 + 55, 2],
+  ]) {
+    const payload = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) payload[i] = (i * 29 + 5) & 0xff;
+    const sealer = glue.Envelope.createStreamSealer(kp.publicKey, {
+      aad,
+      aead: "aes-256-gcm",
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      kidMode: "derived",
+    });
+    const prefix = sealer.prefix;
+    assert.equal(glue.Envelope.streamPrefixLen(prefix.subarray(0, 4)), null);
+    assert.equal(glue.Envelope.streamPrefixLen(prefix.subarray(0, 11)), prefix.length);
+    const hdr = glue.Envelope.inspectStreamHeader(prefix);
+    assert.equal(hdr.version, 2);
+    assert.equal(hdr.kem, "X-Wing");
+    assert.equal(hdr.aead, "AES-256-GCM");
+    assert.equal(hdr.flags, 0x03);
+    assert.deepEqual(hdr.kid, derivedKid);
+
+    // One-shot inspect MUST reject streaming header.
+    assert.throws(
+      () => glue.Envelope.inspectDetailed(prefix),
+      (err) => err instanceof QuantAegisWasmError && err.code === -13,
+    );
+
+    const p1 = sealer.push(payload.subarray(0, Math.floor(len / 2)));
+    const p2 = sealer.push(payload.subarray(Math.floor(len / 2)));
+    const p3 = sealer.finish();
+    const body = new Uint8Array(p1.length + p2.length + p3.length);
+    body.set(p1, 0);
+    body.set(p2, p1.length);
+    body.set(p3, p1.length + p2.length);
+
+    // Closed/finished sealer rejects reuse.
+    assert.throws(
+      () => sealer.push(new Uint8Array(1)),
+      (err) => err instanceof QuantAegisWasmError && err.code === -1,
+    );
+
+    const opener = glue.Envelope.createStreamOpener(kp.secretKey, prefix, {
+      aad,
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      requireKid: true,
+    });
+    const outChunks = [];
+    for (let off = 0; off < body.length; off += 131071) {
+      const dec = opener.push(body.subarray(off, Math.min(off + 131071, body.length)));
+      if (dec.length > 0) outChunks.push(dec);
+    }
+    const meta = opener.finish();
+    let total = 0;
+    for (const c of outChunks) total += c.length;
+    const recovered = new Uint8Array(total);
+    let pos = 0;
+    for (const c of outChunks) {
+      recovered.set(c, pos);
+      pos += c.length;
+    }
+    assert.deepEqual(recovered, payload);
+    assert.equal(meta.version, 2);
+    assert.equal(meta.kem, "X-Wing");
+    assert.equal(meta.aead, "AES-256-GCM");
+    assert.equal(meta.keyIndex, 0);
+    assert.equal(meta.attempts, 1);
+    assert.equal(meta.hasKid, true);
+    assert.equal(meta.totalPlaintextLen, len);
+    assert.equal(meta.recordCount, expectedRecords);
+  }
+
+  // 2. Web Streams TransformStream + KemKeyring handle roundtrip.
+  const ring = glue.Envelope.createKeyring();
+  try {
+    const explicitKid = Uint8Array.from({ length: 16 }, (_, i) => i + 1);
+    ring.addKey(kp.secretKey, {
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      kidMode: "explicit",
+      kid: explicitKid,
+    });
+
+    const bigMsg = new Uint8Array(1024 * 1024 + 123);
+    for (let i = 0; i < bigMsg.length; i += 1) bigMsg[i] = (i * 7 + 11) & 0xff;
+
+    const src = new ReadableStream({
+      start(controller) {
+        for (let off = 0; off < bigMsg.length; off += 250000) {
+          controller.enqueue(bigMsg.subarray(off, Math.min(off + 250000, bigMsg.length)));
+        }
+        controller.close();
+      },
+    });
+    const encryptedStream = src.pipeThrough(
+      glue.Envelope.createSealTransformStream(kp.publicKey, {
+        aad: "ts-aad",
+        aead: "chacha20-poly1305",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        kidMode: "explicit",
+        kid: explicitKid,
+      }),
+    );
+    const encParts = [];
+    for await (const c of encryptedStream) encParts.push(c);
+    let encLen = 0;
+    for (const c of encParts) encLen += c.length;
+    const rawWire = new Uint8Array(encLen);
+    let encPos = 0;
+    for (const c of encParts) {
+      rawWire.set(c, encPos);
+      encPos += c.length;
+    }
+
+    // Feed through createOpenTransformStream with awkward prefix splits (3 B + 8 B + rest).
+    const encReadable = new ReadableStream({
+      start(controller) {
+        controller.enqueue(rawWire.subarray(0, 3));
+        controller.enqueue(rawWire.subarray(3, 11));
+        controller.enqueue(rawWire.subarray(11, 400));
+        controller.enqueue(rawWire.subarray(400));
+        controller.close();
+      },
+    });
+    const decStream = encReadable.pipeThrough(
+      glue.Envelope.createOpenTransformStream(ring, {
+        aad: "ts-aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        requireKid: true,
+      }),
+    );
+    const decParts = [];
+    for await (const c of decStream) decParts.push(c);
+    let decLen = 0;
+    for (const c of decParts) decLen += c.length;
+    const decMsg = new Uint8Array(decLen);
+    let decPos = 0;
+    for (const c of decParts) {
+      decMsg.set(c, decPos);
+      decPos += c.length;
+    }
+    assert.deepEqual(decMsg, bigMsg);
+
+    // 3. Truncated stream MUST reject in createOpenTransformStream flush().
+    const truncReadable = new ReadableStream({
+      start(controller) {
+        controller.enqueue(rawWire.subarray(0, rawWire.length - 50));
+        controller.close();
+      },
+    });
+    const truncDec = truncReadable.pipeThrough(
+      glue.Envelope.createOpenTransformStream(ring, {
+        aad: "ts-aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    );
+    await assert.rejects(
+      async () => {
+        for await (const _ of truncDec) {
+          // consume until flush throws
+        }
+      },
+      (err) => err instanceof QuantAegisWasmError && err.code === -5,
+    );
+
+    // 4. Trailing garbage byte MUST reject.
+    const trailWire = new Uint8Array(rawWire.length + 1);
+    trailWire.set(rawWire, 0);
+    trailWire[rawWire.length] = 0x42;
+    const trailReadable = new ReadableStream({
+      start(controller) {
+        controller.enqueue(trailWire);
+        controller.close();
+      },
+    });
+    const trailDec = trailReadable.pipeThrough(
+      glue.Envelope.createOpenTransformStream(kp.secretKey, {
+        aad: "ts-aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    );
+    await assert.rejects(
+      async () => {
+        for await (const _ of trailDec) {
+          // consume until trailing check throws
+        }
+      },
+      (err) => err instanceof QuantAegisWasmError && err.code === -5,
+    );
+  } finally {
+    ring.close();
+  }
+});

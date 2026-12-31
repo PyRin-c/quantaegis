@@ -5,6 +5,7 @@ The Rust `quantaegis-sdk` crate and the Python `quantaegis` package provide appl
 | What do you want to do? | API to use |
 | --- | --- |
 | Encrypt a message or stored record for a recipient and bind it to an order ID | Use `Envelope.seal_v2` / `Envelope.open_auto` (or frozen v1 `Envelope.seal` / `Envelope.open`) for authenticated encryption, AAD, optional `kid`, and size limits |
+| Encrypt or decrypt a large file or continuous stream without buffering it in memory | Use QAEN v2 streaming (`EnvelopeStreamSealer` / `EnvelopeStreamOpener` in Rust and Python, `seal_stream_iter` / `open_stream_iter` in Python, or `Envelope.createSealTransformStream` / `createOpenTransformStream` in JS/WASM). Treat yielded chunks as provisional until `finish()` confirms EOF |
 | Interoperate one-shot with an external standard HPKE peer (Go `crypto/hpke`, etc.) | Use `HpkeBase.seal` / `HpkeBase.open` (opt-in `hpke` feature in Rust; `HpkeBase` in Python and JS/WASM) with `ML-KEM-768` or `MLKEM768-X25519` |
 | Switch to a new key or algorithm while keeping existing data readable | Use `Envelope.open_with_keyring` and `SecurityPolicy` to control the transition and cutover |
 | Replace a release signing key and verify signatures from both periods | Use Python's `AgileSignature` or Rust's `AgileSigningKey` and `AgileVerifyingKey` |

@@ -348,7 +348,11 @@ pub fn derive_kid_from_secret(secret: &AgileSecretKey) -> Result<KeyId> {
 }
 
 /// Computes `T = SHA3-256("QAEN2/ctx" || H || P || u64_be(len(aad)) || aad)`.
-fn transcript_hash(header_bytes: &[u8], pk_hash: &[u8; 32], caller_aad: &[u8]) -> [u8; 32] {
+pub(crate) fn transcript_hash(
+    header_bytes: &[u8],
+    pk_hash: &[u8; 32],
+    caller_aad: &[u8],
+) -> [u8; 32] {
     let aad_len_be = (caller_aad.len() as u64).to_be_bytes();
     Sha3_256::digest_chunks(&[CTX_DOMAIN, header_bytes, pk_hash, &aad_len_be, caller_aad])
 }
@@ -376,7 +380,7 @@ fn derive_labeled<const N: usize>(
 }
 
 /// Derives `(aead_key[32], nonce[12], commitment[32])` for QAEN v2.
-fn derive_v2_material(
+pub(crate) fn derive_v2_material(
     shared_secret: &[u8; 32],
     transcript: &[u8; 32],
 ) -> (SecretBytes<32>, SecretBytes<12>, SecretBytes<32>) {
@@ -387,7 +391,11 @@ fn derive_v2_material(
 }
 
 /// Builds QAEN v2 AEAD AAD = `H || C || T`.
-fn build_v2_aead_aad(header_bytes: &[u8], commit: &[u8; 32], transcript: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn build_v2_aead_aad(
+    header_bytes: &[u8],
+    commit: &[u8; 32],
+    transcript: &[u8; 32],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(header_bytes.len() + COMMITMENT_LEN + 32);
     out.extend_from_slice(header_bytes);
     out.extend_from_slice(commit);

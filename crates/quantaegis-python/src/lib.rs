@@ -31,9 +31,10 @@ use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, m
 use quantaegis_sdk::{
     AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, AgileSignature, AgileSignatureRef,
     AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey, DEFAULT_MAX_KEYRING_ATTEMPTS,
-    Envelope, EnvelopeOptions, HpkeBase, HpkeSuite, KEY_ID_LEN, KemAlgorithm, KemKeyring, KeyId,
-    KeyringInsertOutcome, KidMode, SecurityPolicy, SignatureAlgorithm, SignatureKeyring, rfc9881,
-    rfc9909, rfc9935,
+    DEFAULT_MAX_STREAM_PLAINTEXT_LEN, Envelope, EnvelopeOptions, EnvelopeStreamOpener,
+    EnvelopeStreamSealer, HARD_MAX_STREAM_PLAINTEXT_LEN, HpkeBase, HpkeSuite, KEY_ID_LEN,
+    KemAlgorithm, KemKeyring, KeyId, KeyringInsertOutcome, KidMode, STREAM_CHUNK_LEN,
+    SecurityPolicy, SignatureAlgorithm, SignatureKeyring, StreamOptions, rfc9881, rfc9909, rfc9935,
 };
 use quantaegis_sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
 use quantaegis_slh_dsa::{
@@ -1032,6 +1033,493 @@ impl PyEnvelope {
         })?;
         Ok(copy_to_py_bytes(py, &pt)?.unbind())
     }
+
+    /// Inspects unauthenticated metadata from a QAEN v2 streaming header (`H` or `H || C || ...`):
+    /// `(version, kem_name, aead_name, kem_ct_len, flags, kid_or_none)`.
+    #[staticmethod]
+    #[allow(clippy::type_complexity)]
+    fn inspect_stream_header(
+        py: Python<'_>,
+        envelope: &[u8],
+    ) -> PyResult<(
+        u8,
+        &'static str,
+        &'static str,
+        usize,
+        u8,
+        Option<Py<PyBytes>>,
+    )> {
+        let hdr = Envelope::inspect_stream_header(envelope).map_err(map_decryption_err)?;
+        envelope_header_to_py(py, hdr)
+    }
+
+    /// Returns the exact byte length of the QAEN v2 streaming `H || C[32]` prefix once at least
+    /// 11 bytes are available, or `None` if fewer than 11 valid leading bytes were provided.
+    #[staticmethod]
+    fn stream_prefix_len(buf: &[u8]) -> PyResult<Option<usize>> {
+        Envelope::stream_prefix_len(buf).map_err(map_decryption_err)
+    }
+}
+
+fn build_stream_options(
+    allowed_aead: Option<&str>,
+    require_kid: bool,
+    max_total_plaintext_len: u64,
+    max_aad_len: usize,
+) -> PyResult<StreamOptions> {
+    let aead_opt = match allowed_aead {
+        Some(name) => Some(parse_aead_alg(name)?),
+        None => None,
+    };
+    Ok(StreamOptions::new()
+        .with_allowed_aead(aead_opt)
+        .with_require_kid(require_kid)
+        .with_max_total_plaintext_len(max_total_plaintext_len)
+        .with_max_aad_len(max_aad_len))
+}
+
+#[allow(clippy::type_complexity)]
+fn envelope_header_to_py(
+    py: Python<'_>,
+    hdr: quantaegis_sdk::EnvelopeHeader,
+) -> PyResult<(
+    u8,
+    &'static str,
+    &'static str,
+    usize,
+    u8,
+    Option<Py<PyBytes>>,
+)> {
+    let kid = match hdr.kid() {
+        Some(id) => Some(copy_to_py_bytes(py, id)?.unbind()),
+        None => None,
+    };
+    Ok((
+        hdr.version(),
+        hdr.kem().name(),
+        hdr.aead().name(),
+        hdr.kem_ct_len(),
+        hdr.flags(),
+        kid,
+    ))
+}
+
+/// Incremental QAEN v2 streaming sealer (`push` -> `finish`) with context-manager hygiene.
+#[pyclass(name = "EnvelopeStreamSealer")]
+struct PyEnvelopeStreamSealer {
+    inner: Mutex<Option<EnvelopeStreamSealer>>,
+    prefix: Vec<u8>,
+    header: quantaegis_sdk::EnvelopeHeader,
+}
+
+#[pymethods]
+impl PyEnvelopeStreamSealer {
+    /// Fixed non-final chunk length (`1 MiB`).
+    #[classattr]
+    const CHUNK_LEN: usize = STREAM_CHUNK_LEN;
+
+    /// Default maximum total plaintext length per stream (`4 GiB`).
+    #[classattr]
+    const DEFAULT_MAX_TOTAL_PLAINTEXT_LEN: u64 = DEFAULT_MAX_STREAM_PLAINTEXT_LEN;
+
+    /// Hard cryptographic upper bound on total plaintext length per stream (`64 GiB`).
+    #[classattr]
+    const HARD_MAX_TOTAL_PLAINTEXT_LEN: u64 = HARD_MAX_STREAM_PLAINTEXT_LEN;
+
+    /// Initializes a QAEN v2 streaming sealer. Write `.prefix` first, then `.push(...)` and `.finish()`.
+    #[new]
+    #[allow(clippy::similar_names, clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        public_key,
+        *,
+        aad = None,
+        aead = "aes-256-gcm",
+        policy = "cryptrec_category3_plus",
+        kid_mode = "omit",
+        kid = None,
+        require_kid = false,
+        max_total_plaintext_len = 4_294_967_296,
+        max_aad_len = 1_048_576,
+    ))]
+    fn new(
+        py: Python<'_>,
+        public_key: &[u8],
+        aad: Option<&[u8]>,
+        aead: &str,
+        policy: &str,
+        kid_mode: &str,
+        kid: Option<&[u8]>,
+        require_kid: bool,
+        max_total_plaintext_len: u64,
+        max_aad_len: usize,
+    ) -> PyResult<Self> {
+        let pol = parse_policy(policy)?;
+        let aead_alg = parse_aead_alg(aead)?;
+        let mode = parse_kid_mode(kid_mode, kid)?;
+        let opts = build_stream_options(None, require_kid, max_total_plaintext_len, max_aad_len)?;
+        let aad = aad.unwrap_or(&[]);
+        let (sealer, prefix) = py.detach(|| -> PyResult<_> {
+            let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
+            EnvelopeStreamSealer::new(pol, &pk, aead_alg, mode, opts, aad).map_err(map_qa_err)
+        })?;
+        let header = sealer.header();
+        Ok(Self {
+            inner: Mutex::new(Some(sealer)),
+            prefix,
+            header,
+        })
+    }
+
+    /// Stream prefix bytes (`H || C[32]`) to write before any ciphertext records.
+    #[getter]
+    fn prefix(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        Ok(copy_to_py_bytes(py, &self.prefix)?.unbind())
+    }
+
+    /// Stream header metadata `(version, kem_name, aead_name, kem_ct_len, flags, kid_or_none)`.
+    #[getter]
+    #[allow(clippy::type_complexity)]
+    fn header(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(
+        u8,
+        &'static str,
+        &'static str,
+        usize,
+        u8,
+        Option<Py<PyBytes>>,
+    )> {
+        envelope_header_to_py(py, self.header)
+    }
+
+    /// Total plaintext bytes accepted so far (0 once closed/finished).
+    #[getter]
+    fn total_plaintext_len(&self) -> PyResult<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("stream sealer lock poisoned"))?;
+        Ok(guard
+            .as_ref()
+            .map_or(0, EnvelopeStreamSealer::total_plaintext_len))
+    }
+
+    /// Feeds plaintext bytes and returns zero or more complete authenticated non-final records.
+    fn push(&self, py: Python<'_>, plaintext: &[u8]) -> PyResult<Py<PyBytes>> {
+        let ct = py.detach(|| -> PyResult<_> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("stream sealer lock poisoned"))?;
+            let Some(sealer) = guard.as_mut() else {
+                return Err(QuantAegisError::new_err(
+                    "stream sealer is already finished or closed",
+                ));
+            };
+            match sealer.push(plaintext) {
+                Ok(bytes) => Ok(bytes),
+                Err(e) => {
+                    *guard = None;
+                    Err(map_qa_err(e))
+                }
+            }
+        })?;
+        Ok(copy_to_py_bytes(py, &ct)?.unbind())
+    }
+
+    /// Emits the mandatory final authenticated record and wipes all internal secret state.
+    fn finish(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        let ct = py.detach(|| -> PyResult<_> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("stream sealer lock poisoned"))?;
+            let Some(sealer) = guard.take() else {
+                return Err(QuantAegisError::new_err(
+                    "stream sealer is already finished or closed",
+                ));
+            };
+            sealer.finish().map_err(map_qa_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &ct)?.unbind())
+    }
+
+    /// Immediately wipes and releases all internal secret state.
+    fn close(&self) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("stream sealer lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
+    }
+}
+
+/// Incremental QAEN v2 streaming opener (`push` -> `finish`) with context-manager hygiene.
+///
+/// Chunks returned by `push()` are authenticated individually but **provisional** until
+/// `finish()` succeeds (proving that the `final = 1` record arrived with no trailing bytes).
+#[pyclass(name = "EnvelopeStreamOpener")]
+struct PyEnvelopeStreamOpener {
+    inner: Mutex<Option<EnvelopeStreamOpener>>,
+    header: quantaegis_sdk::EnvelopeHeader,
+}
+
+#[pymethods]
+impl PyEnvelopeStreamOpener {
+    /// Initializes a QAEN v2 streaming opener from `secret_key` and the exact `H || C[32]` prefix.
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        secret_key,
+        prefix,
+        *,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+        allowed_aead = None,
+        require_kid = false,
+        max_total_plaintext_len = 4_294_967_296,
+        max_aad_len = 1_048_576,
+    ))]
+    fn new(
+        py: Python<'_>,
+        secret_key: &[u8],
+        prefix: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+        allowed_aead: Option<&str>,
+        require_kid: bool,
+        max_total_plaintext_len: u64,
+        max_aad_len: usize,
+    ) -> PyResult<Self> {
+        let pol = parse_policy(policy)?;
+        let opts = build_stream_options(
+            allowed_aead,
+            require_kid,
+            max_total_plaintext_len,
+            max_aad_len,
+        )?;
+        let aad = aad.unwrap_or(&[]);
+        let opener = py.detach(|| -> PyResult<_> {
+            let hdr = Envelope::inspect_stream_header(prefix).map_err(map_decryption_err)?;
+            pol.validate_kem(hdr.kem()).map_err(map_qa_err)?;
+            let sk = AgileSecretKey::from_wire_bytes(pol, secret_key).map_err(map_key_err)?;
+            EnvelopeStreamOpener::new(pol, &sk, opts, prefix, aad).map_err(map_decryption_err)
+        })?;
+        let header = opener.header();
+        Ok(Self {
+            inner: Mutex::new(Some(opener)),
+            header,
+        })
+    }
+
+    /// Initializes a QAEN v2 streaming opener from an indexed `KemKeyring` and `H || C[32]` prefix.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        keyring,
+        prefix,
+        *,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+        allowed_aead = None,
+        require_kid = false,
+        max_total_plaintext_len = 4_294_967_296,
+        max_aad_len = 1_048_576,
+    ))]
+    fn from_keyring(
+        py: Python<'_>,
+        keyring: &PyKemKeyring,
+        prefix: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+        allowed_aead: Option<&str>,
+        require_kid: bool,
+        max_total_plaintext_len: u64,
+        max_aad_len: usize,
+    ) -> PyResult<Self> {
+        let pol = parse_policy(policy)?;
+        let opts = build_stream_options(
+            allowed_aead,
+            require_kid,
+            max_total_plaintext_len,
+            max_aad_len,
+        )?;
+        let aad = aad.unwrap_or(&[]);
+        let opener = py.detach(|| -> PyResult<_> {
+            let ring = keyring
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            ring.open_stream(pol, opts, prefix, aad)
+                .map_err(map_decryption_err)
+        })?;
+        let header = opener.header();
+        Ok(Self {
+            inner: Mutex::new(Some(opener)),
+            header,
+        })
+    }
+
+    /// Returns the exact byte length of the `H || C[32]` prefix once 11 bytes are available.
+    #[staticmethod]
+    fn prefix_len(buf: &[u8]) -> PyResult<Option<usize>> {
+        Envelope::stream_prefix_len(buf).map_err(map_decryption_err)
+    }
+
+    /// Inspects unauthenticated metadata from a QAEN v2 streaming header (`H` or `H || C || ...`).
+    #[staticmethod]
+    #[allow(clippy::type_complexity)]
+    fn inspect_header(
+        py: Python<'_>,
+        buf: &[u8],
+    ) -> PyResult<(
+        u8,
+        &'static str,
+        &'static str,
+        usize,
+        u8,
+        Option<Py<PyBytes>>,
+    )> {
+        let hdr = Envelope::inspect_stream_header(buf).map_err(map_decryption_err)?;
+        envelope_header_to_py(py, hdr)
+    }
+
+    /// Stream header metadata `(version, kem_name, aead_name, kem_ct_len, flags, kid_or_none)`.
+    #[getter]
+    #[allow(clippy::type_complexity)]
+    fn header(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(
+        u8,
+        &'static str,
+        &'static str,
+        usize,
+        u8,
+        Option<Py<PyBytes>>,
+    )> {
+        envelope_header_to_py(py, self.header)
+    }
+
+    /// `True` once the authenticated final record has been received.
+    #[getter]
+    fn is_finished(&self) -> PyResult<bool> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("stream opener lock poisoned"))?;
+        Ok(guard
+            .as_ref()
+            .is_some_and(EnvelopeStreamOpener::is_finished))
+    }
+
+    /// Total authenticated plaintext bytes emitted so far (0 once closed/finished).
+    #[getter]
+    fn total_plaintext_len(&self) -> PyResult<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("stream opener lock poisoned"))?;
+        Ok(guard
+            .as_ref()
+            .map_or(0, EnvelopeStreamOpener::total_plaintext_len))
+    }
+
+    /// Feeds ciphertext record bytes and returns zero or more provisional authenticated plaintext bytes.
+    fn push(&self, py: Python<'_>, ciphertext: &[u8]) -> PyResult<Py<PyBytes>> {
+        let pt = py.detach(|| -> PyResult<_> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("stream opener lock poisoned"))?;
+            let Some(opener) = guard.as_mut() else {
+                return Err(DecryptionError::new_err(
+                    "stream opener is already finished or closed",
+                ));
+            };
+            match opener.push(ciphertext) {
+                Ok(bytes) => Ok(SecretVec(bytes)),
+                Err(e) => {
+                    *guard = None;
+                    Err(map_decryption_err(e))
+                }
+            }
+        })?;
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
+    }
+
+    /// Verifies that the authenticated `final = 1` record arrived with zero trailing bytes, wipes
+    /// all state, and returns `(version, kem_name, aead_name, key_index, attempts, has_kid, total_plaintext_len, record_count)`.
+    #[allow(clippy::type_complexity)]
+    fn finish(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(u8, &'static str, &'static str, usize, usize, bool, u64, u64)> {
+        let meta = py.detach(|| -> PyResult<_> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("stream opener lock poisoned"))?;
+            let Some(opener) = guard.take() else {
+                return Err(DecryptionError::new_err(
+                    "stream opener is already finished or closed",
+                ));
+            };
+            opener.finish().map_err(map_decryption_err)
+        })?;
+        Ok((
+            meta.header().version(),
+            meta.header().kem().name(),
+            meta.header().aead().name(),
+            meta.key_index(),
+            meta.attempts(),
+            meta.header().has_kid(),
+            meta.total_plaintext_len(),
+            meta.record_count(),
+        ))
+    }
+
+    /// Immediately wipes and releases all internal secret state.
+    fn close(&self) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("stream opener lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
+    }
 }
 
 fn parse_kid_mode(kid_mode: &str, kid: Option<&[u8]>) -> PyResult<KidMode> {
@@ -1941,6 +2429,41 @@ impl PyKemKeyring {
             meta.attempts(),
             meta.has_kid(),
         ))
+    }
+    /// Opens a QAEN v2 stream from `prefix` using this keyring, returning an `EnvelopeStreamOpener`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        prefix,
+        *,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+        allowed_aead = None,
+        require_kid = false,
+        max_total_plaintext_len = 4_294_967_296,
+        max_aad_len = 1_048_576,
+    ))]
+    fn open_stream(
+        &self,
+        py: Python<'_>,
+        prefix: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+        allowed_aead: Option<&str>,
+        require_kid: bool,
+        max_total_plaintext_len: u64,
+        max_aad_len: usize,
+    ) -> PyResult<PyEnvelopeStreamOpener> {
+        PyEnvelopeStreamOpener::from_keyring(
+            py,
+            self,
+            prefix,
+            aad,
+            policy,
+            allowed_aead,
+            require_kid,
+            max_total_plaintext_len,
+            max_aad_len,
+        )
     }
 }
 
@@ -3041,6 +3564,14 @@ fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("_HazmatXWing", py.get_type::<PyHazmatXWing>())?;
     // Commercial Migration & Crypto-Agility SDK
     m.add("Envelope", py.get_type::<PyEnvelope>())?;
+    m.add(
+        "EnvelopeStreamSealer",
+        py.get_type::<PyEnvelopeStreamSealer>(),
+    )?;
+    m.add(
+        "EnvelopeStreamOpener",
+        py.get_type::<PyEnvelopeStreamOpener>(),
+    )?;
     m.add("HpkeBase", py.get_type::<PyHpkeBase>())?;
     m.add("AgileKem", py.get_type::<PyAgileKem>())?;
     m.add("AgileSignature", py.get_type::<PyAgileSignature>())?;

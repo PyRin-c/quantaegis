@@ -58,6 +58,24 @@ impl SecretVec {
         core::mem::take(&mut self.0)
     }
 
+    /// Overwrites the entire allocation (including spare capacity) with zeros and resets length
+    /// to zero while retaining the allocation for reuse.
+    #[inline]
+    pub(crate) fn clear_and_zeroize(&mut self) {
+        zeroize_allocation(&mut self.0);
+        self.0.clear();
+    }
+
+    /// Extends the buffer by `additional` zero bytes without allowing unzeroized reallocation,
+    /// returning a mutable slice over the newly appended region.
+    #[inline]
+    pub(crate) fn extend_zeroed_mut(&mut self, additional: usize) -> &mut [u8] {
+        self.reserve(additional);
+        let start = self.0.len();
+        self.0.resize(start + additional, 0);
+        &mut self.0[start..]
+    }
+
     /// Ensures room for `additional` more bytes without letting `Vec` reallocate (and free the
     /// old region unwiped) on its own.
     fn reserve(&mut self, additional: usize) {
