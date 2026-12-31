@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use quantaegis_ml_kem::{ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{
-    AgileSecretKey, Envelope, EnvelopeOptions, KemAlgorithm, KemKeyring, SecurityPolicy,
+    AgileSecretKey, Envelope, EnvelopeOptions, EnvelopeStreamOpener, KemAlgorithm, KemKeyring,
+    SecurityPolicy, StreamOptions,
 };
 
 #[path = "../../crates/quantaegis-sdk/tests/fixtures/envelope_v1/mod.rs"]
@@ -90,4 +91,22 @@ fuzz_target!(|data: &[u8]| {
         data,
         v1::AAD,
     );
+
+    // Exercise QAEN v2 streaming prefix inspection and incremental opener on untrusted input.
+    let _ = Envelope::inspect_stream_header(data);
+    if let Ok(Some(prefix_len)) = Envelope::stream_prefix_len(data)
+        && data.len() >= prefix_len
+    {
+        let (prefix, body) = data.split_at(prefix_len);
+        if let Ok(mut opener) = EnvelopeStreamOpener::new_with_keyring(
+            POLICY,
+            &INDEXED_RING,
+            StreamOptions::new().with_max_total_plaintext_len(4 * 1024 * 1024),
+            prefix,
+            v1::AAD,
+        ) {
+            let _ = opener.push(body);
+            let _ = opener.finish();
+        }
+    }
 });

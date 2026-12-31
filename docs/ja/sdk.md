@@ -5,6 +5,7 @@ Rust の `quantaegis-sdk` と Python の `quantaegis` は、本文の暗号化�
 | やりたいこと | 使う API |
 | --- | --- |
 | 受信者向けのメッセージや保存レコードを保護し、注文 ID などに結び付ける | `Envelope.seal_v2` と `Envelope.open_auto`（または凍結版 v1 の `seal` / `open`）。本文の暗号化・AAD・任意の `kid`・サイズ上限をまとめて扱えます |
+| 大容量ファイルやストリームを全量バッファせずに暗号化・復号する | QAEN v2 ストリーミング（Rust / Python の `EnvelopeStreamSealer` / `EnvelopeStreamOpener`、Python の `seal_stream_iter` / `open_stream_iter`、JS/WASM の `createSealTransformStream` / `createOpenTransformStream`）。`finish()` で EOF を確認するまで各チャンク出力は仮出力として扱ってください |
 | 外部の標準 HPKE 実装（Go `crypto/hpke` 等）と単発で相互運用する | `HpkeBase.seal` / `HpkeBase.open`（Rust では `hpke` feature、Python / JS・WASM では `HpkeBase`）。`ML-KEM-768` と `MLKEM768-X25519` に対応 |
 | 既存データを読みながら新しい方式や鍵に切り替える | `Envelope.open_with_keyring` と `SecurityPolicy`。新旧の鍵で復号できる期間と、古い方式を拒否する時点を決められます |
 | 配布物の署名鍵を更新し、更新前後の署名を検証する | `AgileSignature`（Python）、`AgileSigningKey` と `AgileVerifyingKey`（Rust） |

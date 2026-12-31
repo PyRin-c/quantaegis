@@ -22,6 +22,7 @@
 //!   immediately after use.
 
 pub mod v2;
+pub mod v2_stream;
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInOut, KeyInit, inout::InOutBuf};
@@ -34,12 +35,17 @@ use crate::OsRng;
 use crate::agility::{AgilePublicKey, AgileSecretKey};
 use crate::algorithm::{AeadAlgorithm, KemAlgorithm};
 use crate::codec::SecretVec;
-use crate::keyring::DEFAULT_MAX_KEYRING_ATTEMPTS;
+use crate::keyring::{DEFAULT_MAX_KEYRING_ATTEMPTS, KemKeyring};
 use crate::policy::SecurityPolicy;
 
 pub use v2::{
     COMMITMENT_LEN, DEFAULT_MAX_AAD_LEN, DEFAULT_MAX_PLAINTEXT_LEN, ENVELOPE_VERSION_V2,
     EnvelopeOptions, FLAG_HAS_KID, FLAG_STREAM, KEY_ID_LEN, KeyId, KidMode,
+};
+pub use v2_stream::{
+    DEFAULT_MAX_STREAM_PLAINTEXT_LEN, EnvelopeStreamOpener, EnvelopeStreamSealer,
+    HARD_MAX_STREAM_PLAINTEXT_LEN, OpenStreamOutcome, STREAM_CHUNK_LEN, STREAM_MAX_RECORD_WIRE_LEN,
+    STREAM_RECORD_HEADER_LEN, STREAM_TAG_LEN, StreamOptions,
 };
 
 pub(crate) const ENVELOPE_MAGIC: &[u8; 4] = b"QAEN";
@@ -214,6 +220,80 @@ impl Envelope {
     /// Computes the deterministic 16-byte QAEN v2 Key ID for `secret`.
     pub fn derive_kid_from_secret(secret: &AgileSecretKey) -> Result<KeyId> {
         v2::derive_kid_from_secret(secret)
+    }
+
+    /// Inspects unauthenticated metadata from a QAEN v2 streaming header (`H` or `H || C || ...`).
+    ///
+    /// Rejects one-shot envelopes (`FLAG_STREAM` unset) with [`Error::UnsupportedVersion`].
+    pub fn inspect_stream_header(bytes: &[u8]) -> Result<EnvelopeHeader> {
+        v2_stream::inspect_stream_header(bytes)
+    }
+
+    /// Returns the exact byte length of the `H || C[32]` streaming prefix once at least 11 bytes
+    /// are available (`Ok(None)` if fewer than 11 leading bytes are valid so far).
+    pub fn stream_prefix_len(bytes: &[u8]) -> Result<Option<usize>> {
+        v2_stream::stream_prefix_len(bytes)
+    }
+
+    /// Initializes a QAEN v2 streaming sealer using caller-supplied `rng`, returning
+    /// `(sealer, prefix_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_sealer_with_rng<R: CryptoRng>(
+        policy: SecurityPolicy,
+        recipient: &AgilePublicKey,
+        aead: AeadAlgorithm,
+        kid_mode: KidMode,
+        options: StreamOptions,
+        associated_data: &[u8],
+        rng: &mut R,
+    ) -> Result<(EnvelopeStreamSealer, Vec<u8>)> {
+        EnvelopeStreamSealer::new_with_rng(
+            policy,
+            recipient,
+            aead,
+            kid_mode,
+            options,
+            associated_data,
+            rng,
+        )
+    }
+
+    /// Initializes a QAEN v2 streaming sealer using the OS CSPRNG, returning
+    /// `(sealer, prefix_bytes)`.
+    #[cfg(feature = "os-rng")]
+    pub fn stream_sealer(
+        policy: SecurityPolicy,
+        recipient: &AgilePublicKey,
+        aead: AeadAlgorithm,
+        kid_mode: KidMode,
+        options: StreamOptions,
+        associated_data: &[u8],
+    ) -> Result<(EnvelopeStreamSealer, Vec<u8>)> {
+        EnvelopeStreamSealer::new(policy, recipient, aead, kid_mode, options, associated_data)
+    }
+
+    /// Initializes a QAEN v2 streaming opener from the exact `H || C[32]` `prefix` and a single
+    /// recipient secret key.
+    pub fn stream_opener(
+        policy: SecurityPolicy,
+        recipient_secret: &AgileSecretKey,
+        options: StreamOptions,
+        prefix: &[u8],
+        associated_data: &[u8],
+    ) -> Result<EnvelopeStreamOpener> {
+        EnvelopeStreamOpener::new(policy, recipient_secret, options, prefix, associated_data)
+    }
+
+    /// Initializes a QAEN v2 streaming opener from the exact `H || C[32]` `prefix` using a
+    /// [`KemKeyring`].
+    pub fn stream_opener_with_keyring(
+        policy: SecurityPolicy,
+        keyring: &KemKeyring,
+        options: StreamOptions,
+        prefix: &[u8],
+        associated_data: &[u8],
+    ) -> Result<EnvelopeStreamOpener> {
+        EnvelopeStreamOpener::new_with_keyring(policy, keyring, options, prefix, associated_data)
     }
 
     /// Encrypts `plaintext` into a **QAEN v2** one-shot envelope using caller-supplied `rng`.

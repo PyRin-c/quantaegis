@@ -31,7 +31,12 @@ pub mod signature_agility;
 
 pub use agility::{AgileKeyPair, AgilePublicKey, AgileSecretKey};
 pub use algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
-pub use envelope::{Envelope, EnvelopeHeader, EnvelopeOptions, KEY_ID_LEN, KeyId, KidMode};
+pub use envelope::{
+    DEFAULT_MAX_STREAM_PLAINTEXT_LEN, Envelope, EnvelopeHeader, EnvelopeOptions,
+    EnvelopeStreamOpener, EnvelopeStreamSealer, HARD_MAX_STREAM_PLAINTEXT_LEN, KEY_ID_LEN, KeyId,
+    KidMode, OpenStreamOutcome, STREAM_CHUNK_LEN, STREAM_MAX_RECORD_WIRE_LEN,
+    STREAM_RECORD_HEADER_LEN, STREAM_TAG_LEN, StreamOptions,
+};
 #[cfg(feature = "hpke")]
 pub use hpke::{HpkeAead, HpkeBase, HpkeKdf, HpkeKem, HpkeSuite};
 pub use keyring::{

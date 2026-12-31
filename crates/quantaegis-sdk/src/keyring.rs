@@ -523,6 +523,37 @@ impl KemKeyring {
             ParsedEnvelope::V2(layout) => self.open_v2_candidates(policy, layout, envelope, aad),
         }
     }
+
+    /// Initializes a QAEN v2 streaming opener ([`crate::envelope::EnvelopeStreamOpener`]) from
+    /// the exact `H || C[32]` stream `prefix` using this keyring.
+    pub fn open_stream(
+        &self,
+        policy: SecurityPolicy,
+        options: crate::envelope::StreamOptions,
+        prefix: &[u8],
+        aad: &[u8],
+    ) -> Result<crate::envelope::EnvelopeStreamOpener> {
+        crate::envelope::EnvelopeStreamOpener::new_with_keyring(policy, self, options, prefix, aad)
+    }
+
+    pub(crate) fn lookup_by_kid(
+        &self,
+        kem: KemAlgorithm,
+        kid: KeyId,
+    ) -> Option<(usize, &AgileSecretKey, &[u8; 32])> {
+        let &slot_idx = self.kid_index.get(&(kem, kid))?;
+        let slot = self.candidates(kem).get(slot_idx)?;
+        Some((slot_idx, &slot.key, &slot.pk_hash))
+    }
+
+    pub(crate) fn iter_candidates(
+        &self,
+        kem: KemAlgorithm,
+    ) -> impl Iterator<Item = (&AgileSecretKey, &[u8; 32])> {
+        self.candidates(kem)
+            .iter()
+            .map(|slot| (&slot.key, &slot.pk_hash))
+    }
 }
 
 impl Zeroize for KemKeyring {

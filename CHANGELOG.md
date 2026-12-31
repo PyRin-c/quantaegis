@@ -13,6 +13,11 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ### Added
 
+- **QAEN v2 streaming authenticated encryption (`FLAG_STREAM = 0x02`)** across Rust (`quantaegis-sdk`), Python (`quantaegis`), and WebAssembly (`@quantaegis/wasm`):
+  - Wire format `H | C[32]` followed by sequential authenticated records `R_i (i:u32 | final:u8 | n:u32) | ct[n] | tag[16]` with per-record nonce `base_nonce XOR (0[8] || i_be)`, per-record AAD `H || C || T || R_i`, fixed `1 MiB` non-final records, mandatory single `final = 1` record (`0 <= n < 1 MiB`), default `4 GiB` / hard `64 GiB` total plaintext cap (`StreamOptions`), O(1) `KemKeyring::open_stream` support, and poison-on-error zeroization.
+  - Rust: `EnvelopeStreamSealer`, `EnvelopeStreamOpener`, `StreamOptions`, `OpenStreamOutcome`, `Envelope::{inspect_stream_header, stream_prefix_len, stream_sealer*, stream_opener*}`, `KemKeyring::open_stream`.
+  - Python: `EnvelopeStreamSealer`, `EnvelopeStreamOpener` (context managers + `KemKeyring.open_stream`) and `seal_stream_iter` / `open_stream_iter` iterator helpers.
+  - JS/WASM: `Envelope.createStreamSealer`, `Envelope.createStreamOpener`, `ring.openStream`, `Envelope.streamPrefixLen`, `Envelope.inspectStreamHeader`, and Web Streams `Envelope.createSealTransformStream` / `Envelope.createOpenTransformStream`.
 - **QAEN v2 one-shot envelope encryption & O(1) `kid`-indexed keyrings** across Rust (`quantaegis-sdk`), Python (`quantaegis`), and WebAssembly (`@quantaegis/wasm`):
   - Preserves frozen **QAEN v1** compatibility (pinned 4-KEM × 2-AEAD vectors and error precedence in `crates/quantaegis-sdk/tests/envelope_v1_freeze.rs`).
   - Adds **QAEN v2** (`Envelope::seal_v2*`, `Envelope::open_auto*`, `Envelope::inspect_detailed`, `Envelope::derive_kid*`, `KidMode::{Omit, Derived, Explicit}`, `EnvelopeOptions` enforcing version/AEAD/`kid`/size limits prior to allocation or decapsulation) with explicit recipient public-key binding (`P = SHA3-256("QAEN2/pk" || kem_be || raw_ek)`), transcript hash `T`, SHAKE256 labeled derivation, and constant-time 32-byte commitment tag `C` verified before AEAD decryption.

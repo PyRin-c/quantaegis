@@ -18,6 +18,8 @@ __all__ = [
     "AgileSignature",
     "DecryptionError",
     "Envelope",
+    "EnvelopeStreamOpener",
+    "EnvelopeStreamSealer",
     "HpkeBase",
     "InvalidCiphertextError",
     "InvalidKeyError",
@@ -658,6 +660,105 @@ class Envelope:
         max_plaintext_len: int = 16_777_216,
         max_aad_len: int = 1_048_576,
     ) -> bytes: ...
+    @staticmethod
+    def inspect_stream_header(
+        envelope: bytes,
+    ) -> tuple[int, str, str, int, int, bytes | None]: ...
+    @staticmethod
+    def stream_prefix_len(buf: bytes) -> int | None: ...
+
+@final
+class EnvelopeStreamSealer:
+    """Incremental QAEN v2 streaming sealer (`push` -> `finish`) with context-manager hygiene."""
+
+    CHUNK_LEN: Final[int]
+    DEFAULT_MAX_TOTAL_PLAINTEXT_LEN: Final[int]
+    HARD_MAX_TOTAL_PLAINTEXT_LEN: Final[int]
+
+    def __new__(
+        cls,
+        public_key: bytes,
+        *,
+        aad: bytes | None = None,
+        aead: str = "aes-256-gcm",
+        policy: str = "cryptrec_category3_plus",
+        kid_mode: str = "omit",
+        kid: bytes | None = None,
+        require_kid: bool = False,
+        max_total_plaintext_len: int = 4_294_967_296,
+        max_aad_len: int = 1_048_576,
+    ) -> EnvelopeStreamSealer: ...
+    @property
+    def prefix(self) -> bytes: ...
+    @property
+    def header(self) -> tuple[int, str, str, int, int, bytes | None]: ...
+    @property
+    def total_plaintext_len(self) -> int: ...
+    def push(self, plaintext: bytes) -> bytes: ...
+    def finish(self) -> bytes: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> EnvelopeStreamSealer: ...
+    def __exit__(
+        self,
+        _exc_type: object = None,
+        _exc_val: object = None,
+        _exc_tb: object = None,
+    ) -> bool: ...
+
+@final
+class EnvelopeStreamOpener:
+    """Incremental QAEN v2 streaming opener (`push` -> `finish`) with context-manager hygiene.
+
+    Plaintext chunks yielded by ``push()`` are individually AEAD-authenticated but **provisional**
+    until ``finish()`` succeeds (confirming EOF and zero trailing bytes).
+    """
+
+    def __new__(
+        cls,
+        secret_key: bytes,
+        prefix: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        allowed_aead: str | None = None,
+        require_kid: bool = False,
+        max_total_plaintext_len: int = 4_294_967_296,
+        max_aad_len: int = 1_048_576,
+    ) -> EnvelopeStreamOpener: ...
+    @staticmethod
+    def from_keyring(
+        keyring: KemKeyring,
+        prefix: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        allowed_aead: str | None = None,
+        require_kid: bool = False,
+        max_total_plaintext_len: int = 4_294_967_296,
+        max_aad_len: int = 1_048_576,
+    ) -> EnvelopeStreamOpener: ...
+    @staticmethod
+    def prefix_len(buf: bytes) -> int | None: ...
+    @staticmethod
+    def inspect_header(
+        buf: bytes,
+    ) -> tuple[int, str, str, int, int, bytes | None]: ...
+    @property
+    def header(self) -> tuple[int, str, str, int, int, bytes | None]: ...
+    @property
+    def is_finished(self) -> bool: ...
+    @property
+    def total_plaintext_len(self) -> int: ...
+    def push(self, ciphertext: bytes) -> bytes: ...
+    def finish(self) -> tuple[int, str, str, int, int, bool, int, int]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> EnvelopeStreamOpener: ...
+    def __exit__(
+        self,
+        _exc_type: object = None,
+        _exc_val: object = None,
+        _exc_tb: object = None,
+    ) -> bool: ...
 
 @final
 class HpkeBase:
@@ -921,6 +1022,17 @@ class KemKeyring:
         max_plaintext_len: int = 16_777_216,
         max_aad_len: int = 1_048_576,
     ) -> tuple[bytes, int, str, str, int, int, bool]: ...
+    def open_stream(
+        self,
+        prefix: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        allowed_aead: str | None = None,
+        require_kid: bool = False,
+        max_total_plaintext_len: int = 4_294_967_296,
+        max_aad_len: int = 1_048_576,
+    ) -> EnvelopeStreamOpener: ...
 
 @final
 class SignatureKeyring:

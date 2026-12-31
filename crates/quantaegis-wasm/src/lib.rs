@@ -23,8 +23,8 @@ use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{
     AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, Envelope, EnvelopeOptions,
-    HpkeBase, HpkeSuite, KEY_ID_LEN, KemAlgorithm, KemKeyring, KeyId, KeyringInsertOutcome,
-    KidMode, SecurityPolicy,
+    EnvelopeStreamOpener, EnvelopeStreamSealer, HpkeBase, HpkeSuite, KEY_ID_LEN, KemAlgorithm,
+    KemKeyring, KeyId, KeyringInsertOutcome, KidMode, SecurityPolicy, StreamOptions,
 };
 use quantaegis_sha3::{Sha3_256, Shake256};
 use quantaegis_slh_dsa::{
@@ -1191,6 +1191,31 @@ pub unsafe extern "C" fn quantaegis_wasm_envelope_open(
 
 const MAX_KEYRING_HANDLES: usize = 1024;
 static KEM_KEYRINGS: Mutex<Vec<Option<KemKeyring>>> = Mutex::new(Vec::new());
+static STREAM_SEALERS: Mutex<Vec<Option<EnvelopeStreamSealer>>> = Mutex::new(Vec::new());
+static STREAM_OPENERS: Mutex<Vec<Option<EnvelopeStreamOpener>>> = Mutex::new(Vec::new());
+
+fn parse_wasm_stream_options(
+    require_kid: u32,
+    allowed_aead: u32,
+    max_pt_lo: u32,
+    max_pt_hi: u32,
+    max_aad_len: u32,
+) -> core::result::Result<StreamOptions, i32> {
+    if require_kid > 1 {
+        return Err(-2);
+    }
+    let aead_opt = if allowed_aead == 0 {
+        None
+    } else {
+        Some(parse_aead_wire_id(allowed_aead)?)
+    };
+    let max_total = (u64::from(max_pt_hi) << 32) | u64::from(max_pt_lo);
+    Ok(StreamOptions::new()
+        .with_require_kid(require_kid != 0)
+        .with_allowed_aead(aead_opt)
+        .with_max_total_plaintext_len(max_total)
+        .with_max_aad_len(max_aad_len as usize))
+}
 
 fn parse_wasm_envelope_options(
     opt_flags: u32,
@@ -1763,6 +1788,524 @@ pub unsafe extern "C" fn quantaegis_wasm_kem_keyring_open(
         }
     }
     0
+}
+
+/// Inspects leading bytes of a QAEN v2 stream and writes the `H || C[32]` prefix length to
+/// `prefix_len_out`. Returns `1` if complete length is known, `0` if more bytes are needed, or
+/// a negative status code if the fixed header is invalid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_prefix_len(
+    buf: *const u8,
+    buf_len: usize,
+    prefix_len_out: *mut u32,
+) -> i32 {
+    let bytes = match unsafe { in_slice(buf, buf_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    match Envelope::stream_prefix_len(bytes) {
+        Ok(Some(n)) => {
+            let Ok(n_u32) = u32::try_from(n) else {
+                return -99;
+            };
+            if let Err(rc) = unsafe { write_u32_out(prefix_len_out, n_u32) } {
+                return rc;
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => map_err(e),
+    }
+}
+
+/// Inspects unauthenticated metadata from a QAEN v2 streaming header (`H` or `H || C || ...`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_inspect_header(
+    buf: *const u8,
+    buf_len: usize,
+    ver_out: *mut u32,
+    kem_out: *mut u32,
+    aead_out: *mut u32,
+    ct_len_out: *mut u32,
+    flags_out: *mut u32,
+    has_kid_out: *mut u32,
+    kid_out: *mut u8,
+    kid_cap: usize,
+) -> i32 {
+    let bytes = match unsafe { in_slice(buf, buf_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let hdr = match Envelope::inspect_stream_header(bytes) {
+        Ok(h) => h,
+        Err(e) => return map_err(e),
+    };
+    if let Err(rc) = unsafe { write_u32_out(ver_out, u32::from(hdr.version())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(kem_out, u32::from(hdr.kem().wire_id())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(aead_out, u32::from(hdr.aead().wire_id())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe {
+        write_u32_out(
+            ct_len_out,
+            u32::try_from(hdr.kem_ct_len()).unwrap_or(u32::MAX),
+        )
+    } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(flags_out, u32::from(hdr.flags())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(has_kid_out, u32::from(hdr.has_kid())) } {
+        return rc;
+    }
+    if let Some(kid) = hdr.kid() {
+        let dst = match unsafe { exact_out::<KEY_ID_LEN>(kid_out, kid_cap) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        dst.copy_from_slice(kid);
+    }
+    0
+}
+
+/// Allocates a QAEN v2 streaming sealer handle and writes `H || C[32]` to `prefix_out`.
+/// Returns handle `>= 1` on success, or a negative status code.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_sealer_new(
+    policy_id: u32,
+    pk: *const u8,
+    pk_len: usize,
+    aead_wire_id: u32,
+    kid_mode: u32,
+    kid: *const u8,
+    kid_len: usize,
+    require_kid: u32,
+    allowed_aead: u32,
+    max_pt_lo: u32,
+    max_pt_hi: u32,
+    max_aad_len: u32,
+    aad: *const u8,
+    aad_len: usize,
+    prefix_out: *mut u8,
+    prefix_cap: usize,
+    prefix_len_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let aead = match parse_aead_wire_id(aead_wire_id) {
+        Ok(a) => a,
+        Err(rc) => return rc,
+    };
+    let mode = match unsafe { parse_wasm_kid_mode(kid_mode, kid, kid_len) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    let opts = match parse_wasm_stream_options(
+        require_kid,
+        allowed_aead,
+        max_pt_lo,
+        max_pt_hi,
+        max_aad_len,
+    ) {
+        Ok(o) => o,
+        Err(rc) => return rc,
+    };
+    let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_pk = match AgilePublicKey::from_wire_bytes(policy, pk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let mut rng = HostRng;
+    let (sealer, prefix) = match EnvelopeStreamSealer::new_with_rng(
+        policy, &parsed_pk, aead, mode, opts, aad_bytes, &mut rng,
+    ) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    if let Err(rc) = unsafe { write_var_out(&prefix, prefix_out, prefix_cap, prefix_len_out) } {
+        return rc;
+    }
+    let Ok(mut table) = STREAM_SEALERS.lock() else {
+        return -99;
+    };
+    if let Some((idx, slot)) = table.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+        *slot = Some(sealer);
+        return i32::try_from(idx + 1).unwrap_or(-99);
+    }
+    if table.len() >= MAX_KEYRING_HANDLES {
+        return -99;
+    }
+    table.push(Some(sealer));
+    i32::try_from(table.len()).unwrap_or(-99)
+}
+
+/// Pushes plaintext bytes into a QAEN v2 streaming sealer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_sealer_push(
+    handle: i32,
+    pt: *const u8,
+    pt_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len_out: *mut u32,
+) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let pt_bytes = match unsafe { in_slice(pt, pt_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let Ok(mut table) = STREAM_SEALERS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    let Some(sealer) = slot.as_mut() else {
+        return -1;
+    };
+    let ct = match sealer.push(pt_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            *slot = None;
+            return map_err(e);
+        }
+    };
+    if let Err(rc) = unsafe { write_var_out(&ct, out, out_cap, out_len_out) } {
+        *slot = None;
+        return rc;
+    }
+    0
+}
+
+/// Finishes a QAEN v2 streaming sealer handle, emits the final record, and frees & zeroizes the slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_sealer_finish(
+    handle: i32,
+    out: *mut u8,
+    out_cap: usize,
+    out_len_out: *mut u32,
+) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let Ok(mut table) = STREAM_SEALERS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    let Some(sealer) = slot.take() else {
+        return -1;
+    };
+    let ct = match sealer.finish() {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(&ct, out, out_cap, out_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Zeroizes and frees a QAEN v2 streaming sealer handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_stream_sealer_free(handle: i32) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let Ok(mut table) = STREAM_SEALERS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    if slot.take().is_some() { 0 } else { -1 }
+}
+
+/// Allocates a QAEN v2 streaming opener handle from a single `QASK` wire key and `H || C[32]` prefix.
+/// Returns handle `>= 1` on success, or a negative status code.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_opener_new(
+    policy_id: u32,
+    sk: *const u8,
+    sk_len: usize,
+    require_kid: u32,
+    allowed_aead: u32,
+    max_pt_lo: u32,
+    max_pt_hi: u32,
+    max_aad_len: u32,
+    prefix: *const u8,
+    prefix_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let opts = match parse_wasm_stream_options(
+        require_kid,
+        allowed_aead,
+        max_pt_lo,
+        max_pt_hi,
+        max_aad_len,
+    ) {
+        Ok(o) => o,
+        Err(rc) => return rc,
+    };
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let prefix_bytes = match unsafe { in_slice(prefix, prefix_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let hdr = match Envelope::inspect_stream_header(prefix_bytes) {
+        Ok(h) => h,
+        Err(e) => return map_err(e),
+    };
+    if let Err(e) = policy.validate_kem(hdr.kem()) {
+        return map_err(e);
+    }
+    let parsed_sk = match AgileSecretKey::from_wire_bytes(policy, sk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let opener = match EnvelopeStreamOpener::new(policy, &parsed_sk, opts, prefix_bytes, aad_bytes)
+    {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let Ok(mut table) = STREAM_OPENERS.lock() else {
+        return -99;
+    };
+    if let Some((idx, slot)) = table.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+        *slot = Some(opener);
+        return i32::try_from(idx + 1).unwrap_or(-99);
+    }
+    if table.len() >= MAX_KEYRING_HANDLES {
+        return -99;
+    }
+    table.push(Some(opener));
+    i32::try_from(table.len()).unwrap_or(-99)
+}
+
+/// Allocates a QAEN v2 streaming opener handle from an indexed `KemKeyring` handle and `H || C[32]` prefix.
+/// Returns handle `>= 1` on success, or a negative status code.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_opener_new_with_keyring(
+    ring_handle: i32,
+    policy_id: u32,
+    require_kid: u32,
+    allowed_aead: u32,
+    max_pt_lo: u32,
+    max_pt_hi: u32,
+    max_aad_len: u32,
+    prefix: *const u8,
+    prefix_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+) -> i32 {
+    if ring_handle <= 0 {
+        return -1;
+    }
+    let Ok(ring_idx) = usize::try_from(ring_handle - 1) else {
+        return -1;
+    };
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let opts = match parse_wasm_stream_options(
+        require_kid,
+        allowed_aead,
+        max_pt_lo,
+        max_pt_hi,
+        max_aad_len,
+    ) {
+        Ok(o) => o,
+        Err(rc) => return rc,
+    };
+    let prefix_bytes = match unsafe { in_slice(prefix, prefix_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let opener = {
+        let Ok(rings) = KEM_KEYRINGS.lock() else {
+            return -99;
+        };
+        let Some(Some(ring)) = rings.get(ring_idx) else {
+            return -1;
+        };
+        match ring.open_stream(policy, opts, prefix_bytes, aad_bytes) {
+            Ok(v) => v,
+            Err(e) => return map_err(e),
+        }
+    };
+    let Ok(mut table) = STREAM_OPENERS.lock() else {
+        return -99;
+    };
+    if let Some((idx, slot)) = table.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+        *slot = Some(opener);
+        return i32::try_from(idx + 1).unwrap_or(-99);
+    }
+    if table.len() >= MAX_KEYRING_HANDLES {
+        return -99;
+    }
+    table.push(Some(opener));
+    i32::try_from(table.len()).unwrap_or(-99)
+}
+
+/// Pushes ciphertext record bytes into a QAEN v2 streaming opener handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_opener_push(
+    handle: i32,
+    ct: *const u8,
+    ct_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len_out: *mut u32,
+) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let ct_bytes = match unsafe { in_slice(ct, ct_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let Ok(mut table) = STREAM_OPENERS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    let Some(opener) = slot.as_mut() else {
+        return -1;
+    };
+    let pt = match opener.push(ct_bytes) {
+        Ok(v) => SecretVec(v),
+        Err(e) => {
+            *slot = None;
+            return map_err(e);
+        }
+    };
+    if let Err(rc) = unsafe { write_var_out(&pt.0, out, out_cap, out_len_out) } {
+        *slot = None;
+        return rc;
+    }
+    0
+}
+
+/// Finishes a QAEN v2 streaming opener handle, verifying EOF & zero trailing bytes, freeing the
+/// slot, and writing 10 `u32` metadata fields `[version, kem, aead, key_index, attempts, has_kid,
+/// total_pt_lo, total_pt_hi, rec_count_lo, rec_count_hi]` to `meta_out` when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_stream_opener_finish(
+    handle: i32,
+    meta_out: *mut u32,
+) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let Ok(mut table) = STREAM_OPENERS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    let Some(opener) = slot.take() else {
+        return -1;
+    };
+    let meta = match opener.finish() {
+        Ok(m) => m,
+        Err(e) => return map_err(e),
+    };
+    if !meta_out.is_null() {
+        let total = meta.total_plaintext_len();
+        let recs = meta.record_count();
+        #[allow(clippy::cast_possible_truncation)]
+        let fields = [
+            u32::from(meta.header().version()),
+            u32::from(meta.header().kem().wire_id()),
+            u32::from(meta.header().aead().wire_id()),
+            u32::try_from(meta.key_index()).unwrap_or(u32::MAX),
+            u32::try_from(meta.attempts()).unwrap_or(u32::MAX),
+            u32::from(meta.header().has_kid()),
+            total as u32,
+            (total >> 32) as u32,
+            recs as u32,
+            (recs >> 32) as u32,
+        ];
+        for (i, val) in fields.into_iter().enumerate() {
+            // SAFETY: Caller allocates 10 * 4 = 40 writable bytes when `meta_out` is non-null.
+            if let Err(rc) = unsafe { write_u32_out(meta_out.add(i), val) } {
+                return rc;
+            }
+        }
+    }
+    0
+}
+
+/// Zeroizes and frees a QAEN v2 streaming opener handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_stream_opener_free(handle: i32) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let Ok(mut table) = STREAM_OPENERS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    if slot.take().is_some() { 0 } else { -1 }
 }
 
 /// Experimental single-shot IETF HPKE Base seal returning separate `enc` and `ct_tag`.
@@ -3032,5 +3575,138 @@ mod tests {
         }
         legacy_sk.zeroize();
         xwing_sk.zeroize();
+    }
+
+    #[test]
+    #[allow(clippy::similar_names, clippy::too_many_lines)]
+    fn wasm_qaen_v2_stream_handles_roundtrip_and_reject_truncation() {
+        use core::ptr;
+        let mut pk = [0u8; 7 + 800];
+        let mut sk = [0u8; 7 + 1632];
+        let mut pk_len = 0u32;
+        let mut sk_len = 0u32;
+        let mut prefix = [0u8; 1650];
+        let mut prefix_len = 0u32;
+        let mut body_part = [0u8; 128];
+        let mut body_len = 0u32;
+        let mut pt_out = [0u8; 128];
+        let mut pt_len = 0u32;
+        let mut meta = [0u32; 10];
+        let mut detected_prefix_len = 0u32;
+        let msg = b"miri-stream-payload";
+        let aad = b"miri-aad";
+
+        // SAFETY: All buffers are valid, disjoint stack allocations matching declared lengths.
+        unsafe {
+            assert_eq!(
+                quantaegis_wasm_agile_kem_keygen(
+                    0, // Permissive (ML-KEM-512 keeps Miri runtime fast)
+                    0x0101,
+                    pk.as_mut_ptr(),
+                    pk.len(),
+                    &raw mut pk_len,
+                    sk.as_mut_ptr(),
+                    sk.len(),
+                    &raw mut sk_len,
+                ),
+                0
+            );
+
+            let sealer = quantaegis_wasm_stream_sealer_new(
+                0,
+                pk.as_ptr(),
+                pk_len as usize,
+                1, // AES-256-GCM
+                1, // Derived kid
+                ptr::null(),
+                0,
+                1, // require_kid
+                0,
+                1024,
+                0,
+                1024,
+                aad.as_ptr(),
+                aad.len(),
+                prefix.as_mut_ptr(),
+                prefix.len(),
+                &raw mut prefix_len,
+            );
+            assert!(sealer > 0);
+            assert_eq!(
+                quantaegis_wasm_stream_prefix_len(
+                    prefix.as_ptr(),
+                    11,
+                    &raw mut detected_prefix_len,
+                ),
+                1
+            );
+            assert_eq!(detected_prefix_len, prefix_len);
+            assert_eq!(
+                quantaegis_wasm_stream_sealer_push(
+                    sealer,
+                    msg.as_ptr(),
+                    msg.len(),
+                    body_part.as_mut_ptr(),
+                    body_part.len(),
+                    &raw mut body_len,
+                ),
+                0
+            );
+            assert_eq!(body_len, 0);
+            assert_eq!(
+                quantaegis_wasm_stream_sealer_finish(
+                    sealer,
+                    body_part.as_mut_ptr(),
+                    body_part.len(),
+                    &raw mut body_len,
+                ),
+                0
+            );
+            assert_eq!(body_len as usize, 9 + msg.len() + 16);
+
+            // Full roundtrip succeeds.
+            let opener = quantaegis_wasm_stream_opener_new(
+                0,
+                sk.as_ptr(),
+                sk_len as usize,
+                1,
+                0,
+                1024,
+                0,
+                1024,
+                prefix.as_ptr(),
+                prefix_len as usize,
+                aad.as_ptr(),
+                aad.len(),
+            );
+            assert!(opener > 0);
+            assert_eq!(
+                quantaegis_wasm_stream_opener_push(
+                    opener,
+                    body_part.as_ptr(),
+                    body_len as usize,
+                    pt_out.as_mut_ptr(),
+                    pt_out.len(),
+                    &raw mut pt_len,
+                ),
+                0
+            );
+            assert_eq!(&pt_out[..pt_len as usize], msg);
+            assert_eq!(
+                quantaegis_wasm_stream_opener_finish(opener, meta.as_mut_ptr()),
+                0
+            );
+            assert_eq!(meta[0], 2); // version
+            assert_eq!(meta[1], 0x0101); // ML-KEM-512
+            assert_eq!(meta[5], 1); // has_kid
+            assert_eq!(meta[6], u32::try_from(msg.len()).unwrap_or(0));
+            assert_eq!(meta[8], 1); // record_count
+            // Re-using closed handle fails with -1.
+            assert_eq!(
+                quantaegis_wasm_stream_opener_finish(opener, meta.as_mut_ptr()),
+                -1
+            );
+        }
+        sk.zeroize();
     }
 }

@@ -17,6 +17,7 @@ in one place, SECURITY.md:
 https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#maturity--production-readiness-status
 """
 
+from collections.abc import Iterable, Iterator
 from enum import Enum
 
 from ._native import (
@@ -24,6 +25,8 @@ from ._native import (
     AgileSignature,
     DecryptionError,
     Envelope,
+    EnvelopeStreamOpener,
+    EnvelopeStreamSealer,
     HpkeBase,
     InvalidCiphertextError,
     InvalidKeyError,
@@ -93,11 +96,127 @@ class SecurityPolicy(str, Enum):
     HYBRID_REQUIRED = "hybrid_required"
 
 
+def seal_stream_iter(
+    public_key: bytes,
+    chunks: Iterable[bytes],
+    *,
+    aad: bytes | None = None,
+    aead: str = "aes-256-gcm",
+    policy: str = "cryptrec_category3_plus",
+    kid_mode: str = "omit",
+    kid: bytes | None = None,
+    require_kid: bool = False,
+    max_total_plaintext_len: int = 4_294_967_296,
+    max_aad_len: int = 1_048_576,
+) -> Iterator[bytes]:
+    """Incrementally encrypts an iterable of plaintext byte chunks into a QAEN v2 stream.
+
+    Yields the ``H || C[32]`` prefix first, followed by zero or more non-final 1 MiB records,
+    and finally the mandatory ``final = 1`` record. Always wipes secret state on completion or
+    early exit.
+    """
+    with EnvelopeStreamSealer(
+        public_key,
+        aad=aad,
+        aead=aead,
+        policy=policy,
+        kid_mode=kid_mode,
+        kid=kid,
+        require_kid=require_kid,
+        max_total_plaintext_len=max_total_plaintext_len,
+        max_aad_len=max_aad_len,
+    ) as sealer:
+        yield sealer.prefix
+        for chunk in chunks:
+            out = sealer.push(chunk)
+            if out:
+                yield out
+        yield sealer.finish()
+
+
+def open_stream_iter(
+    secret_key_or_keyring: bytes | KemKeyring,
+    chunks: Iterable[bytes],
+    *,
+    aad: bytes | None = None,
+    policy: str = "cryptrec_category3_plus",
+    allowed_aead: str | None = None,
+    require_kid: bool = False,
+    max_total_plaintext_len: int = 4_294_967_296,
+    max_aad_len: int = 1_048_576,
+) -> Iterator[bytes]:
+    """Incrementally decrypts an iterable of QAEN v2 streaming ciphertext byte chunks.
+
+    Accepts either a single ``QASK`` wire ``bytes`` key or an indexed :class:`KemKeyring`.
+
+    **Provisional output warning**: each yielded plaintext chunk has passed per-record AEAD
+    authentication, but stream completeness (presence of the ``final = 1`` record and absence of
+    trailing bytes) is only confirmed when this iterator finishes without raising. Stage output
+    provisionally and commit atomically only after full consumption.
+    """
+    prefix_buf = bytearray()
+    expected_prefix_len: int | None = None
+    opener: EnvelopeStreamOpener | None = None
+    try:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if opener is None:
+                if expected_prefix_len is None:
+                    need_hdr = max(0, 11 - len(prefix_buf))
+                    prefix_buf.extend(chunk[:need_hdr])
+                    chunk = chunk[need_hdr:]
+                    expected_prefix_len = EnvelopeStreamOpener.prefix_len(bytes(prefix_buf))
+                    if expected_prefix_len is None:
+                        continue
+                need = expected_prefix_len - len(prefix_buf)
+                prefix_buf.extend(chunk[:need])
+                chunk = chunk[need:]
+                if len(prefix_buf) < expected_prefix_len:
+                    continue
+                prefix_bytes = bytes(prefix_buf)
+                if isinstance(secret_key_or_keyring, KemKeyring):
+                    opener = EnvelopeStreamOpener.from_keyring(
+                        secret_key_or_keyring,
+                        prefix_bytes,
+                        aad=aad,
+                        policy=policy,
+                        allowed_aead=allowed_aead,
+                        require_kid=require_kid,
+                        max_total_plaintext_len=max_total_plaintext_len,
+                        max_aad_len=max_aad_len,
+                    )
+                else:
+                    opener = EnvelopeStreamOpener(
+                        secret_key_or_keyring,
+                        prefix_bytes,
+                        aad=aad,
+                        policy=policy,
+                        allowed_aead=allowed_aead,
+                        require_kid=require_kid,
+                        max_total_plaintext_len=max_total_plaintext_len,
+                        max_aad_len=max_aad_len,
+                    )
+                if not chunk:
+                    continue
+            out = opener.push(chunk)
+            if out:
+                yield out
+        if opener is None:
+            raise DecryptionError("truncated QAEN v2 stream: incomplete header prefix")
+        opener.finish()
+    finally:
+        if opener is not None:
+            opener.close()
+
+
 __all__ = [
     "AgileKem",
     "AgileSignature",
     "DecryptionError",
     "Envelope",
+    "EnvelopeStreamOpener",
+    "EnvelopeStreamSealer",
     "HpkeBase",
     "InvalidCiphertextError",
     "InvalidKeyError",
@@ -141,6 +260,8 @@ __all__ = [
     "ml_kem_public_to_spki_pem",
     "ml_kem_seed_to_pkcs8_der",
     "ml_kem_seed_to_pkcs8_pem",
+    "open_stream_iter",
+    "seal_stream_iter",
     "sha3_256",
     "sha3_512",
     "shake128",

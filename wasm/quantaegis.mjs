@@ -31,11 +31,20 @@ const EMPTY_INPUT = new Uint8Array(0);
 const MAX_KEM_CT_LEN = 1568;
 const AGILE_KEM_HEADER_LEN = 7;
 const ENVELOPE_FIXED_HEADER_LEN = 10;
+const ENVELOPE_V2_FIXED_HEADER_LEN = 11;
+const COMMITMENT_LEN = 32;
 const ENVELOPE_V2_OVERHEAD = 11 + 16 + MAX_KEM_CT_LEN + 32 + 16;
 const DEFAULT_MAX_PLAINTEXT_LEN = 16 * 1024 * 1024;
 const DEFAULT_MAX_AAD_LEN = 1024 * 1024;
 const KEY_ID_LEN = 16;
 const AEAD_TAG_LEN = 16;
+const STREAM_CHUNK_LEN = 1024 * 1024;
+const STREAM_RECORD_HEADER_LEN = 9;
+const STREAM_MAX_RECORD_WIRE_LEN = STREAM_RECORD_HEADER_LEN + STREAM_CHUNK_LEN + AEAD_TAG_LEN;
+const DEFAULT_MAX_STREAM_PLAINTEXT_LEN = 4 * 1024 * 1024 * 1024;
+const HARD_MAX_STREAM_PLAINTEXT_LEN = 64 * 1024 * 1024 * 1024;
+const STREAM_MAX_PREFIX_LEN =
+  ENVELOPE_V2_FIXED_HEADER_LEN + KEY_ID_LEN + MAX_KEM_CT_LEN + COMMITMENT_LEN;
 
 const HPKE_SUITE_ML_KEM_768 = Object.freeze({
   name: "ML-KEM-768/HKDF-SHA256/AES-256-GCM",
@@ -221,6 +230,49 @@ function parseEnvelopeOptionsFlags(opts) {
     throw new RangeError("maxAadLen must be a valid non-negative 32-bit integer");
   }
   return { optFlags, allowedAead, maxPlaintextLen, maxAadLen };
+}
+
+function parseStreamOptions(opts) {
+  const requireKid = opts.requireKid ? 1 : 0;
+  const allowedAead =
+    opts.allowedAead === undefined || opts.allowedAead === null
+      ? 0
+      : parseAeadSpec(opts.allowedAead).wireId;
+  const maxTotalPlaintextLen =
+    opts.maxTotalPlaintextLen === undefined
+      ? DEFAULT_MAX_STREAM_PLAINTEXT_LEN
+      : opts.maxTotalPlaintextLen;
+  const maxAadLen = opts.maxAadLen === undefined ? DEFAULT_MAX_AAD_LEN : opts.maxAadLen;
+  if (
+    !Number.isSafeInteger(maxTotalPlaintextLen) ||
+    maxTotalPlaintextLen < 0 ||
+    maxTotalPlaintextLen > HARD_MAX_STREAM_PLAINTEXT_LEN
+  ) {
+    throw new QuantAegisWasmError(
+      -11,
+      "stream options invalid: maxTotalPlaintextLen must be in [0, 64 GiB]",
+    );
+  }
+  if (!Number.isInteger(maxAadLen) || maxAadLen < 0 || maxAadLen > MAX_SLICE_LEN) {
+    throw new RangeError("maxAadLen must be a valid non-negative 32-bit integer");
+  }
+  const maxPtLo = maxTotalPlaintextLen >>> 0;
+  const maxPtHi = Math.floor(maxTotalPlaintextLen / 0x100000000) >>> 0;
+  return { requireKid, allowedAead, maxTotalPlaintextLen, maxPtLo, maxPtHi, maxAadLen };
+}
+
+function concatUint8Arrays(parts) {
+  if (parts.length === 0) return new Uint8Array(0);
+  if (parts.length === 1) return parts[0];
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
 }
 
 function precheckOpenEnvelope(envBytes, aadBytes, envOpts, opName) {
@@ -1460,6 +1512,10 @@ export async function initQuantAegisWasm(wasmSource) {
         open(envelope, openOptions) {
           return ring.openWithMetadata(envelope, openOptions).plaintext;
         },
+        openStream(prefix, openOptions) {
+          ensureOpen();
+          return createStreamOpenerFromHandleOrKey(null, handle, prefix, openOptions);
+        },
         close() {
           if (handle > 0) {
             const h = handle;
@@ -1474,7 +1530,483 @@ export async function initQuantAegisWasm(wasmSource) {
       }
       return Object.freeze(ring);
     },
+    STREAM_CHUNK_LEN,
+    DEFAULT_MAX_STREAM_PLAINTEXT_LEN,
+    HARD_MAX_STREAM_PLAINTEXT_LEN,
+    streamPrefixLen(buf) {
+      const bytes = asBytes(buf, "buf");
+      let bufPtr = 0;
+      let lenPtr = 0;
+      try {
+        bufPtr = writeOptionalBytes(bytes, freePublic);
+        lenPtr = allocBytes(4);
+        const rc = exp.quantaegis_wasm_stream_prefix_len(bufPtr, bytes.length, lenPtr);
+        if (rc === 0) return null;
+        if (rc === 1) return readU32(lenPtr);
+        checkStatus(rc, "Envelope.streamPrefixLen");
+        return null;
+      } finally {
+        freePublic(bufPtr, bytes.length);
+        freePublic(lenPtr, 4);
+      }
+    },
+    inspectStreamHeader(buf) {
+      const bytes = asBytes(buf, "buf");
+      let bufPtr = 0;
+      let fields = 0;
+      try {
+        bufPtr = writeBytes(bytes, freePublic);
+        fields = allocBytes(24 + KEY_ID_LEN);
+        checkStatus(
+          exp.quantaegis_wasm_stream_inspect_header(
+            bufPtr,
+            bytes.length,
+            fields,
+            fields + 4,
+            fields + 8,
+            fields + 12,
+            fields + 16,
+            fields + 20,
+            fields + 24,
+            KEY_ID_LEN,
+          ),
+          "Envelope.inspectStreamHeader",
+        );
+        const version = readU32(fields);
+        const kem = KEM_NAME_BY_WIRE_ID.get(readU32(fields + 4));
+        const aead = AEAD_NAME_BY_WIRE_ID.get(readU32(fields + 8));
+        const kemCtLen = readU32(fields + 12);
+        const flags = readU32(fields + 16);
+        const hasKid = readU32(fields + 20) !== 0;
+        if (!kem || !aead) {
+          throw new QuantAegisWasmError(-12, "Envelope.inspectStreamHeader failed: unsupported algorithm");
+        }
+        const kid = hasKid ? readCopy(fields + 24, KEY_ID_LEN) : null;
+        return Object.freeze({ version, kem, aead, kemCtLen, flags, kid });
+      } finally {
+        freePublic(bufPtr, bytes.length);
+        freePublic(fields, 24 + KEY_ID_LEN);
+      }
+    },
+    createStreamSealer(publicKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const aeadSpec = parseAeadSpec(opts.aead);
+      const kidSpec = parseKidMode(opts.kidMode, opts.kid);
+      const sOpts = parseStreamOptions(opts);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+      if (aadBytes.length > sOpts.maxAadLen) {
+        throw new QuantAegisWasmError(-2, "Envelope.createStreamSealer failed: invalid buffer length");
+      }
+      if (sOpts.allowedAead !== 0 && aeadSpec.wireId !== sOpts.allowedAead) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.createStreamSealer failed: algorithm violates active security policy",
+        );
+      }
+      if (sOpts.requireKid !== 0 && kidSpec.code === 0) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.createStreamSealer failed: algorithm violates active security policy",
+        );
+      }
+      let pkPtr = 0;
+      let kidPtr = 0;
+      let aadPtr = 0;
+      let prefixPtr = 0;
+      let prefixLenPtr = 0;
+      let handle = 0;
+      let prefix;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        kidPtr = writeOptionalBytes(kidSpec.bytes, freePublic);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
+        prefixPtr = allocBytes(STREAM_MAX_PREFIX_LEN);
+        prefixLenPtr = allocBytes(4);
+        const rc = exp.quantaegis_wasm_stream_sealer_new(
+          policyId,
+          pkPtr,
+          pkBytes.length,
+          aeadSpec.wireId,
+          kidSpec.code,
+          kidPtr,
+          kidSpec.bytes.length,
+          sOpts.requireKid,
+          sOpts.allowedAead,
+          sOpts.maxPtLo,
+          sOpts.maxPtHi,
+          sOpts.maxAadLen,
+          aadPtr,
+          aadBytes.length,
+          prefixPtr,
+          STREAM_MAX_PREFIX_LEN,
+          prefixLenPtr,
+        );
+        if (rc <= 0) checkStatus(rc, "Envelope.createStreamSealer");
+        handle = rc;
+        prefix = readCopy(prefixPtr, readU32(prefixLenPtr));
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(kidPtr, kidSpec.bytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freePublic(prefixPtr, STREAM_MAX_PREFIX_LEN);
+        freePublic(prefixLenPtr, 4);
+        scrubStack();
+      }
+      const ensureOpen = () => {
+        if (handle <= 0) {
+          throw new QuantAegisWasmError(-1, "EnvelopeStreamSealer handle is closed");
+        }
+      };
+      const sealer = {
+        get prefix() {
+          return prefix.slice();
+        },
+        push(plaintext) {
+          ensureOpen();
+          const ptBytes = asBytes(plaintext, "plaintext");
+          if (ptBytes.length === 0) return new Uint8Array(0);
+          const parts = [];
+          for (let off = 0; off < ptBytes.length; off += STREAM_CHUNK_LEN) {
+            const slice = ptBytes.subarray(off, Math.min(off + STREAM_CHUNK_LEN, ptBytes.length));
+            const outCap = STREAM_MAX_RECORD_WIRE_LEN;
+            let ptPtr = 0;
+            let outPtr = 0;
+            let outLenPtr = 0;
+            try {
+              ptPtr = writeBytes(slice, freeSecret);
+              outPtr = allocBytes(outCap);
+              outLenPtr = allocBytes(4);
+              const rc = exp.quantaegis_wasm_stream_sealer_push(
+                handle,
+                ptPtr,
+                slice.length,
+                outPtr,
+                outCap,
+                outLenPtr,
+              );
+              if (rc !== 0) {
+                handle = 0;
+                checkStatus(rc, "EnvelopeStreamSealer.push");
+              }
+              const n = readU32(outLenPtr);
+              if (n > 0) parts.push(readCopy(outPtr, n));
+            } finally {
+              freeSecret(ptPtr, slice.length);
+              freePublic(outPtr, outCap);
+              freePublic(outLenPtr, 4);
+              scrubStack();
+            }
+          }
+          return concatUint8Arrays(parts);
+        },
+        finish() {
+          ensureOpen();
+          const h = handle;
+          handle = 0;
+          const outCap = STREAM_MAX_RECORD_WIRE_LEN;
+          let outPtr = 0;
+          let outLenPtr = 0;
+          try {
+            outPtr = allocBytes(outCap);
+            outLenPtr = allocBytes(4);
+            checkStatus(
+              exp.quantaegis_wasm_stream_sealer_finish(h, outPtr, outCap, outLenPtr),
+              "EnvelopeStreamSealer.finish",
+            );
+            return readCopy(outPtr, readU32(outLenPtr));
+          } finally {
+            freePublic(outPtr, outCap);
+            freePublic(outLenPtr, 4);
+            scrubStack();
+          }
+        },
+        close() {
+          if (handle > 0) {
+            const h = handle;
+            handle = 0;
+            exp.quantaegis_wasm_stream_sealer_free(h);
+            scrubStack();
+          }
+        },
+      };
+      if (typeof Symbol !== "undefined" && typeof Symbol.dispose === "symbol") {
+        sealer[Symbol.dispose] = () => sealer.close();
+      }
+      return Object.freeze(sealer);
+    },
+    createStreamOpener(secretKey, prefix, options) {
+      return createStreamOpenerFromHandleOrKey(secretKey, 0, prefix, options);
+    },
+    createSealTransformStream(publicKey, options) {
+      if (typeof TransformStream === "undefined") {
+        throw new Error("TransformStream is not available in this JavaScript runtime");
+      }
+      const sealer = Envelope.createStreamSealer(publicKey, options);
+      let prefixSent = false;
+      return new TransformStream({
+        start(controller) {
+          controller.enqueue(sealer.prefix);
+          prefixSent = true;
+        },
+        transform(chunk, controller) {
+          try {
+            if (!prefixSent) {
+              controller.enqueue(sealer.prefix);
+              prefixSent = true;
+            }
+            const out = sealer.push(chunk);
+            if (out.length > 0) controller.enqueue(out);
+          } catch (err) {
+            sealer.close();
+            throw err;
+          }
+        },
+        flush(controller) {
+          try {
+            const tail = sealer.finish();
+            if (tail.length > 0) controller.enqueue(tail);
+          } finally {
+            sealer.close();
+          }
+        },
+        cancel() {
+          sealer.close();
+        },
+      });
+    },
+    createOpenTransformStream(secretKeyOrKeyring, options) {
+      if (typeof TransformStream === "undefined") {
+        throw new Error("TransformStream is not available in this JavaScript runtime");
+      }
+      const isKeyring =
+        secretKeyOrKeyring !== null &&
+        typeof secretKeyOrKeyring === "object" &&
+        typeof secretKeyOrKeyring.openStream === "function";
+      let prefixParts = [];
+      let prefixBuffered = 0;
+      let expectedPrefixLen = null;
+      let opener = null;
+      const cleanup = () => {
+        if (opener !== null) {
+          opener.close();
+          opener = null;
+        }
+        prefixParts = [];
+        prefixBuffered = 0;
+      };
+      return new TransformStream({
+        transform(chunk, controller) {
+          try {
+            let bytes = asBytes(chunk, "chunk");
+            if (bytes.length === 0) return;
+            if (opener === null) {
+              if (expectedPrefixLen === null) {
+                const needHdr = Math.max(0, ENVELOPE_V2_FIXED_HEADER_LEN - prefixBuffered);
+                const take = bytes.subarray(0, Math.min(needHdr, bytes.length));
+                prefixParts.push(take);
+                prefixBuffered += take.length;
+                bytes = bytes.subarray(take.length);
+                const joined = concatUint8Arrays(prefixParts);
+                expectedPrefixLen = Envelope.streamPrefixLen(joined);
+                prefixParts = [joined];
+                if (expectedPrefixLen === null) return;
+              }
+              const need = expectedPrefixLen - prefixBuffered;
+              if (need > 0) {
+                const take = bytes.subarray(0, Math.min(need, bytes.length));
+                prefixParts.push(take);
+                prefixBuffered += take.length;
+                bytes = bytes.subarray(take.length);
+              }
+              if (prefixBuffered < expectedPrefixLen) return;
+              const prefixBytes = concatUint8Arrays(prefixParts);
+              prefixParts = [];
+              opener = isKeyring
+                ? secretKeyOrKeyring.openStream(prefixBytes, options)
+                : Envelope.createStreamOpener(secretKeyOrKeyring, prefixBytes, options);
+              if (bytes.length === 0) return;
+            }
+            const pt = opener.push(bytes);
+            if (pt.length > 0) controller.enqueue(pt);
+          } catch (err) {
+            cleanup();
+            throw err;
+          }
+        },
+        flush() {
+          try {
+            if (opener === null) {
+              throw new QuantAegisWasmError(
+                -5,
+                "Envelope.createOpenTransformStream failed: truncated stream prefix",
+              );
+            }
+            opener.finish();
+          } finally {
+            cleanup();
+          }
+        },
+        cancel() {
+          cleanup();
+        },
+      });
+    },
   });
+
+  function createStreamOpenerFromHandleOrKey(secretKey, ringHandle, prefix, options) {
+    const opts = asOptions(options);
+    const policyId = parsePolicyId(opts.policy);
+    const sOpts = parseStreamOptions(opts);
+    const prefixBytes = asBytes(prefix, "prefix");
+    const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+    if (aadBytes.length > sOpts.maxAadLen) {
+      throw new QuantAegisWasmError(-2, "Envelope.createStreamOpener failed: invalid buffer length");
+    }
+    if (prefixBytes.length > STREAM_MAX_PREFIX_LEN) {
+      throw new QuantAegisWasmError(-5, "Envelope.createStreamOpener failed: invalid ciphertext");
+    }
+    const skBytes = secretKey !== null ? asBytes(secretKey, "secretKey") : EMPTY_INPUT;
+    let skPtr = 0;
+    let prefixPtr = 0;
+    let aadPtr = 0;
+    let handle = 0;
+    try {
+      if (secretKey !== null) {
+        skPtr = writeBytes(skBytes, freeSecret);
+      }
+      prefixPtr = writeBytes(prefixBytes, freePublic);
+      aadPtr = writeOptionalBytes(aadBytes, freePublic);
+      const rc =
+        secretKey !== null
+          ? exp.quantaegis_wasm_stream_opener_new(
+              policyId,
+              skPtr,
+              skBytes.length,
+              sOpts.requireKid,
+              sOpts.allowedAead,
+              sOpts.maxPtLo,
+              sOpts.maxPtHi,
+              sOpts.maxAadLen,
+              prefixPtr,
+              prefixBytes.length,
+              aadPtr,
+              aadBytes.length,
+            )
+          : exp.quantaegis_wasm_stream_opener_new_with_keyring(
+              ringHandle,
+              policyId,
+              sOpts.requireKid,
+              sOpts.allowedAead,
+              sOpts.maxPtLo,
+              sOpts.maxPtHi,
+              sOpts.maxAadLen,
+              prefixPtr,
+              prefixBytes.length,
+              aadPtr,
+              aadBytes.length,
+            );
+      if (rc <= 0) checkStatus(rc, "Envelope.createStreamOpener");
+      handle = rc;
+    } finally {
+      freeSecret(skPtr, skBytes.length);
+      freePublic(prefixPtr, prefixBytes.length);
+      freePublic(aadPtr, aadBytes.length);
+      scrubStack();
+    }
+    const ensureOpen = () => {
+      if (handle <= 0) {
+        throw new QuantAegisWasmError(-1, "EnvelopeStreamOpener handle is closed");
+      }
+    };
+    const opener = {
+      push(ciphertext) {
+        ensureOpen();
+        const ctBytes = asBytes(ciphertext, "ciphertext");
+        if (ctBytes.length === 0) return new Uint8Array(0);
+        const parts = [];
+        const outCap = STREAM_CHUNK_LEN * 2;
+        for (let off = 0; off < ctBytes.length; off += STREAM_CHUNK_LEN) {
+          const slice = ctBytes.subarray(off, Math.min(off + STREAM_CHUNK_LEN, ctBytes.length));
+          let ctPtr = 0;
+          let outPtr = 0;
+          let outLenPtr = 0;
+          try {
+            ctPtr = writeBytes(slice, freePublic);
+            outPtr = allocBytes(outCap);
+            outLenPtr = allocBytes(4);
+            const rc = exp.quantaegis_wasm_stream_opener_push(
+              handle,
+              ctPtr,
+              slice.length,
+              outPtr,
+              outCap,
+              outLenPtr,
+            );
+            if (rc !== 0) {
+              handle = 0;
+              checkStatus(rc, "EnvelopeStreamOpener.push");
+            }
+            const n = readU32(outLenPtr);
+            if (n > 0) parts.push(readCopy(outPtr, n));
+          } finally {
+            freePublic(ctPtr, slice.length);
+            freeSecret(outPtr, outCap);
+            freePublic(outLenPtr, 4);
+            scrubStack();
+          }
+        }
+        return concatUint8Arrays(parts);
+      },
+      finish() {
+        ensureOpen();
+        const h = handle;
+        handle = 0;
+        let metaPtr = 0;
+        try {
+          metaPtr = allocBytes(40);
+          checkStatus(
+            exp.quantaegis_wasm_stream_opener_finish(h, metaPtr),
+            "EnvelopeStreamOpener.finish",
+          );
+          const version = readU32(metaPtr);
+          const kem = KEM_NAME_BY_WIRE_ID.get(readU32(metaPtr + 4));
+          const aead = AEAD_NAME_BY_WIRE_ID.get(readU32(metaPtr + 8));
+          const keyIndex = readU32(metaPtr + 12);
+          const attempts = readU32(metaPtr + 16);
+          const hasKid = readU32(metaPtr + 20) !== 0;
+          const totalPlaintextLen = readU32(metaPtr + 24) + readU32(metaPtr + 28) * 0x100000000;
+          const recordCount = readU32(metaPtr + 32) + readU32(metaPtr + 36) * 0x100000000;
+          return Object.freeze({
+            version,
+            kem,
+            aead,
+            keyIndex,
+            attempts,
+            hasKid,
+            totalPlaintextLen,
+            recordCount,
+          });
+        } finally {
+          freePublic(metaPtr, 40);
+          scrubStack();
+        }
+      },
+      close() {
+        if (handle > 0) {
+          const h = handle;
+          handle = 0;
+          exp.quantaegis_wasm_stream_opener_free(h);
+          scrubStack();
+        }
+      },
+    };
+    if (typeof Symbol !== "undefined" && typeof Symbol.dispose === "symbol") {
+      opener[Symbol.dispose] = () => opener.close();
+    }
+    return Object.freeze(opener);
+  }
 
   const HpkeBase = Object.freeze({
     SUITE_ML_KEM_768: HPKE_SUITE_ML_KEM_768.name,
