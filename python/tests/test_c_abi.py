@@ -139,7 +139,7 @@ def test_c_abi_metadata_and_zeroize(c_runtime) -> None:
     ffi, lib = c_runtime
     assert lib.quantaegis_abi_version() == 1
     version = ffi.string(lib.quantaegis_version_string()).decode("utf-8")
-    assert version.startswith("0.3.1")
+    assert version.startswith("0.4.0")
 
     expected_messages = {
         0: b"ok",

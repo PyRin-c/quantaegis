@@ -11,6 +11,12 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+---
+
+## [0.4.0] — 2026-12-31
+
+This release introduces the **QAEN v2** authenticated envelope format (one-shot and streaming) with O(1) `kid`-indexed keyrings, adds experimental one-shot IETF **HPKE Base** and standards-track multi-recipient **CMS `AuthEnvelopedData`** (`RFC 9629` / `RFC 9936`) adapters across Rust, Python, and WebAssembly with zero new crates in `Cargo.lock`, and expands `xtask asm-audit` with cross-crate Fat-LTO caller-side zeroization checks. Existing C ABI v1, Wasm ABI v2, QAEN v1 wire format, and public Rust/Python/Wasm APIs remain backwards-compatible.
+
 ### Added
 
 - **Standards-track CMS `AuthEnvelopedData` + `KEMRecipientInfo` adapter for ML-KEM (`RFC 9629`, `RFC 9936`, `RFC 5083`, `RFC 5084`, `RFC 3394`)** across Rust (`quantaegis-sdk` opt-in `cms` feature, zero new crates in `Cargo.lock`), Python (`CmsAuthEnvelopedData`), and WebAssembly (`qa.Cms`):
@@ -192,7 +198,8 @@ The public library APIs, C ABI v1, Wasm ABI v2 and QAEN v1 wire format are uncha
   - Strict Go 1.27.4 stdlib interoperability checks (`xtask interop --strict`).
   - Zero ignored `RUSTSEC` advisories (`deny.toml`), verbatim `THIRD_PARTY_NOTICES.txt` (52 crates), and per-artifact CycloneDX 1.5 SBOM + `SHA256SUMS.txt` / `SHA3-256SUMS.txt` generation in `.github/workflows/release.yml`.
 
-[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/PyRin-c/quantaegis/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/PyRin-c/quantaegis/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/PyRin-c/quantaegis/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/PyRin-c/quantaegis/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/PyRin-c/quantaegis/compare/v0.1.1...v0.2.0
