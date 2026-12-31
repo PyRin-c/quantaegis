@@ -61,7 +61,7 @@ flowchart TB
     end
 
     subgraph L2["Layer 2: 商用移行・暗号アジリティ SDK"]
-        SDK["quantaegis-sdk (暗号アジリティ, Envelope暗号化, ポリシー, RFC 9935/9881/9909)"]
+        SDK["quantaegis-sdk (暗号アジリティ, QAEN v1/v2・ストリーム, HPKE, CMS, ポリシー, RFC 9935/9881/9909)"]
         HYB["quantaegis-hybrid (CFRG X-Wing, LAMPS MLDSA65-Ed25519-SHA512)"]
     end
 
@@ -117,6 +117,8 @@ flowchart TB
 | **FIPS 205** | **SLH-DSA** (`SHAKE-128/192/256 s/f`) | ステートレス・ハッシュ | 非格子バックアップ署名 | 実装済み |
 | **RFC 10073** | **`MLDSA65-Ed25519-SHA512`** | 格子 + Ed25519 | 複合ハイブリッド署名 | 実装済み |
 | **RFC 5958 / 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OID | 標準鍵フォーマット交換 | 実装済み |
+| **RFC 9180 / `draft-ietf-hpke-pq-05`** | **HPKE Base**（`ML-KEM-768`・`MLKEM768-X25519` + `HKDF-SHA256` + `AES-256-GCM`） | KEM + HKDF + AEAD | 標準単発相互運用（`hpke` feature・実験的） | 実装済み |
+| **RFC 9629 / 9936 / 5083 / 5084 / 3394** | **CMS `AuthEnvelopedData`**（`KEMRecipientInfo` ML-KEM-512/768/1024 + `HKDF-SHA256` + `AES-KW` + `AES-GCM`） | ASN.1 / KEM + AEAD | 複数受信者 PKI/CMS ファイル（`cms` feature） | 実装済み |
 | **FIPS 206 / HQC** | **FN-DSA**, **HQC** | NTRU格子 / 符号ベース | 軽量署名 / 非格子 KEM | 将来拡張 |
 
 実装済みのコンポーネントはすべて同じ成熟度ステージにあり、[SECURITY.md](SECURITY.md#maturity--production-readiness-status) で管理しています。
@@ -134,7 +136,7 @@ flowchart TB
 
 [Rust パッケージの導入](https://pyrin-c.github.io/quantaegis/ja/rust.html) · [C ABI アーカイブ](https://pyrin-c.github.io/quantaegis/ja/c.html) · [Wasm パッケージの導入](https://pyrin-c.github.io/quantaegis/ja/wasm.html) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html)
 
-Rust と Python はプリミティブ・ハイブリッド・移行 SDK（`QAEN` v1/v2 エンベロープ・`KemKeyring` O(1) `kid` 索引・実験的単発 IETF `HpkeBase`・SPKI / PKCS#8 の DER / PEM コーデックを含む）の全機能を提供します。WebAssembly はプリミティブに加えてネイティブの `QAEN` v1/v2 `Envelope`（索引付き `createKeyring()` ハンドル含む）・`HpkeBase`・`AgileKem`・`SecurityPolicy` に対応し、C ABI は Layer 1 / Layer 2 の生プリミティブを提供します。
+Rust と Python はプリミティブ・ハイブリッド・移行 SDK（`QAEN` v1/v2 単発およびストリーミングエンベロープ・`KemKeyring` O(1) `kid` 索引・実験的単発 IETF `HpkeBase`・標準複数受信者 CMS `CmsAuthEnvelopedData`（`RFC 9629`/`RFC 9936`）・SPKI / PKCS#8 の DER / PEM コーデックを含む）の全機能を提供します。WebAssembly はプリミティブに加えてネイティブの `QAEN` v1/v2 単発・ストリーミング `Envelope`（索引付き `createKeyring()` ハンドルと Web Streams 変換を含む）・`HpkeBase`・`Cms`・`AgileKem`・`SecurityPolicy` に対応し、C ABI は Layer 1 / Layer 2 の生プリミティブを提供します。
 
 ### Rust ワークスペース & 検証ゲート
 ```bash
@@ -181,7 +183,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Python に返される秘密値（鍵、シード、共有鍵、復号した平文、PEM 文字列）は不変の `bytes` / `str` オブジェクトであり、ライブラリからはゼロ化できません。ネイティブ側は自身のコピーを消去するので、Python 側の秘密オブジェクトはできるだけ短い期間だけ保持してください。
 
 ### WebAssembly（`crates/quantaegis-wasm` + `wasm/`）
-外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（ネイティブ `QAEN` v1/v2 `Envelope`（`AES-256-GCM`・`ChaCha20-Poly1305`）・索引付き `createKeyring()` ハンドル・実験的 `HpkeBase`・`AgileKem`・`SecurityPolicy` 搭載）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
+外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（ネイティブ `QAEN` v1/v2 単発・ストリーミング `Envelope`（`AES-256-GCM`・`ChaCha20-Poly1305`）・索引付き `createKeyring()` ハンドル・Web Streams 変換・実験的 `HpkeBase`・標準 `Cms`・`AgileKem`・`SecurityPolicy` 搭載）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release

@@ -58,7 +58,7 @@ flowchart TB
     end
 
     subgraph L2["Layer 2: Commercial Migration & Crypto-Agility SDK"]
-        SDK["quantaegis-sdk (Crypto-Agility, Envelope AEAD, Policy, RFC 9935/9881/9909)"]
+        SDK["quantaegis-sdk (Crypto-Agility, QAEN v1/v2 & Stream, HPKE, CMS, Policy, RFC 9935/9881/9909)"]
         HYB["quantaegis-hybrid (CFRG X-Wing, LAMPS MLDSA65-Ed25519-SHA512)"]
     end
 
@@ -114,6 +114,8 @@ flowchart TB
 | **FIPS 205** | **SLH-DSA** (`SHAKE-128/192/256 s/f`) | Stateless Hash-Based | Backup Digital Signature | Implemented |
 | **RFC 10073** | **`MLDSA65-Ed25519-SHA512`** | Lattice + Ed25519 | Composite Hybrid Signature | Implemented |
 | **RFC 5958 / 9935 / 9881 / 9909** | SPKI / PKCS#8 DER & PEM | ASN.1 / OIDs | Standard Key Interchange | Implemented |
+| **RFC 9180 / `draft-ietf-hpke-pq-05`** | **HPKE Base** (`ML-KEM-768`, `MLKEM768-X25519` + `HKDF-SHA256` + `AES-256-GCM`) | KEM + HKDF + AEAD | One-shot Standard Interop (`hpke` feature, experimental) | Implemented |
+| **RFC 9629 / 9936 / 5083 / 5084 / 3394** | **CMS `AuthEnvelopedData`** (`KEMRecipientInfo` ML-KEM-512/768/1024 + `HKDF-SHA256` + `AES-KW` + `AES-GCM`) | ASN.1 / KEM + AEAD | Multi-Recipient PKI/CMS Files (`cms` feature) | Implemented |
 | **FIPS 206 / HQC** | **FN-DSA**, **HQC** | NTRU-Lattice / Code-Based | Compact Sig / Backup KEM | Planned |
 
 All implemented components share a single maturity stage, tracked in [SECURITY.md](SECURITY.md#maturity--production-readiness-status).
@@ -131,7 +133,7 @@ All implemented components share a single maturity stage, tracked in [SECURITY.m
 
 [Rust package installation](https://pyrin-c.github.io/quantaegis/en/rust.html) · [C ABI archives](https://pyrin-c.github.io/quantaegis/en/c.html) · [Wasm package installation](https://pyrin-c.github.io/quantaegis/en/wasm.html) · [API coverage by language](https://pyrin-c.github.io/quantaegis/en/api.html)
 
-Rust and Python expose the full primitive, hybrid, and migration SDK surface (including `QAEN` v1/v2 envelopes, indexed `KemKeyring` O(1) `kid` lookup, experimental one-shot IETF `HpkeBase`, and SPKI/PKCS#8 DER/PEM codecs); WebAssembly exposes primitives plus native `QAEN` v1/v2 `Envelope` (with indexed `createKeyring()` handles), `HpkeBase`, `AgileKem`, and `SecurityPolicy`; the C ABI exposes Layer 1 and Layer 2 raw primitives.
+Rust and Python expose the full primitive, hybrid, and migration SDK surface (including `QAEN` v1/v2 one-shot and streaming envelopes, indexed `KemKeyring` O(1) `kid` lookup, experimental one-shot IETF `HpkeBase`, standards-track multi-recipient `CmsAuthEnvelopedData` for `RFC 9629`/`RFC 9936`, and SPKI/PKCS#8 DER/PEM codecs); WebAssembly exposes primitives plus native `QAEN` v1/v2 one-shot & streaming `Envelope` (with indexed `createKeyring()` handles and Web Streams), `HpkeBase`, `Cms`, `AgileKem`, and `SecurityPolicy`; the C ABI exposes Layer 1 and Layer 2 raw primitives.
 
 ### Rust Workspace & Verification Gates
 ```bash
@@ -178,7 +180,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Secrets returned to Python (keys, seeds, shared secrets, decrypted plaintexts, PEM text) live in immutable `bytes` / `str` objects, which the library cannot zeroize. The native side wipes its own copies; keep the lifetime of Python-side secret objects short.
 
 ### WebAssembly (`crates/quantaegis-wasm` + `wasm/`)
-Builds a single self-contained `quantaegis_wasm.wasm` binary (including native `QAEN` v1/v2 `Envelope` with `AES-256-GCM` & `ChaCha20-Poly1305`, indexed `createKeyring()` handles, experimental `HpkeBase`, `AgileKem`, and `SecurityPolicy`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
+Builds a single self-contained `quantaegis_wasm.wasm` binary (including native `QAEN` v1/v2 one-shot & streaming `Envelope` with `AES-256-GCM` & `ChaCha20-Poly1305`, indexed `createKeyring()` handles, Web Streams transforms, experimental `HpkeBase`, standards-track `Cms`, `AgileKem`, and `SecurityPolicy`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release

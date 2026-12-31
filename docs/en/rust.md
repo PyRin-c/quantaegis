@@ -8,7 +8,7 @@ Use `quantaegis-sdk` to encrypt data for a recipient. From the repository root, 
 {{#include ../../crates/quantaegis-sdk/examples/envelope.rs}}
 ```
 
-`Envelope::seal` returns `Result<Vec<u8>>`. The example propagates errors from key generation, encryption and decryption with `?`. [Envelope methods](../rustdoc/quantaegis_sdk/envelope/struct.Envelope.html) · [Error variants](../rustdoc/quantaegis_core/error/enum.Error.html)
+`Envelope::seal` returns `Result<Vec<u8>>`. The example propagates errors from key generation, encryption and decryption with `?`. For new deployments, prefer `Envelope::seal_v2` / `Envelope::open_auto` (recipient-key binding, commitment tag, optional 16-byte `kid`, and `EnvelopeOptions` bounds) or `EnvelopeStreamSealer` / `EnvelopeStreamOpener` for large payloads. To enable experimental one-shot IETF HPKE Base (`HpkeBase`) or standards-track multi-recipient CMS (`CmsAuthEnvelopedData`, `RFC 9629` + `RFC 9936`), add the opt-in features: `cargo add quantaegis-sdk --features hpke,cms`. [Envelope methods](../rustdoc/quantaegis_sdk/envelope/struct.Envelope.html) · [Error variants](../rustdoc/quantaegis_core/error/enum.Error.html)
 
 See the [Rust SDK migration example](sdk.md#run-the-same-migration-in-rust) for how to switch stored data to X-Wing and enforce the cutover policy.
 

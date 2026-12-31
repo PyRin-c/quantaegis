@@ -8,7 +8,7 @@ SDK が crates.io に公開されているバージョンでは、アプリケ�
 {{#include ../../crates/quantaegis-sdk/examples/envelope.rs}}
 ```
 
-`Envelope::seal` は `Result<Vec<u8>>` を返します。鍵、ポリシー、暗号文のエラーは `quantaegis_core::Error` で扱えます。[Envelope のメソッド](../rustdoc/quantaegis_sdk/envelope/struct.Envelope.html) · [エラーの種類](../rustdoc/quantaegis_core/error/enum.Error.html)
+`Envelope::seal` は `Result<Vec<u8>>` を返します。鍵、ポリシー、暗号文のエラーは `quantaegis_core::Error` で扱えます。新規導入では `Envelope::seal_v2` / `Envelope::open_auto`（受信者公開鍵結合・コミットメント・任意の 16 バイト `kid`・`EnvelopeOptions` 上限）や、大容量データ向けの `EnvelopeStreamSealer` / `EnvelopeStreamOpener` を推奨します。実験的な単発 IETF HPKE Base（`HpkeBase`）や標準複数受信者 CMS（`CmsAuthEnvelopedData`、`RFC 9629` + `RFC 9936`）を使う場合は、オプトイン feature を有効にしてください（`cargo add quantaegis-sdk --features hpke,cms`）。[Envelope のメソッド](../rustdoc/quantaegis_sdk/envelope/struct.Envelope.html) · [エラーの種類](../rustdoc/quantaegis_core/error/enum.Error.html)
 
 | 用途 | rustdoc |
 | --- | --- |

@@ -6,7 +6,7 @@
 | --- | --- |
 | 既知の入力で規格どおりの出力を返すか | NIST ACVP とハイブリッド方式の既知解テスト。由来と固定したリビジョンは[ベクタの来歴](https://github.com/PyRin-c/quantaegis/blob/main/tests/vectors/PROVENANCE.md) |
 | 不正な鍵・署名や境界値をどう扱うか | Wycheproof のケース、各バインディングの例外・エラー検証、パーサーのファジング。[テストの構成](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/ci.yml) |
-| 他の実装と鍵や署名を交換できるか | Go では ML-KEM-768 / 1024 と ML-DSA-44 / 65 / 87 を検証します。OpenSSL・RustCrypto では ML-KEM と ML-DSA の全パラメータセットで SPKI／PKCS#8 の DER・PEM を交換します。OpenSSL では SLH-DSA-SHAKE、RustCrypto では X-Wing の生鍵とカプセルも検証します。[相互運用テストの範囲と実行方法](https://github.com/PyRin-c/quantaegis/tree/main/tests/interop) |
+| 他の実装と鍵や署名を交換できるか | Go では ML-KEM-768 / 1024、ML-DSA-44 / 65 / 87、および双方向 `HpkeBase`（`crypto/hpke`）を検証します。OpenSSL・RustCrypto では ML-KEM と ML-DSA の全パラメータセットで SPKI／PKCS#8 の DER・PEM を交換します。OpenSSL では SLH-DSA-SHAKE に加え、OpenSSL 3.6+/4.x で双方向 RFC 9629 / RFC 9936 CMS `AuthEnvelopedData`（CI では公式 RFC 9936 Appendix C ベクタも常時実行）を、RustCrypto では X-Wing の生鍵とカプセルも検証します。[相互運用テストの範囲と実行方法](https://github.com/PyRin-c/quantaegis/tree/main/tests/interop) |
 | 秘密値による処理時間の差が見つかるか | [CI での対象経路のアセンブリ検査](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/ci.yml)と[週次の dudect・ctgrind](https://github.com/PyRin-c/quantaegis/blob/main/.github/workflows/nightly-security.yml) |
 | リリース LTO 後も呼出側のゼロ化が残っているか | `xtask asm-audit` が 4 ターゲットで `quantaegis-core` の `zeroize_*` ストアに加えてリンク前クロス・クレート Fat-LTO の呼出側残存（2 つの `#![no_std]` プローブの全出口経路検査、`quantaegis-ffi` / `quantaegis-wasm` の到達性と復号時の呼び出し長引数検査）を CI で検証し、Wasm では線形メモリ 0 バイト残留テストも実施します。[検証範囲と限界](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage) |
 
