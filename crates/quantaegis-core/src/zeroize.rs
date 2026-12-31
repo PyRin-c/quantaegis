@@ -5,8 +5,14 @@
 //! stores as dead. Safe Rust has no volatile write, so this is a best-effort barrier rather than
 //! a language-level guarantee.
 //!
-//! `xtask asm-audit` checks that the release codegen of each `zeroize_*` routine stores zeros to
-//! memory. What that check covers and what it does not (inlined call sites) is tracked in
+//! `xtask asm-audit` checks both that each `zeroize_*` routine stores zeros to non-stack memory
+//! in its own release codegen AND that pre-link cross-crate Fat-LTO (`-C lto=fat -C codegen-units=1`)
+//! assemblies retain caller-side `zeroize_*` calls (including all-return-path checks on two
+//! `#![no_std]` probes, exact length arguments on ML-KEM / native X-Wing decapsulation, and
+//! call-graph reachability in `quantaegis-ffi` / `quantaegis-wasm`) across `x86_64`, `aarch64`,
+//! `wasm32`, and `thumbv7em`. Full verification scope and limits (distinct from default `ThinLTO`
+//! linked binaries, downstream builds on untested compilers, pointer-aliasing proof, and moved
+//! stack copies) are tracked in
 //! [SECURITY.md](https://github.com/PyRin-c/quantaegis/blob/main/SECURITY.md#evidence-for-the-current-stage).
 
 use core::hint::black_box;

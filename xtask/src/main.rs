@@ -3,8 +3,10 @@
 //! Subcommands:
 //! - `asm-audit [--target <triple>]`: Audits release assembly of all Layer 1 primitives
 //!   (`quantaegis-sha3`, `quantaegis-ml-kem`, `quantaegis-ml-dsa`, `quantaegis-slh-dsa`,
-//!   `quantaegis-core`: zero hardware division instructions) and verifies that every
-//!   `quantaegis-core` `zeroize_*` routine still stores zero to memory in its own release codegen.
+//!   `quantaegis-core`: zero hardware division instructions), verifies that every `quantaegis-core`
+//!   `zeroize_*` routine stores zero to non-stack memory, and verifies pre-link cross-crate Fat-LTO
+//!   caller-side zeroization retention (`#![no_std]` normal/error-branch probes plus `quantaegis-ffi`
+//!   `staticlib` / `quantaegis-wasm` `cdylib` assemblies).
 //! - `interop [--strict]`: Runs live bidirectional ML-KEM-768/1024 and ML-DSA-44/65/87 interop tests
 //!   against Go's official standard library (`crypto/mlkem` and `crypto/mldsa`). In strict mode
 //!   (`--strict` or `QUANTAEGIS_INTEROP_STRICT=1`) every SKIP is a failure.
@@ -38,8 +40,9 @@ Usage: cargo run --release -p xtask -- <command> [options]
 
 Commands:
   asm-audit [--target <triple>]  Release assembly audit: no hardware division instructions in the
-                                 Layer 1 crates and surviving zero stores in quantaegis-core
-                                 zeroize_* routines (default target: host)
+                                 Layer 1 crates, surviving zero stores in quantaegis-core
+                                 zeroize_* routines, and cross-crate Fat-LTO caller-side
+                                 zeroization retention (default target: host)
   interop [--backend go|openssl|bouncycastle] [--strict]
                                  Live interop against Go (default), OpenSSL or Bouncy Castle
   ct-check                       dudect-style constant-time timing check (10 experiments)

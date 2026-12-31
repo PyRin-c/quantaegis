@@ -42,9 +42,14 @@
 //!
 //! # Limitations
 //!
-//! - The zeroization check inspects the codegen of each `#[inline(never)]` `zeroize_*` routine on its
-//!   own (per-function codegen). It does not cover dead-store elimination at call sites after
-//!   inlining or LTO; that would require inspecting the final linked artifacts.
+//! - The per-crate zeroization check inspects each `#[inline(never)]` `zeroize_*` routine on its
+//!   own (per-function codegen), and [`caller_zeroize`] additionally compiles pre-link cross-crate
+//!   Fat-LTO (`-C lto=fat`, `codegen-units = 1`, `opt-level = 3`) assemblies — a `#![no_std]`
+//!   probe on every target plus `quantaegis-ffi` (`staticlib` on `x86_64`/`aarch64`) and
+//!   `quantaegis-wasm` (`cdylib` on `wasm32`) — to verify that `zeroize_*` callees still store
+//!   zero, callers reach them (with all-return-path CFG checks on two `#![no_std]` probes and
+//!   call-length argument verification on decapsulation wipes), and an unprotected `fill(0)`
+//!   control makes no `zeroize_*` calls.
 //! - Register tracking is a linear scan in program order (the latest definition wins), not a full
 //!   data-flow analysis. It is conservative for the straight-line code LLVM emits for these routines.
 //! - "Not the stack" is decided syntactically: only addresses written relative to the stack pointer
@@ -58,6 +63,7 @@
 //! - `--target` needs the target's `core` library (`rustup target add <triple>`). `x86_64`,
 //!   `AArch64`, Arm/Thumb, RISC-V and wasm targets are understood.
 
+mod caller_zeroize;
 mod zero_store;
 
 use std::fs;
@@ -797,12 +803,28 @@ fn emit_release_asm(pkg: &str, target_dir: &Path, target: Option<&str>) -> Resul
     Ok(asm_path)
 }
 
+/// Validates that `triple` is safe to use as a single subdirectory name under `target/asm-audit/`.
+fn validate_triple_dir_name(triple: &str) -> Result<(), String> {
+    if triple.is_empty()
+        || triple.starts_with('.')
+        || !triple
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "refusing unsafe target triple `{triple}` as audit directory name"
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the audit for `target` (a target triple), or for the host when `None`.
 pub(crate) fn run(target: Option<&str>) -> Result<(), String> {
     let triple = match target {
         Some(triple) => triple.to_owned(),
         None => host_triple()?,
     };
+    validate_triple_dir_name(&triple)?;
     let flavor = Flavor::from_triple(&triple)?;
     println!("=== [Layer 1] Release Assembly Audit ({triple}) ===");
 
@@ -815,11 +837,20 @@ pub(crate) fn run(target: Option<&str>) -> Result<(), String> {
         ));
     }
 
-    let target_dir = PathBuf::from("target/asm-audit");
-    // Always start from a clean audit directory so Cargo cannot skip `rustc --emit=asm`
-    // via a warm cache fingerprint from an earlier run.
+    let audit_root = PathBuf::from("target/asm-audit");
+    let target_dir = audit_root.join(&triple);
+    if target_dir.parent() != Some(audit_root.as_path()) {
+        return Err(format!(
+            "refusing audit output path outside {}: {}",
+            audit_root.display(),
+            target_dir.display()
+        ));
+    }
+    // Always start from a clean per-target audit directory so Cargo cannot skip `rustc --emit=asm`
+    // via a warm cache fingerprint and parallel runs for different triples do not collide.
     if target_dir.exists() {
-        let _ = fs::remove_dir_all(&target_dir);
+        fs::remove_dir_all(&target_dir)
+            .map_err(|e| format!("failed to clear {}: {e}", target_dir.display()))?;
     }
 
     // Audit every crate even if an earlier one fails, so a single run reports all findings.
@@ -834,6 +865,11 @@ pub(crate) fn run(target: Option<&str>) -> Result<(), String> {
             println!("  [FAIL] {e}");
             failed.push(pkg);
         }
+    }
+
+    if let Err(e) = caller_zeroize::run_all(flavor, &triple, target, &target_dir) {
+        println!("  [FAIL] {e}");
+        failed.push("caller-side-lto");
     }
 
     if failed.is_empty() {
@@ -887,7 +923,7 @@ fn audit_crate(
         match check_zeroization(&asm, flavor, zeroize_routines) {
             Ok(evidence) => {
                 println!(
-                    "  [PASS] {pkg}: {}/{} zeroize_* routines store zero to non-stack memory in their own release codegen (per-function check; call-site DSE after inlining is not covered)",
+                    "  [PASS] {pkg}: {}/{} zeroize_* routines store zero to non-stack memory in their own release codegen (caller-side Fat-LTO retention is verified below)",
                     zeroize_routines.len(),
                     zeroize_routines.len(),
                 );
@@ -1258,6 +1294,24 @@ _ZN4core3num7div_rem17h0123456789abcdefE:
             if pkg != ZEROIZE_CRATE {
                 assert!(!expected_symbols(pkg).is_empty(), "{pkg}");
             }
+        }
+    }
+
+    #[test]
+    fn target_dir_name_rejects_traversal_and_separators() {
+        assert!(validate_triple_dir_name("x86_64-unknown-linux-gnu").is_ok());
+        assert!(validate_triple_dir_name("thumbv7em-none-eabihf").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x86_64",
+            "x86_64/../../etc",
+            "x86_64\\foo",
+            "C:x86_64",
+            "x86_64 foo",
+        ] {
+            assert!(validate_triple_dir_name(bad).is_err(), "{bad:?}");
         }
     }
 }
