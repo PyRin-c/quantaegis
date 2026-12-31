@@ -29,7 +29,7 @@ pub mod signature_agility;
 
 pub use agility::{AgileKeyPair, AgilePublicKey, AgileSecretKey};
 pub use algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
-pub use envelope::{Envelope, EnvelopeHeader};
+pub use envelope::{Envelope, EnvelopeHeader, EnvelopeOptions, KEY_ID_LEN, KeyId, KidMode};
 pub use keyring::{
     DEFAULT_MAX_KEYRING_ATTEMPTS, KemKeyring, KeyringInsertOutcome, OpenOutcome, SignatureKeyring,
     VerifyOutcome,
