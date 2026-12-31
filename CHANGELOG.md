@@ -11,6 +11,11 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `README.md`, `README.ja.md`, and bilingual architecture/Python guides (`docs/{en,ja}/architecture.md`, `docs/{en,ja}/python.md`) to reflect `quantaegis-wasm`'s dependency on `quantaegis-sdk` (`QAEN` v1 `Envelope` / `AgileKem` / `SecurityPolicy`), the `0.3.1` Wasm binary size (`~395 KiB` / `404,221 B`), per-language binding scope, and the Python PKCS#8 seed-export workflow.
+- Improved Python `InvalidKeyError` diagnostics on `ml_kem_seed_to_pkcs8_{pem,der}` and `ml_dsa_seed_to_pkcs8_{pem,der}` to explain the seed-only requirement when an expanded private key from `keygen()` is passed.
+
 ---
 
 ## [0.3.1] — 2026-12-27

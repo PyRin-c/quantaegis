@@ -1,10 +1,10 @@
 # Architecture and Envelope Format
 
-The primitive layer uses types to distinguish keys and signatures, and provides ML-KEM, ML-DSA, SLH-DSA, SHA-3, and other primitives with `no_std`. `quantaegis-drbg` provides SHA-256, HMAC, HMAC_DRBG, and health tests for raw noise sources. The hybrid layer combines primitives with classical cryptography. The SDK handles scheme identifiers, key storage formats, policies, and envelopes. Python exposes this SDK as well; C and JS/WASM let callers invoke individual schemes using buffers or byte arrays. See the [language support table](api.md).
+The primitive layer uses types to distinguish keys and signatures, and provides ML-KEM, ML-DSA, SLH-DSA, SHA-3, and other primitives with `no_std`. `quantaegis-drbg` provides SHA-256, HMAC, HMAC_DRBG, and health tests for raw noise sources. The hybrid layer combines primitives with classical cryptography. The SDK handles scheme identifiers, key storage formats, policies, and envelopes. Python exposes the full SDK as well; JS/WASM exposes individual primitives plus native `QAEN` v1 `Envelope`, `AgileKem`, and `SecurityPolicy`; the C ABI lets callers invoke individual schemes using raw buffers. See the [language support table](api.md).
 
 ## Opening an Envelope v1
 
-`QAEN` is a QuantAegis-specific format shared by the Rust SDK and Python. The public C and JS/WASM APIs work with individual primitives.
+`QAEN` is a QuantAegis-specific format shared by the Rust SDK, Python, and JS/WASM. The public C ABI works with individual primitives.
 
 | Order | Stored content |
 | --- | --- |

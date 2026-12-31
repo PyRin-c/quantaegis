@@ -78,8 +78,7 @@ flowchart TB
 
     FFI --> HYB
     FFI --> SLHDSA
-    WASM --> HYB
-    WASM --> SLHDSA
+    WASM --> SDK
     PY --> SDK
     SDK --> HYB
     SDK --> MLKEM
@@ -130,7 +129,9 @@ All implemented components share a single maturity stage, tracked in [SECURITY.m
 
 ## Quick Start (Rust / C ABI / Python / WebAssembly)
 
-[Rust package installation](https://pyrin-c.github.io/quantaegis/en/rust.html) · [C ABI archives](https://pyrin-c.github.io/quantaegis/en/c.html) · [Wasm package installation](https://pyrin-c.github.io/quantaegis/en/wasm.html)
+[Rust package installation](https://pyrin-c.github.io/quantaegis/en/rust.html) · [C ABI archives](https://pyrin-c.github.io/quantaegis/en/c.html) · [Wasm package installation](https://pyrin-c.github.io/quantaegis/en/wasm.html) · [API coverage by language](https://pyrin-c.github.io/quantaegis/en/api.html)
+
+Rust and Python expose the full primitive, hybrid, and migration SDK surface (including SPKI/PKCS#8 DER/PEM codecs); WebAssembly exposes primitives plus native `QAEN` v1 `Envelope`, `AgileKem`, and `SecurityPolicy`; the C ABI exposes Layer 1 and Layer 2 raw primitives.
 
 ### Rust Workspace & Verification Gates
 ```bash
@@ -177,7 +178,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Secrets returned to Python (keys, seeds, shared secrets, decrypted plaintexts, PEM text) live in immutable `bytes` / `str` objects, which the library cannot zeroize. The native side wipes its own copies; keep the lifetime of Python-side secret objects short.
 
 ### WebAssembly (`crates/quantaegis-wasm` + `wasm/`)
-Builds a single self-contained `quantaegis_wasm.wasm` binary (~474 KiB / 484,897 B in `0.2.0`, including native `QAEN` v1 `Envelope` with `AES-256-GCM` & `ChaCha20-Poly1305`, `AgileKem`, and `SecurityPolicy`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
+Builds a single self-contained `quantaegis_wasm.wasm` binary (~395 KiB / 404,221 B in `0.3.1`, including native `QAEN` v1 `Envelope` with `AES-256-GCM` & `ChaCha20-Poly1305`, `AgileKem`, and `SecurityPolicy`) with zero JS runtime dependencies for Browsers, Node.js 20+, Deno, Bun, and Cloudflare Workers:
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release

@@ -1,10 +1,10 @@
 # 構成とエンベロープ形式
 
-プリミティブ層は鍵や署名を型で区別し、ML-KEM、ML-DSA、SLH-DSA、SHA-3 などを `no_std` で提供します。`quantaegis-drbg` は SHA-256、HMAC、HMAC_DRBG と生のノイズ源のヘルステストを提供します。ハイブリッド層はプリミティブを古典暗号と組み合わせ、SDK は方式識別子、鍵の保存形式、ポリシー、エンベロープを扱います。Python はこの SDK も公開し、C と JS/WASM は個別の方式をバッファやバイト列で呼び出せるようにします。[言語別の対応表](api.md)
+プリミティブ層は鍵や署名を型で区別し、ML-KEM、ML-DSA、SLH-DSA、SHA-3 などを `no_std` で提供します。`quantaegis-drbg` は SHA-256、HMAC、HMAC_DRBG と生のノイズ源のヘルステストを提供します。ハイブリッド層はプリミティブを古典暗号と組み合わせ、SDK は方式識別子、鍵の保存形式、ポリシー、エンベロープを扱います。Python はこの SDK 全体を公開し、JS/WASM は個別の方式に加えてネイティブの `QAEN` v1 エンベロープ・`AgileKem`・`SecurityPolicy` を公開します。C ABI は個別の方式を生バッファで呼び出せるようにします。[言語別の対応表](api.md)
 
 ## エンベロープ v1 を開くまで
 
-`QAEN` は Rust SDK と Python が共有する QuantAegis 固有の形式です。C と JS/WASM の公開 API は個別のプリミティブを扱います。
+`QAEN` は Rust SDK、Python、JS/WASM が共有する QuantAegis 固有の形式です。C ABI の公開 API は個別のプリミティブを扱います。
 
 | 順序 | 格納するもの |
 | --- | --- |

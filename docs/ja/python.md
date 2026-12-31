@@ -49,4 +49,19 @@
 
 Python の DER/PEM エンコーダは `permissive` で動作します。たとえば ML-KEM-512 の公開鍵を PEM に書き出せても、既定値で読み込むと `PolicyViolationError` になります。その方式を許可する運用ではデコーダにも明示的にポリシーを渡します。方式名を調べる `AgileKem.inspect_public_key` と `AgileSignature.inspect_verifying_key` の既定値は `permissive` です。
 
+RFC 9935 / RFC 9881 のシード形式 PKCS#8 へ書き出す場合は、`keygen()` が返す展開済み秘密鍵ではなく CSPRNG シードを渡します（展開済み秘密鍵を渡すと案内付きの `InvalidKeyError` になります）。
+
+```python
+import os
+from quantaegis import MlDsa65, ml_dsa_seed_to_pkcs8_pem, ml_kem_seed_to_pkcs8_pem, ml_kem_private_from_pkcs8_pem
+
+dsa_seed = os.urandom(32)
+dsa_pk, dsa_sk = MlDsa65.from_seed(dsa_seed)
+dsa_pkcs8_pem = ml_dsa_seed_to_pkcs8_pem("ml-dsa-65", dsa_seed)
+
+kem_seed = os.urandom(64)
+kem_pkcs8_pem = ml_kem_seed_to_pkcs8_pem("ml-kem-768", kem_seed)
+_, kem_dk = ml_kem_private_from_pkcs8_pem(kem_pkcs8_pem)
+```
+
 署名時と検証時の `ctx` は最大 255 バイトです。超過時は `QuantAegisError`、検証鍵の解析失敗時は `InvalidKeyError` が発生します。秘密鍵、共有秘密、復号した本文、秘密鍵 PEM を保持する Python の `bytes` と `str` は不変で、ライブラリから消去できません。コピーと保持時間を最小限にしてください。[暗号化の例](encrypt.md) · [署名の例](sign.md)
