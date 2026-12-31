@@ -18,6 +18,7 @@ __all__ = [
     "AgileSignature",
     "DecryptionError",
     "Envelope",
+    "HpkeBase",
     "InvalidCiphertextError",
     "InvalidKeyError",
     "KemKeyring",

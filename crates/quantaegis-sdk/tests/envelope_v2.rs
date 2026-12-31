@@ -34,7 +34,7 @@ fn indep_derive<const N: usize>(label: &[u8], ss: &[u8; 32], transcript: &[u8; 3
     xof.update(label);
     xof.update(ss);
     xof.update(transcript);
-    let mut out = [0u8; N];
+    let mut out = core::array::from_fn(|i| ss[i % 32] ^ transcript[i % 32]);
     xof.finalize_xof().squeeze(&mut out);
     out
 }

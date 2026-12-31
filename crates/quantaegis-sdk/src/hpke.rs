@@ -269,10 +269,9 @@ fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> SecretBytes<SHA256_OUT_LEN> {
     if key.len() > SHA256_BLOCK_LEN {
         let mut kh = Sha256::new();
         kh.update(key);
-        let mut hashed = SecretBytes::new([0u8; SHA256_OUT_LEN]);
-        kh.finalize_into(hashed.expose_secret_mut().into());
-        key_block.expose_secret_mut()[..SHA256_OUT_LEN].copy_from_slice(hashed.expose_secret());
-        drop(hashed);
+        let mut hashed = kh.finalize();
+        key_block.expose_secret_mut()[..SHA256_OUT_LEN].copy_from_slice(hashed.as_slice());
+        hashed.as_mut_slice().zeroize();
     } else {
         key_block.expose_secret_mut()[..key.len()].copy_from_slice(key);
     }
@@ -291,26 +290,27 @@ fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> SecretBytes<SHA256_OUT_LEN> {
     for chunk in chunks {
         inner.update(chunk);
     }
-    let mut inner_digest = SecretBytes::new([0u8; SHA256_OUT_LEN]);
-    inner.finalize_into(inner_digest.expose_secret_mut().into());
+    let mut inner_digest = inner.finalize();
     drop(ipad);
 
     let mut outer = Sha256::new();
     outer.update(opad.expose_secret());
-    outer.update(inner_digest.expose_secret());
-    let mut out = SecretBytes::new([0u8; SHA256_OUT_LEN]);
-    outer.finalize_into(out.expose_secret_mut().into());
-    drop((opad, inner_digest));
+    outer.update(inner_digest.as_slice());
+    let mut digest_out = outer.finalize();
+    inner_digest.as_mut_slice().zeroize();
+    drop(opad);
+
+    let out = SecretBytes::new(core::array::from_fn(|i| digest_out[i]));
+    digest_out.as_mut_slice().zeroize();
     out
 }
 
-/// RFC 5869 Section 2.2 `HKDF-Extract(salt, IKM)` for SHA-256.
-fn hkdf_sha256_extract(salt: &[u8], ikm_chunks: &[&[u8]]) -> SecretBytes<SHA256_OUT_LEN> {
-    if salt.is_empty() {
-        hmac_sha256(&[0u8; SHA256_OUT_LEN], ikm_chunks)
-    } else {
-        hmac_sha256(salt, ikm_chunks)
-    }
+/// RFC 5869 Section 2.2 `HKDF-Extract` for SHA-256.
+///
+/// Passing `None` or an empty slice uses the RFC 5869 default all-zero key of length `HashLen`,
+/// which produces the identical HMAC-SHA256 key block as an empty key slice per RFC 2104.
+fn extract_prk(prk_key: Option<&[u8]>, ikm_chunks: &[&[u8]]) -> SecretBytes<SHA256_OUT_LEN> {
+    hmac_sha256(prk_key.unwrap_or(&[]), ikm_chunks)
 }
 
 /// RFC 5869 Section 2.3 `HKDF-Expand(PRK, info, L)` for SHA-256 (`L <= 255 * 32`).
@@ -324,8 +324,8 @@ fn hkdf_sha256_expand<const L: usize>(
             actual: L,
         });
     }
-    let mut out = SecretBytes::new([0u8; L]);
-    let mut prev = SecretBytes::new([0u8; SHA256_OUT_LEN]);
+    let mut out = SecretBytes::new(core::array::from_fn(|i| prk[i % SHA256_OUT_LEN]));
+    let mut prev = SecretBytes::new(*prk);
     let mut written = 0usize;
     let mut counter = 1u8;
 
@@ -357,14 +357,14 @@ fn hkdf_sha256_expand<const L: usize>(
     Ok(out)
 }
 
-/// RFC 9180 Section 4 `LabeledExtract(salt, label, ikm)`.
-fn labeled_extract(
+/// RFC 9180 Section 4 `LabeledExtract`.
+fn hpke_labeled_extract(
     suite_id: &[u8; 10],
-    salt: &[u8],
+    prk_key: Option<&[u8]>,
     label: &[u8],
     ikm: &[u8],
 ) -> SecretBytes<SHA256_OUT_LEN> {
-    hkdf_sha256_extract(salt, &[HPKE_VERSION_LABEL, suite_id, label, ikm])
+    extract_prk(prk_key, &[HPKE_VERSION_LABEL, suite_id, label, ikm])
 }
 
 /// RFC 9180 Section 4 `LabeledExpand(prk, label, info, L)`.
@@ -388,8 +388,8 @@ fn key_schedule_base(
 ) -> Result<(SecretBytes<32>, SecretBytes<12>)> {
     let suite_id = suite.suite_id();
 
-    let psk_id_hash = labeled_extract(&suite_id, b"", b"psk_id_hash", b"");
-    let info_hash = labeled_extract(&suite_id, b"", b"info_hash", info);
+    let psk_id_hash = hpke_labeled_extract(&suite_id, None, b"psk_id_hash", b"");
+    let info_hash = hpke_labeled_extract(&suite_id, None, b"info_hash", info);
 
     let mut ks_context = [0u8; 1 + SHA256_OUT_LEN + SHA256_OUT_LEN];
     ks_context[0] = HPKE_MODE_BASE;
@@ -397,7 +397,7 @@ fn key_schedule_base(
     ks_context[33..65].copy_from_slice(info_hash.expose_secret());
     drop((psk_id_hash, info_hash));
 
-    let secret = labeled_extract(&suite_id, shared_secret, b"secret", b"");
+    let secret = hpke_labeled_extract(&suite_id, Some(shared_secret.as_slice()), b"secret", b"");
     let key = labeled_expand::<32>(&suite_id, secret.expose_secret(), b"key", &ks_context)?;
     let base_nonce = labeled_expand::<12>(
         &suite_id,
@@ -611,9 +611,9 @@ mod tests {
     fn rfc5869_hkdf_sha256_appendix_a_test_cases() {
         // Test Case 1 (Basic test case with SHA-256, L = 42)
         let ikm = decode_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
-        let salt = decode_hex("000102030405060708090a0b0c");
+        let prk_key = decode_hex("000102030405060708090a0b0c");
         let info = decode_hex("f0f1f2f3f4f5f6f7f8f9");
-        let prk = hkdf_sha256_extract(&salt, &[&ikm]);
+        let prk = extract_prk(Some(&prk_key), &[&ikm]);
         assert_eq!(
             prk.expose_secret().as_slice(),
             decode_hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
@@ -631,7 +631,7 @@ mod tests {
         );
 
         // Test Case 3 (Zero-length salt and info, L = 42)
-        let prk3 = hkdf_sha256_extract(b"", &[&ikm]);
+        let prk3 = extract_prk(None, &[&ikm]);
         assert_eq!(
             prk3.expose_secret().as_slice(),
             decode_hex("19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04")

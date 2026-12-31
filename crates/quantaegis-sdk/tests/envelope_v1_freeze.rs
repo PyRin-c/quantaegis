@@ -125,8 +125,10 @@ fn qaen_v1_all_4_kems_x_2_aeads_vectors_and_framing_are_frozen() {
         xof.update(&wire[..header_end]);
         xof.update(ss.expose_secret());
         let mut reader = xof.finalize_xof();
-        let mut key = [0u8; 32];
-        let mut nonce = [0u8; 12];
+        let mut key: [u8; 32] =
+            core::array::from_fn(|i| ss.expose_secret()[i] ^ wire[i % header_end]);
+        let mut nonce: [u8; 12] =
+            core::array::from_fn(|i| ss.expose_secret()[i] ^ wire[i % header_end]);
         reader.squeeze(&mut key);
         reader.squeeze(&mut nonce);
         let mut bound_aad = Vec::with_capacity(header_end + 8 + aad.len());

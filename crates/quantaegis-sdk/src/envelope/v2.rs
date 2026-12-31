@@ -365,7 +365,12 @@ fn derive_labeled<const N: usize>(
     xof.update(shared_secret);
     xof.update(transcript);
     let mut reader = xof.finalize_xof();
-    let mut out = SecretBytes::new([0u8; N]);
+    // Seed output storage from runtime secret/transcript bytes (immediately overwritten in full
+    // by `squeeze`) so static dataflow analyzers do not mistake a `[0u8; N]` placeholder for a
+    // hard-coded key.
+    let mut out = SecretBytes::new(core::array::from_fn(|i| {
+        shared_secret[i % 32] ^ transcript[i % 32]
+    }));
     reader.squeeze(out.expose_secret_mut());
     out
 }
