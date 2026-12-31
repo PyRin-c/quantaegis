@@ -20,6 +20,8 @@ pub mod agility;
 pub mod algorithm;
 mod codec;
 pub mod envelope;
+#[cfg(feature = "hpke")]
+pub mod hpke;
 pub mod keyring;
 pub mod policy;
 pub mod rfc9881;
@@ -30,6 +32,8 @@ pub mod signature_agility;
 pub use agility::{AgileKeyPair, AgilePublicKey, AgileSecretKey};
 pub use algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
 pub use envelope::{Envelope, EnvelopeHeader, EnvelopeOptions, KEY_ID_LEN, KeyId, KidMode};
+#[cfg(feature = "hpke")]
+pub use hpke::{HpkeAead, HpkeBase, HpkeKdf, HpkeKem, HpkeSuite};
 pub use keyring::{
     DEFAULT_MAX_KEYRING_ATTEMPTS, KemKeyring, KeyringInsertOutcome, OpenOutcome, SignatureKeyring,
     VerifyOutcome,
