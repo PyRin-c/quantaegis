@@ -31,7 +31,35 @@ const EMPTY_INPUT = new Uint8Array(0);
 const MAX_KEM_CT_LEN = 1568;
 const AGILE_KEM_HEADER_LEN = 7;
 const ENVELOPE_FIXED_HEADER_LEN = 10;
+const ENVELOPE_V2_OVERHEAD = 11 + 16 + MAX_KEM_CT_LEN + 32 + 16;
+const DEFAULT_MAX_PLAINTEXT_LEN = 16 * 1024 * 1024;
+const DEFAULT_MAX_AAD_LEN = 1024 * 1024;
+const KEY_ID_LEN = 16;
 const AEAD_TAG_LEN = 16;
+
+const HPKE_SUITE_ML_KEM_768 = Object.freeze({
+  name: "ML-KEM-768/HKDF-SHA256/AES-256-GCM",
+  kemId: 0x0041,
+  kdfId: 0x0001,
+  aeadId: 0x0002,
+  encLen: 1088,
+});
+const HPKE_SUITE_MLKEM768_X25519 = Object.freeze({
+  name: "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+  kemId: 0x647a,
+  kdfId: 0x0001,
+  aeadId: 0x0002,
+  encLen: 1120,
+});
+const HPKE_SUITES_BY_ALIAS = new Map([
+  ["ml-kem-768/hkdf-sha256/aes-256-gcm", HPKE_SUITE_ML_KEM_768],
+  ["mlkem768/hkdf-sha256/aes-256-gcm", HPKE_SUITE_ML_KEM_768],
+  ["ml-kem-768", HPKE_SUITE_ML_KEM_768],
+  ["mlkem768-x25519/hkdf-sha256/aes-256-gcm", HPKE_SUITE_MLKEM768_X25519],
+  ["x-wing/hkdf-sha256/aes-256-gcm", HPKE_SUITE_MLKEM768_X25519],
+  ["mlkem768-x25519", HPKE_SUITE_MLKEM768_X25519],
+  ["x-wing", HPKE_SUITE_MLKEM768_X25519],
+]);
 
 const STATUS_MESSAGES = new Map([
   [-1, "null pointer argument"],
@@ -74,6 +102,12 @@ const KEM_NAME_BY_WIRE_ID = new Map([
   [ML_KEM_768.wireId, ML_KEM_768.name],
   [ML_KEM_1024.wireId, ML_KEM_1024.name],
   [X_WING.wireId, X_WING.name],
+]);
+const KEM_CT_LEN_BY_WIRE_ID = new Map([
+  [ML_KEM_512.wireId, ML_KEM_512.ctLen],
+  [ML_KEM_768.wireId, ML_KEM_768.ctLen],
+  [ML_KEM_1024.wireId, ML_KEM_1024.ctLen],
+  [X_WING.wireId, X_WING.ctLen],
 ]);
 
 const AES_256_GCM = Object.freeze({ wireId: 0x01, name: "AES-256-GCM" });
@@ -141,6 +175,151 @@ function parseAeadSpec(aead) {
   const spec = AEAD_SPECS_BY_ALIAS.get(aead.toLowerCase());
   if (!spec) {
     throw new QuantAegisWasmError(-12, `unknown AEAD algorithm: ${aead}`);
+  }
+  return spec;
+}
+
+function parseKidMode(kidMode, kid) {
+  const mode = kidMode === undefined ? "omit" : String(kidMode).toLowerCase();
+  if (mode === "omit") {
+    if (kid !== undefined && kid !== null) {
+      throw new QuantAegisWasmError(-2, "kid bytes may only be provided when kidMode is 'explicit'");
+    }
+    return { code: 0, bytes: EMPTY_INPUT };
+  }
+  if (mode === "derived") {
+    if (kid !== undefined && kid !== null) {
+      throw new QuantAegisWasmError(-2, "kid bytes may only be provided when kidMode is 'explicit'");
+    }
+    return { code: 1, bytes: EMPTY_INPUT };
+  }
+  if (mode === "explicit") {
+    if (!(kid instanceof Uint8Array) || kid.length !== KEY_ID_LEN) {
+      throw new QuantAegisWasmError(-2, `kidMode 'explicit' requires a ${KEY_ID_LEN}-byte Uint8Array`);
+    }
+    return { code: 2, bytes: kid };
+  }
+  throw new QuantAegisWasmError(-12, `unknown kidMode: ${kidMode}`);
+}
+
+function parseEnvelopeOptionsFlags(opts) {
+  const allowV1 = opts.allowV1 === undefined ? true : Boolean(opts.allowV1);
+  const allowV2 = opts.allowV2 === undefined ? true : Boolean(opts.allowV2);
+  const requireKid = Boolean(opts.requireKid);
+  const optFlags = (allowV1 ? 0x01 : 0) | (allowV2 ? 0x02 : 0) | (requireKid ? 0x04 : 0);
+  const allowedAead =
+    opts.allowedAead === undefined || opts.allowedAead === null
+      ? 0
+      : parseAeadSpec(opts.allowedAead).wireId;
+  const maxPlaintextLen =
+    opts.maxPlaintextLen === undefined ? DEFAULT_MAX_PLAINTEXT_LEN : opts.maxPlaintextLen;
+  const maxAadLen = opts.maxAadLen === undefined ? DEFAULT_MAX_AAD_LEN : opts.maxAadLen;
+  if (!Number.isInteger(maxPlaintextLen) || maxPlaintextLen < 0 || maxPlaintextLen > MAX_SLICE_LEN) {
+    throw new RangeError("maxPlaintextLen must be a valid non-negative 32-bit integer");
+  }
+  if (!Number.isInteger(maxAadLen) || maxAadLen < 0 || maxAadLen > MAX_SLICE_LEN) {
+    throw new RangeError("maxAadLen must be a valid non-negative 32-bit integer");
+  }
+  return { optFlags, allowedAead, maxPlaintextLen, maxAadLen };
+}
+
+function precheckOpenEnvelope(envBytes, aadBytes, envOpts, opName) {
+  if (envBytes.length < ENVELOPE_FIXED_HEADER_LEN + AEAD_TAG_LEN) {
+    throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+  }
+  if (
+    envBytes[0] !== 0x51 ||
+    envBytes[1] !== 0x41 ||
+    envBytes[2] !== 0x45 ||
+    envBytes[3] !== 0x4e
+  ) {
+    throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+  }
+  const version = envBytes[4];
+  let kemWireId;
+  let aeadWireId;
+  let encLen;
+  let hasKid = false;
+  let overhead;
+  if (version === 1) {
+    kemWireId = (envBytes[5] << 8) | envBytes[6];
+    aeadWireId = envBytes[7];
+    encLen = (envBytes[8] << 8) | envBytes[9];
+    if (!KEM_NAME_BY_WIRE_ID.has(kemWireId) || !AEAD_NAME_BY_WIRE_ID.has(aeadWireId)) {
+      throw new QuantAegisWasmError(-12, `${opName} failed: unsupported algorithm`);
+    }
+    overhead = ENVELOPE_FIXED_HEADER_LEN + encLen + AEAD_TAG_LEN;
+    if (envBytes.length < overhead) {
+      throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+    }
+  } else if (version === 2) {
+    const flags = envBytes[5];
+    if ((flags & 0x02) !== 0) {
+      throw new QuantAegisWasmError(-13, `${opName} failed: unsupported format version`);
+    }
+    if ((flags & ~0x01) !== 0) {
+      throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+    }
+    hasKid = (flags & 0x01) !== 0;
+    kemWireId = (envBytes[6] << 8) | envBytes[7];
+    aeadWireId = envBytes[8];
+    encLen = (envBytes[9] << 8) | envBytes[10];
+    if (!KEM_NAME_BY_WIRE_ID.has(kemWireId) || !AEAD_NAME_BY_WIRE_ID.has(aeadWireId)) {
+      throw new QuantAegisWasmError(-12, `${opName} failed: unsupported algorithm`);
+    }
+    if (encLen !== KEM_CT_LEN_BY_WIRE_ID.get(kemWireId)) {
+      throw new QuantAegisWasmError(-2, `${opName} failed: invalid buffer length`);
+    }
+    overhead = 11 + (hasKid ? KEY_ID_LEN : 0) + encLen + 32 + AEAD_TAG_LEN;
+    if (envBytes.length < overhead) {
+      throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+    }
+  } else {
+    throw new QuantAegisWasmError(-13, `${opName} failed: unsupported format version`);
+  }
+
+  if (
+    (version === 1 && (envOpts.optFlags & 0x01) === 0) ||
+    (version === 2 && (envOpts.optFlags & 0x02) === 0)
+  ) {
+    throw new QuantAegisWasmError(
+      -11,
+      `${opName} failed: algorithm violates active security policy`,
+    );
+  }
+  if (envOpts.allowedAead !== 0 && aeadWireId !== envOpts.allowedAead) {
+    throw new QuantAegisWasmError(
+      -11,
+      `${opName} failed: algorithm violates active security policy`,
+    );
+  }
+  if ((envOpts.optFlags & 0x04) !== 0 && !hasKid) {
+    throw new QuantAegisWasmError(
+      -11,
+      `${opName} failed: algorithm violates active security policy`,
+    );
+  }
+  if (aadBytes.length > envOpts.maxAadLen) {
+    throw new QuantAegisWasmError(-2, `${opName} failed: invalid buffer length`);
+  }
+  const bodyLen = envBytes.length - overhead;
+  if (bodyLen > envOpts.maxPlaintextLen) {
+    throw new QuantAegisWasmError(-2, `${opName} failed: invalid buffer length`);
+  }
+  if (envBytes.length > MAX_SLICE_LEN || bodyLen > MAX_SLICE_LEN) {
+    throw new RangeError("envelope length exceeds maximum WASM slice capacity");
+  }
+  return bodyLen;
+}
+
+function parseHpkeSuite(suite) {
+  if (suite === undefined) return HPKE_SUITE_MLKEM768_X25519;
+  if (typeof suite !== "string") {
+    throw new TypeError("suite must be a string");
+  }
+  const spec = HPKE_SUITES_BY_ALIAS.get(suite.toLowerCase());
+  if (!spec) {
+    throw new QuantAegisWasmError(-12, `unsupported HPKE suite: ${suite}`);
   }
   return spec;
 }
@@ -933,6 +1112,521 @@ export async function initQuantAegisWasm(wasmSource) {
       }
       throw new QuantAegisWasmError(-14, "Envelope.openWithKeyring failed: authentication failed");
     },
+    inspectDetailed(envelope) {
+      const envBytes = asBytes(envelope, "envelope");
+      let envPtr = 0;
+      let fields = 0;
+      try {
+        envPtr = writeBytes(envBytes, freePublic);
+        fields = allocBytes(24 + KEY_ID_LEN);
+        const verPtr = fields;
+        const kemPtr = fields + 4;
+        const aeadPtr = fields + 8;
+        const ctLenPtr = fields + 12;
+        const flagsPtr = fields + 16;
+        const hasKidPtr = fields + 20;
+        const kidPtr = fields + 24;
+        checkStatus(
+          exp.quantaegis_wasm_envelope_inspect_v2(
+            envPtr,
+            envBytes.length,
+            verPtr,
+            kemPtr,
+            aeadPtr,
+            ctLenPtr,
+            flagsPtr,
+            hasKidPtr,
+            kidPtr,
+            KEY_ID_LEN,
+          ),
+          "Envelope.inspectDetailed",
+        );
+        const version = readU32(verPtr);
+        const kem = KEM_NAME_BY_WIRE_ID.get(readU32(kemPtr));
+        const aead = AEAD_NAME_BY_WIRE_ID.get(readU32(aeadPtr));
+        const kemCtLen = readU32(ctLenPtr);
+        const flags = readU32(flagsPtr);
+        const hasKid = readU32(hasKidPtr) !== 0;
+        if (!kem || !aead) {
+          throw new QuantAegisWasmError(-12, "Envelope.inspectDetailed failed: unsupported algorithm");
+        }
+        const kid = hasKid ? readCopy(kidPtr, KEY_ID_LEN) : null;
+        return Object.freeze({ version, kem, aead, kemCtLen, flags, kid });
+      } finally {
+        freePublic(envPtr, envBytes.length);
+        freePublic(fields, 24 + KEY_ID_LEN);
+      }
+    },
+    deriveKid(publicKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      let pkPtr = 0;
+      let kidPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        kidPtr = allocBytes(KEY_ID_LEN);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_derive_kid(policyId, pkPtr, pkBytes.length, kidPtr, KEY_ID_LEN),
+          "Envelope.deriveKid",
+        );
+        return readCopy(kidPtr, KEY_ID_LEN);
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(kidPtr, KEY_ID_LEN);
+      }
+    },
+    deriveKidFromSecret(secretKey, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const skBytes = asBytes(secretKey, "secretKey");
+      let skPtr = 0;
+      let kidPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        kidPtr = allocBytes(KEY_ID_LEN);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_derive_kid_from_secret(
+            policyId,
+            skPtr,
+            skBytes.length,
+            kidPtr,
+            KEY_ID_LEN,
+          ),
+          "Envelope.deriveKidFromSecret",
+        );
+        return readCopy(kidPtr, KEY_ID_LEN);
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freePublic(kidPtr, KEY_ID_LEN);
+        scrubStack();
+      }
+    },
+    sealV2(publicKey, plaintext, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const aeadSpec = parseAeadSpec(opts.aead);
+      const kidSpec = parseKidMode(opts.kidMode, opts.kid);
+      const envOpts = parseEnvelopeOptionsFlags(opts);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      const ptBytes = asBytes(plaintext, "plaintext");
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+      if ((envOpts.optFlags & 0x02) === 0) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.sealV2 failed: algorithm violates active security policy",
+        );
+      }
+      if (envOpts.allowedAead !== 0 && aeadSpec.wireId !== envOpts.allowedAead) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.sealV2 failed: algorithm violates active security policy",
+        );
+      }
+      if ((envOpts.optFlags & 0x04) !== 0 && kidSpec.code === 0) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.sealV2 failed: algorithm violates active security policy",
+        );
+      }
+      if (aadBytes.length > envOpts.maxAadLen || ptBytes.length > envOpts.maxPlaintextLen) {
+        throw new QuantAegisWasmError(-2, "Envelope.sealV2 failed: invalid buffer length");
+      }
+      const outCap = ENVELOPE_V2_OVERHEAD + ptBytes.length;
+      if (outCap > MAX_SLICE_LEN) {
+        throw new RangeError("plaintext length exceeds maximum WASM envelope capacity");
+      }
+      let pkPtr = 0;
+      let kidPtr = 0;
+      let ptPtr = 0;
+      let aadPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        kidPtr = writeOptionalBytes(kidSpec.bytes, freePublic);
+        ptPtr = writeOptionalBytes(ptBytes, freeSecret);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
+        outPtr = allocBytes(outCap);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_seal_v2(
+            policyId,
+            pkPtr,
+            pkBytes.length,
+            aeadSpec.wireId,
+            kidSpec.code,
+            kidPtr,
+            kidSpec.bytes.length,
+            envOpts.optFlags,
+            envOpts.allowedAead,
+            envOpts.maxPlaintextLen,
+            envOpts.maxAadLen,
+            ptPtr,
+            ptBytes.length,
+            aadPtr,
+            aadBytes.length,
+            outPtr,
+            outCap,
+            outLenPtr,
+          ),
+          "Envelope.sealV2",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(kidPtr, kidSpec.bytes.length);
+        freeSecret(ptPtr, ptBytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freePublic(outPtr, outCap);
+        freePublic(outLenPtr, 4);
+        scrubStack();
+      }
+    },
+    openAuto(secretKey, envelope, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const envOpts = parseEnvelopeOptionsFlags(opts);
+      const skBytes = asBytes(secretKey, "secretKey");
+      const envBytes = asBytes(envelope, "envelope");
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+      const ptCap = precheckOpenEnvelope(envBytes, aadBytes, envOpts, "Envelope.openAuto");
+      let skPtr = 0;
+      let envPtr = 0;
+      let aadPtr = 0;
+      let ptPtr = 0;
+      let ptLenPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        envPtr = writeBytes(envBytes, freePublic);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
+        ptPtr = allocBytes(ptCap);
+        ptLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_envelope_open_auto(
+            policyId,
+            skPtr,
+            skBytes.length,
+            envOpts.optFlags,
+            envOpts.allowedAead,
+            envOpts.maxPlaintextLen,
+            envOpts.maxAadLen,
+            envPtr,
+            envBytes.length,
+            aadPtr,
+            aadBytes.length,
+            ptPtr,
+            ptCap,
+            ptLenPtr,
+          ),
+          "Envelope.openAuto",
+        );
+        return readCopy(ptPtr, readU32(ptLenPtr));
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freePublic(envPtr, envBytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freeSecret(ptPtr, ptCap);
+        freePublic(ptLenPtr, 4);
+        scrubStack();
+      }
+    },
+    createKeyring(options) {
+      const opts = asOptions(options);
+      const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_KEYRING_ATTEMPTS;
+      if (!Number.isInteger(maxAttempts) || maxAttempts < 0 || maxAttempts > MAX_SLICE_LEN) {
+        throw new RangeError("maxAttempts must be a non-negative 32-bit integer");
+      }
+      let handle = exp.quantaegis_wasm_kem_keyring_new(maxAttempts);
+      if (handle <= 0) {
+        checkStatus(handle, "Envelope.createKeyring");
+      }
+      function ensureOpen() {
+        if (handle <= 0) {
+          throw new QuantAegisWasmError(-1, "KemKeyring handle is closed");
+        }
+      }
+      const ring = {
+        get size() {
+          ensureOpen();
+          const n = exp.quantaegis_wasm_kem_keyring_len(handle);
+          if (n < 0) checkStatus(n, "KemKeyring.size");
+          return n;
+        },
+        addKey(secretKey, addOptions) {
+          ensureOpen();
+          const aOpts = asOptions(addOptions);
+          const policyId = parsePolicyId(aOpts.policy ?? SecurityPolicy.PERMISSIVE);
+          const kidSpec = parseKidMode(aOpts.kidMode, aOpts.kid);
+          const ignoreUnknown = aOpts.ignoreUnknownAlgorithms ? 1 : 0;
+          const skBytes = asBytes(secretKey, "secretKey");
+          let skPtr = 0;
+          let kidInPtr = 0;
+          let kemOutPtr = 0;
+          let kidOutPtr = 0;
+          try {
+            skPtr = writeBytes(skBytes, freeSecret);
+            kidInPtr = writeOptionalBytes(kidSpec.bytes, freePublic);
+            kemOutPtr = allocBytes(4);
+            kidOutPtr = kidSpec.code === 1 ? allocBytes(KEY_ID_LEN) : 0;
+            const rc = exp.quantaegis_wasm_kem_keyring_add_wire_key(
+              handle,
+              policyId,
+              skPtr,
+              skBytes.length,
+              kidSpec.code,
+              kidInPtr,
+              kidSpec.bytes.length,
+              ignoreUnknown,
+              kemOutPtr,
+              kidOutPtr,
+              kidSpec.code === 1 ? KEY_ID_LEN : 0,
+            );
+            if (rc === 1) {
+              return Object.freeze({ skipped: true, algorithm: null, kid: null });
+            }
+            checkStatus(rc, "KemKeyring.addKey");
+            const algorithm = KEM_NAME_BY_WIRE_ID.get(readU32(kemOutPtr)) ?? null;
+            const kid =
+              kidSpec.code === 1
+                ? readCopy(kidOutPtr, KEY_ID_LEN)
+                : kidSpec.code === 2
+                  ? kidSpec.bytes.slice()
+                  : null;
+            return Object.freeze({ skipped: false, algorithm, kid });
+          } finally {
+            freeSecret(skPtr, skBytes.length);
+            freePublic(kidInPtr, kidSpec.bytes.length);
+            freePublic(kemOutPtr, 4);
+            freePublic(kidOutPtr, kidSpec.code === 1 ? KEY_ID_LEN : 0);
+            scrubStack();
+          }
+        },
+        openWithMetadata(envelope, openOptions) {
+          ensureOpen();
+          const oOpts = asOptions(openOptions);
+          const policyId = parsePolicyId(oOpts.policy);
+          const envOpts = parseEnvelopeOptionsFlags(oOpts);
+          const envBytes = asBytes(envelope, "envelope");
+          const aadBytes = oOpts.aad !== undefined ? asBytes(oOpts.aad, "aad") : EMPTY_INPUT;
+          const ptCap = precheckOpenEnvelope(envBytes, aadBytes, envOpts, "KemKeyring.open");
+          let envPtr = 0;
+          let aadPtr = 0;
+          let ptPtr = 0;
+          let ptLenPtr = 0;
+          let metaPtr = 0;
+          try {
+            envPtr = writeBytes(envBytes, freePublic);
+            aadPtr = writeOptionalBytes(aadBytes, freePublic);
+            ptPtr = allocBytes(ptCap);
+            ptLenPtr = allocBytes(4);
+            metaPtr = allocBytes(24);
+            checkStatus(
+              exp.quantaegis_wasm_kem_keyring_open(
+                handle,
+                policyId,
+                envOpts.optFlags,
+                envOpts.allowedAead,
+                envOpts.maxPlaintextLen,
+                envOpts.maxAadLen,
+                envPtr,
+                envBytes.length,
+                aadPtr,
+                aadBytes.length,
+                ptPtr,
+                ptCap,
+                ptLenPtr,
+                metaPtr,
+              ),
+              "KemKeyring.open",
+            );
+            const plaintext = readCopy(ptPtr, readU32(ptLenPtr));
+            const version = readU32(metaPtr);
+            const kem = KEM_NAME_BY_WIRE_ID.get(readU32(metaPtr + 4));
+            const aead = AEAD_NAME_BY_WIRE_ID.get(readU32(metaPtr + 8));
+            const keyIndex = readU32(metaPtr + 12);
+            const attempts = readU32(metaPtr + 16);
+            const hasKid = readU32(metaPtr + 20) !== 0;
+            return Object.freeze({ plaintext, version, kem, aead, keyIndex, attempts, hasKid });
+          } finally {
+            freePublic(envPtr, envBytes.length);
+            freePublic(aadPtr, aadBytes.length);
+            freeSecret(ptPtr, ptCap);
+            freePublic(ptLenPtr, 4);
+            freePublic(metaPtr, 24);
+            scrubStack();
+          }
+        },
+        open(envelope, openOptions) {
+          return ring.openWithMetadata(envelope, openOptions).plaintext;
+        },
+        close() {
+          if (handle > 0) {
+            const h = handle;
+            handle = 0;
+            exp.quantaegis_wasm_kem_keyring_free(h);
+            scrubStack();
+          }
+        },
+      };
+      if (typeof Symbol !== "undefined" && typeof Symbol.dispose === "symbol") {
+        ring[Symbol.dispose] = () => ring.close();
+      }
+      return Object.freeze(ring);
+    },
+  });
+
+  const HpkeBase = Object.freeze({
+    SUITE_ML_KEM_768: HPKE_SUITE_ML_KEM_768.name,
+    SUITE_MLKEM768_X25519: HPKE_SUITE_MLKEM768_X25519.name,
+    seal(publicKey, plaintext, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const suite = parseHpkeSuite(opts.suite);
+      const pkBytes = asBytes(publicKey, "publicKey");
+      const ptBytes = asBytes(plaintext, "plaintext");
+      const infoBytes = opts.info !== undefined ? asBytes(opts.info, "info") : EMPTY_INPUT;
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+      const ctCap = ptBytes.length + AEAD_TAG_LEN;
+      if (ctCap > MAX_SLICE_LEN) {
+        throw new RangeError("plaintext length exceeds maximum WASM HPKE capacity");
+      }
+      let pkPtr = 0;
+      let infoPtr = 0;
+      let aadPtr = 0;
+      let ptPtr = 0;
+      let encPtr = 0;
+      let encLenPtr = 0;
+      let ctPtr = 0;
+      let ctLenPtr = 0;
+      try {
+        pkPtr = writeBytes(pkBytes, freePublic);
+        infoPtr = writeOptionalBytes(infoBytes, freePublic);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
+        ptPtr = writeOptionalBytes(ptBytes, freeSecret);
+        encPtr = allocBytes(suite.encLen);
+        encLenPtr = allocBytes(4);
+        ctPtr = allocBytes(ctCap);
+        ctLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_hpke_base_seal(
+            policyId,
+            suite.kemId,
+            suite.kdfId,
+            suite.aeadId,
+            pkPtr,
+            pkBytes.length,
+            infoPtr,
+            infoBytes.length,
+            aadPtr,
+            aadBytes.length,
+            ptPtr,
+            ptBytes.length,
+            encPtr,
+            suite.encLen,
+            encLenPtr,
+            ctPtr,
+            ctCap,
+            ctLenPtr,
+          ),
+          "HpkeBase.seal",
+        );
+        return Object.freeze({
+          enc: readCopy(encPtr, readU32(encLenPtr)),
+          ctTag: readCopy(ctPtr, readU32(ctLenPtr)),
+        });
+      } finally {
+        freePublic(pkPtr, pkBytes.length);
+        freePublic(infoPtr, infoBytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freeSecret(ptPtr, ptBytes.length);
+        freePublic(encPtr, suite.encLen);
+        freePublic(encLenPtr, 4);
+        freePublic(ctPtr, ctCap);
+        freePublic(ctLenPtr, 4);
+        scrubStack();
+      }
+    },
+    open(secretKey, enc, ctTag, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const suite = parseHpkeSuite(opts.suite);
+      const skBytes = asBytes(secretKey, "secretKey");
+      const encBytes = asBytes(enc, "enc");
+      const ctBytes = asBytes(ctTag, "ctTag");
+      const infoBytes = opts.info !== undefined ? asBytes(opts.info, "info") : EMPTY_INPUT;
+      const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+      const ptCap = ctBytes.length;
+      let skPtr = 0;
+      let encPtr = 0;
+      let infoPtr = 0;
+      let aadPtr = 0;
+      let ctPtr = 0;
+      let ptPtr = 0;
+      let ptLenPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        encPtr = writeBytes(encBytes, freePublic);
+        infoPtr = writeOptionalBytes(infoBytes, freePublic);
+        aadPtr = writeOptionalBytes(aadBytes, freePublic);
+        ctPtr = writeBytes(ctBytes, freePublic);
+        ptPtr = allocBytes(ptCap);
+        ptLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_hpke_base_open(
+            policyId,
+            suite.kemId,
+            suite.kdfId,
+            suite.aeadId,
+            skPtr,
+            skBytes.length,
+            encPtr,
+            encBytes.length,
+            infoPtr,
+            infoBytes.length,
+            aadPtr,
+            aadBytes.length,
+            ctPtr,
+            ctBytes.length,
+            ptPtr,
+            ptCap,
+            ptLenPtr,
+          ),
+          "HpkeBase.open",
+        );
+        return readCopy(ptPtr, readU32(ptLenPtr));
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freePublic(encPtr, encBytes.length);
+        freePublic(infoPtr, infoBytes.length);
+        freePublic(aadPtr, aadBytes.length);
+        freePublic(ctPtr, ctBytes.length);
+        freeSecret(ptPtr, ptCap);
+        freePublic(ptLenPtr, 4);
+        scrubStack();
+      }
+    },
+    sealConcat(publicKey, plaintext, options) {
+      const { enc, ctTag } = HpkeBase.seal(publicKey, plaintext, options);
+      const out = new Uint8Array(enc.length + ctTag.length);
+      out.set(enc, 0);
+      out.set(ctTag, enc.length);
+      return out;
+    },
+    openConcat(secretKey, combined, options) {
+      const opts = asOptions(options);
+      const suite = parseHpkeSuite(opts.suite);
+      const bytes = asBytes(combined, "combined");
+      if (bytes.length < suite.encLen + AEAD_TAG_LEN) {
+        throw new QuantAegisWasmError(-5, "HpkeBase.openConcat failed: invalid ciphertext");
+      }
+      return HpkeBase.open(
+        secretKey,
+        bytes.subarray(0, suite.encLen),
+        bytes.subarray(suite.encLen),
+        options,
+      );
+    },
   });
 
   // Both raw hash exports finish reading their input before writing output.
@@ -1023,6 +1717,7 @@ export async function initQuantAegisWasm(wasmSource) {
     XWing,
     AgileKem,
     Envelope,
+    HpkeBase,
     MlDsa44: makeSig("quantaegis_wasm_ml_dsa_44", 1312, 2560, 2420, 32),
     MlDsa65: makeSig("quantaegis_wasm_ml_dsa_65", 1952, 4032, 3309, 32),
     MlDsa87: makeSig("quantaegis_wasm_ml_dsa_87", 2592, 4896, 4627, 32),

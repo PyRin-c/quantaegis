@@ -202,7 +202,8 @@ enum SecretInner {
     MlKem512(Box<ml_kem_512::DecapsulationKey>),
     MlKem768(Box<ml_kem_768::DecapsulationKey>),
     MlKem1024(Box<ml_kem_1024::DecapsulationKey>),
-    XWing(xwing::DecapsulationKey),
+    // Boxed so `Vec<KemSlot>` reallocations in `KemKeyring` never relocate secret seed bytes.
+    XWing(Box<xwing::DecapsulationKey>),
 }
 
 impl AgileSecretKey {
@@ -240,7 +241,9 @@ impl AgileSecretKey {
             KemAlgorithm::MlKem1024 => SecretInner::MlKem1024(
                 ml_kem_1024::DecapsulationKey::from_bytes(bytes).map(Box::new)?,
             ),
-            KemAlgorithm::XWing => SecretInner::XWing(xwing::DecapsulationKey::from_bytes(bytes)?),
+            KemAlgorithm::XWing => {
+                SecretInner::XWing(xwing::DecapsulationKey::from_bytes(bytes).map(Box::new)?)
+            }
         };
         Ok(Self { inner })
     }
@@ -338,6 +341,42 @@ impl AgileSecretKey {
         Self::from_raw(policy, alg, &bytes[7..])
     }
 
+    /// Returns the embedded raw encapsulation key bytes for an ML-KEM secret key without
+    /// allocation. Returns [`Error::InvalidDecapsulationKey`] for non-ML-KEM keys.
+    pub(crate) fn embedded_ml_kem_encapsulation_key(&self) -> Result<&[u8]> {
+        let ek_len = match self.algorithm() {
+            KemAlgorithm::MlKem512 => ml_kem_512::EK_LEN,
+            KemAlgorithm::MlKem768 => ml_kem_768::EK_LEN,
+            KemAlgorithm::MlKem1024 => ml_kem_1024::EK_LEN,
+            KemAlgorithm::XWing => return Err(Error::InvalidDecapsulationKey),
+        };
+        let dk = self.expose_raw_bytes();
+        let end = dk
+            .len()
+            .checked_sub(64)
+            .ok_or(Error::InvalidDecapsulationKey)?;
+        let start = end
+            .checked_sub(ek_len)
+            .ok_or(Error::InvalidDecapsulationKey)?;
+        dk.get(start..end).ok_or(Error::InvalidDecapsulationKey)
+    }
+
+    /// Invokes `f` with the raw encapsulation (public) key bytes corresponding to this secret key.
+    ///
+    /// For ML-KEM keys, borrows the embedded `ek` directly (FIPS 203 Algorithm 16); for X-Wing,
+    /// derives `ek` deterministically from the 32-byte seed.
+    pub(crate) fn with_raw_encapsulation_key<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        match &self.inner {
+            SecretInner::MlKem512(_) | SecretInner::MlKem768(_) | SecretInner::MlKem1024(_) => {
+                Ok(f(self.embedded_ml_kem_encapsulation_key()?))
+            }
+            SecretInner::XWing(dk) => {
+                let ek = dk.encapsulation_key();
+                Ok(f(ek.as_bytes()))
+            }
+        }
+    }
+
     /// Decapsulates raw `kem_ct` bytes under `policy`.
     pub fn decaps(&self, policy: SecurityPolicy, kem_ct: &[u8]) -> Result<SharedSecret> {
         policy.validate_kem(self.algorithm())?;
@@ -421,7 +460,10 @@ impl AgileKeyPair {
             }
             KemAlgorithm::XWing => {
                 let (ek, dk) = XWing::keygen(rng)?;
-                (PublicInner::XWing(Box::new(ek)), SecretInner::XWing(dk))
+                (
+                    PublicInner::XWing(Box::new(ek)),
+                    SecretInner::XWing(Box::new(dk)),
+                )
             }
         };
 

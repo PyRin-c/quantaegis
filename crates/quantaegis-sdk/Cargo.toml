@@ -19,6 +19,8 @@ exclude = ["/tests/wycheproof_sdk_and_der.rs"]
 [features]
 default = ["os-rng"]
 os-rng = ["dep:getrandom"]
+# Experimental IETF HPKE Base one-shot API (RFC 9180 + draft-ietf-hpke-pq-05 + draft-connolly-cfrg-xwing-kem-11).
+hpke = ["dep:sha2"]
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
@@ -30,6 +32,7 @@ quantaegis-ml-dsa = { version = "0.3.1", path = "../quantaegis-ml-dsa", features
 quantaegis-ml-kem = { version = "0.3.1", path = "../quantaegis-ml-kem", features = ["std", "hazmat"] }
 quantaegis-sha3 = { version = "0.3.1", path = "../quantaegis-sha3", features = ["std"] }
 quantaegis-slh-dsa = { version = "0.3.1", path = "../quantaegis-slh-dsa", features = ["std"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 
 [lints]
 workspace = true

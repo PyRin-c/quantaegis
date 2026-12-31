@@ -5,10 +5,12 @@
 | 呼び出し | 入力と結果 |
 | --- | --- |
 | `Envelope.generate_keypair(algorithm, policy=...)` | 指定方式のヘッダ付き公開鍵・秘密鍵を、この順のタプルで返す |
-| `Envelope.seal(public_key, plaintext, *, aad=..., aead=..., policy=...)` | 本文と追加データを受け取り、送信用のエンベロープを `bytes` で返す |
-| `Envelope.open(secret_key, envelope, *, aad=..., policy=...)` | 認証済みの本文を `bytes` で返す |
+| `Envelope.seal(public_key, plaintext, *, aad=..., aead=..., policy=...)` | 本文と追加データを受け取り、QAEN v1 エンベロープを `bytes` で返す |
+| `Envelope.seal_v2(public_key, plaintext, *, aad=..., aead=..., kid_mode=..., kid=..., policy=...)` | 公開鍵結合・コミットメント・任意の 16 バイト `kid` 付きの QAEN v2 エンベロープを返す |
+| `Envelope.open(secret_key, envelope, *, aad=..., policy=...)` / `Envelope.open_auto(...)` | QAEN v1/v2 の認証済み本文を返す（`open` は v0.3.1 互換の無制限、`open_auto` は版・AEAD・`kid`・サイズ上限を強制） |
 | `Envelope.open_with_keyring(secret_keys, envelope, ...)` | ローテーション中に同方式の鍵を順に試し、復号した本文を返す |
-| `Envelope.inspect(envelope)` | 認証前のヘッダから KEM 名、AEAD 名、カプセル長を返す |
+| `Envelope.inspect(envelope)` / `Envelope.inspect_detailed(envelope)` | 認証前ヘッダを取得（`inspect` は従来の 3 要素、`inspect_detailed` は版・`flags`・`kid` を追加） |
+| `HpkeBase.seal(public_key, plaintext, *, suite=..., info=..., aad=..., policy=...)` | 実験的 IETF HPKE Base 単発 `(enc, ct_tag)`（`ML-KEM-768` は `open` に 2,400 B 展開済み秘密鍵を使用・64 B 標準シードではない、`MLKEM768-X25519` は 32 B シード。生鍵または `QAPK`/`QASK` 対応、`seal_concat` / `open_concat` も提供） |
 | `MlDsa65.sign(sk, msg, ctx=...)` | 本文と用途名への署名を `bytes` で返す |
 | `MlDsa65.verify(pk, msg, sig, ctx=...)` | 成功時は `None`。本文または署名の不一致で `VerificationError` |
 
@@ -32,7 +34,7 @@
 
 `Envelope.open` は認証タグを検証する前に、エンベロープヘッダの解析と宣言 KEM のポリシー検証を先に行い、続いて受信鍵のポリシー検証と方式一致確認を行います（`AgileSignature.verify` も同様に署名の方式ポリシー検証を先に行います）。未知のアルゴリズム wire ID や未知・非対応 OID には `UnsupportedAlgorithmError`、禁止された方式には `PolicyViolationError`、許可方式どうしの不一致には `InvalidKeyError`（署名では `VerificationError`）が発生します。AAD の不一致・タグ検証失敗・不正ヘッダ・未対応バージョンは `DecryptionError` です。`inspect` でも不正ヘッダ・未対応バージョンには `DecryptionError`、未知 KEM/AEAD wire ID には `UnsupportedAlgorithmError` が発生します。
 
-`Envelope.open_with_keyring` と `AgileSignature.verify_with_keyring` には新旧の方式が混在する `bytes` の鍵列を渡せます。各鍵のヘッダを検査し、方式一致鍵のみを既定上限（方式あたり最大 64 本）まで試行します。`ignore_unknown_algorithms=True` を指定すると、構造上妥当な未知アルゴリズムの鍵フレームをスキップしつつ、破損・切り詰めフレームは引き続き `InvalidKeyError` で拒否します。方式別索引・`max_attempts_per_algorithm` の設定・一致メタデータ（`open_with_metadata` / `verify_with_metadata`）が必要な場合は構造化鍵リング `KemKeyring` / `SignatureKeyring` を利用してください。旧方式を禁止する前に保存済みデータを移行してください。
+`Envelope.open_with_keyring` と `AgileSignature.verify_with_keyring` には新旧の方式が混在する `bytes` の鍵列を渡せます。各鍵のヘッダを検査し、方式一致鍵のみを既定上限（方式あたり最大 64 本）まで試行します。`ignore_unknown_algorithms=True` を指定すると、構造上妥当な未知アルゴリズムの鍵フレームをスキップしつつ、破損・切り詰めフレームは引き続き `InvalidKeyError` で拒否します。方式別および QAEN v2 の O(1) `kid` 索引（`add_wire_key_with_kid`・`add_wire_key_with_derived_kid`・`open_with_options`・`open_with_metadata` / `verify_with_metadata`）が必要な場合は構造化鍵リング `KemKeyring` / `SignatureKeyring` を利用してください。QAEN v2 に `kid` がある場合は最大 1 鍵のみ試行し、不一致時に線形探索へフォールバックしません。旧方式を禁止する前に保存済みデータを移行してください。
 
 `Envelope.generate_keypair`・`AgileKem.generate_keypair`・`AgileSignature.generate_keypair` は `algorithm=None`（省略時）に指定ポリシーの既定方式を選びます（KEM は `X-Wing`、署名は `hybrid_required` で `MLDSA65-Ed25519-SHA512`、それ以外で `ML-DSA-65`）。禁止方式を明示指定した場合は従来どおり `PolicyViolationError` になります。
 

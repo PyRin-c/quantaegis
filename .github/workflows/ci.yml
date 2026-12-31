@@ -201,6 +201,7 @@ jobs:
       - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets
+          cargo test --locked -p quantaegis-sdk --features hpke
           cargo test --locked --doc
           cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p quantaegis-wasm --lib
@@ -796,6 +797,7 @@ jobs:
       - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets
+          cargo test --locked -p quantaegis-sdk --features hpke
           cargo test --locked --doc
           cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p quantaegis-wasm --lib
@@ -1058,7 +1060,11 @@ jobs:
           cargo run --locked --release -p xtask -- asm-audit --target wasm32-unknown-unknown
           cargo run --locked --release -p xtask -- asm-audit --target thumbv7em-none-eabihf
       - name: Live bidirectional interop against Go stdlib (strict mode)
-        run: cargo run --locked --release -p xtask -- interop --strict
+        env:
+          QUANTAEGIS_HPKE_GO_INTEROP_STRICT: "1"
+        run: |
+          cargo run --locked --release -p xtask -- interop --strict
+          cargo test --locked -p quantaegis-sdk --features hpke --test hpke_base
       - name: Live bidirectional interop and DER/PEM key exchange against OpenSSL
         env:
           QUANTAEGIS_OPENSSL: /usr/bin/openssl

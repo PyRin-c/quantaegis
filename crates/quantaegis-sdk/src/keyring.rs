@@ -14,13 +14,16 @@
 //! remain hard errors.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use quantaegis_core::{Error, Result, Zeroize};
 
 use crate::agility::AgileSecretKey;
 use crate::algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
-use crate::envelope::{build_bound_aad_pub, decrypt_with_key, parse_header};
+use crate::envelope::v2::{
+    EnvelopeOptions, KeyId, decrypt_v2_with_key, derive_kid_from_pk_hash, pk_hash_from_secret,
+};
+use crate::envelope::{ParsedEnvelope, build_bound_aad_pub, decrypt_with_key, parse_envelope};
 use crate::policy::SecurityPolicy;
 use crate::signature_agility::{
     AgileSignature, AgileSignatureRef, AgileVerifyingKey, inspect_verifying_wire_frame, max_ctx_len,
@@ -48,17 +51,26 @@ pub enum KeyringInsertOutcome<A> {
     },
 }
 
-/// Authenticated metadata returned by [`KemKeyring::open_with_metadata`].
+/// Authenticated metadata returned by [`KemKeyring::open_with_metadata`] and
+/// [`KemKeyring::open_with_options`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OpenOutcome {
+    version: u8,
     kem: KemAlgorithm,
     aead: AeadAlgorithm,
     key_index: usize,
     attempts: usize,
+    has_kid: bool,
 }
 
 impl OpenOutcome {
+    /// Authenticated QAEN wire format version (`1` or `2`).
+    #[inline]
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
     /// Authenticated KEM algorithm of the opened envelope.
     #[inline]
     pub const fn kem(&self) -> KemAlgorithm {
@@ -81,6 +93,15 @@ impl OpenOutcome {
     #[inline]
     pub const fn attempts(&self) -> usize {
         self.attempts
+    }
+
+    /// Returns `true` if the opened envelope carried a QAEN v2 `kid` header.
+    ///
+    /// Raw `kid` bytes are intentionally omitted from `OpenOutcome` so CBOM / audit telemetry
+    /// does not accidentally record static key correlation identifiers.
+    #[inline]
+    pub const fn has_kid(&self) -> bool {
+        self.has_kid
     }
 }
 
@@ -113,12 +134,19 @@ impl VerifyOutcome {
     }
 }
 
+struct KemSlot {
+    key: AgileSecretKey,
+    pk_hash: [u8; 32],
+}
+
 /// Indexed collection of [`AgileSecretKey`]s for zero-downtime envelope decryption and migration.
 ///
-/// Keys are partitioned by [`KemAlgorithm`] wire ID. All secret keys are zeroized on drop.
+/// Keys are partitioned by [`KemAlgorithm`] wire ID, with an optional O(1) `(KemAlgorithm, KeyId)`
+/// index for QAEN v2 envelopes carrying a `kid` header. All secret keys are zeroized on drop.
 pub struct KemKeyring {
     // At most four supported KEMs. Search only public algorithm identifiers.
-    buckets: Vec<(KemAlgorithm, Vec<AgileSecretKey>)>,
+    buckets: Vec<(KemAlgorithm, Vec<KemSlot>)>,
+    kid_index: HashMap<(KemAlgorithm, KeyId), usize>,
     total_keys: usize,
     max_attempts_per_algorithm: usize,
 }
@@ -134,6 +162,7 @@ impl KemKeyring {
     pub fn new() -> Self {
         Self {
             buckets: Vec::new(),
+            kid_index: HashMap::new(),
             total_keys: 0,
             max_attempts_per_algorithm: DEFAULT_MAX_KEYRING_ATTEMPTS,
         }
@@ -169,21 +198,26 @@ impl KemKeyring {
         self.candidates(algorithm).len()
     }
 
-    fn candidates(&self, algorithm: KemAlgorithm) -> &[AgileSecretKey] {
+    /// Returns the number of keys registered with an explicit or derived `kid` index entry.
+    #[inline]
+    pub fn indexed_kid_count(&self) -> usize {
+        self.kid_index.len()
+    }
+
+    fn candidates(&self, algorithm: KemAlgorithm) -> &[KemSlot] {
         self.buckets
             .iter()
             .find(|(alg, _)| *alg == algorithm)
             .map_or(&[], |(_, keys)| keys.as_slice())
     }
 
-    /// Inserts an already-validated [`AgileSecretKey`] and returns its 0-based slot index within
-    /// its algorithm bucket.
-    pub fn add_key(&mut self, key: AgileSecretKey) -> usize {
+    fn push_slot(&mut self, key: AgileSecretKey, pk_hash: [u8; 32]) -> usize {
         let algorithm = key.algorithm();
+        let slot_entry = KemSlot { key, pk_hash };
         let slot =
             if let Some((_, keys)) = self.buckets.iter_mut().find(|(alg, _)| *alg == algorithm) {
                 let slot = keys.len();
-                keys.push(key);
+                keys.push(slot_entry);
                 slot
             } else {
                 if self.buckets.is_empty() {
@@ -191,12 +225,55 @@ impl KemKeyring {
                     self.buckets.reserve_exact(2);
                 }
                 let mut keys = Vec::with_capacity(4);
-                keys.push(key);
+                keys.push(slot_entry);
                 self.buckets.push((algorithm, keys));
                 0
             };
         self.total_keys += 1;
         slot
+    }
+
+    /// Inserts an already-validated [`AgileSecretKey`] and returns its 0-based slot index within
+    /// its algorithm bucket.
+    ///
+    /// Caches the recipient public-key hash `P` for QAEN v2 decryption. To register a `kid` for
+    /// O(1) lookup, use [`Self::try_add_with_kid`] or [`Self::try_add_with_derived_kid`].
+    pub fn add_key(&mut self, key: AgileSecretKey) -> usize {
+        let pk_hash = pk_hash_from_secret(&key).unwrap_or([0u8; 32]);
+        self.push_slot(key, pk_hash)
+    }
+
+    /// Inserts an already-validated [`AgileSecretKey`] bound to an explicit 16-byte `kid` for O(1)
+    /// QAEN v2 lookup.
+    ///
+    /// Rejects duplicate `(key.algorithm(), kid)` registrations with
+    /// [`Error::InvalidDecapsulationKey`] before mutating the keyring.
+    pub fn try_add_with_kid(&mut self, key: AgileSecretKey, kid: KeyId) -> Result<usize> {
+        let algorithm = key.algorithm();
+        if self.kid_index.contains_key(&(algorithm, kid)) {
+            return Err(Error::InvalidDecapsulationKey);
+        }
+        let pk_hash = pk_hash_from_secret(&key)?;
+        let slot = self.push_slot(key, pk_hash);
+        self.kid_index.insert((algorithm, kid), slot);
+        Ok(slot)
+    }
+
+    /// Inserts an already-validated [`AgileSecretKey`] indexed by its deterministic QAEN v2
+    /// derived `kid`, returning `(slot, kid)`.
+    ///
+    /// Rejects duplicate `(key.algorithm(), derived_kid)` registrations with
+    /// [`Error::InvalidDecapsulationKey`] before mutating the keyring.
+    pub fn try_add_with_derived_kid(&mut self, key: AgileSecretKey) -> Result<(usize, KeyId)> {
+        let algorithm = key.algorithm();
+        let pk_hash = pk_hash_from_secret(&key)?;
+        let kid = derive_kid_from_pk_hash(&pk_hash);
+        if self.kid_index.contains_key(&(algorithm, kid)) {
+            return Err(Error::InvalidDecapsulationKey);
+        }
+        let slot = self.push_slot(key, pk_hash);
+        self.kid_index.insert((algorithm, kid), slot);
+        Ok((slot, kid))
     }
 
     /// Parses and inserts a `QASK` wire-encoded secret key under `policy`.
@@ -211,6 +288,34 @@ impl KemKeyring {
         let algorithm = key.algorithm();
         let slot = self.add_key(key);
         Ok(KeyringInsertOutcome::Inserted { algorithm, slot })
+    }
+
+    /// Parses and inserts a `QASK` wire-encoded secret key under `policy` with an explicit `kid`.
+    ///
+    /// Rejects duplicate `(algorithm, kid)` registrations before mutating the keyring.
+    pub fn try_add_wire_bytes_with_kid(
+        &mut self,
+        policy: SecurityPolicy,
+        bytes: &[u8],
+        kid: KeyId,
+    ) -> Result<KeyringInsertOutcome<KemAlgorithm>> {
+        let key = AgileSecretKey::from_wire_bytes(policy, bytes)?;
+        let algorithm = key.algorithm();
+        let slot = self.try_add_with_kid(key, kid)?;
+        Ok(KeyringInsertOutcome::Inserted { algorithm, slot })
+    }
+
+    /// Parses and inserts a `QASK` wire-encoded secret key under `policy`, indexed by its
+    /// deterministic QAEN v2 derived `kid`.
+    pub fn try_add_wire_bytes_with_derived_kid(
+        &mut self,
+        policy: SecurityPolicy,
+        bytes: &[u8],
+    ) -> Result<(KeyringInsertOutcome<KemAlgorithm>, KeyId)> {
+        let key = AgileSecretKey::from_wire_bytes(policy, bytes)?;
+        let algorithm = key.algorithm();
+        let (slot, kid) = self.try_add_with_derived_kid(key)?;
+        Ok((KeyringInsertOutcome::Inserted { algorithm, slot }, kid))
     }
 
     /// Parses and inserts a `QASK` wire-encoded secret key under `policy`, skipping structurally
@@ -243,25 +348,34 @@ impl KemKeyring {
         }
     }
 
-    /// Decrypts `envelope` under `policy`, trying only keys registered for the envelope's KEM
-    /// algorithm up to [`Self::max_attempts_per_algorithm`].
+    /// Decrypts a QAEN v1 or v2 `envelope` under `policy`, using O(1) `(kem, kid)` lookup when a
+    /// QAEN v2 `kid` is present, or trying up to [`Self::max_attempts_per_algorithm`] matching keys
+    /// when `kid` is absent.
     pub fn open(&self, policy: SecurityPolicy, envelope: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         self.open_with_metadata(policy, envelope, aad)
             .map(|(pt, _)| pt)
     }
 
-    /// Decrypts `envelope` under `policy` and returns `(plaintext, OpenOutcome)`.
+    /// Decrypts a QAEN v1 or v2 `envelope` under `policy` and returns `(plaintext, OpenOutcome)`.
     pub fn open_with_metadata(
         &self,
         policy: SecurityPolicy,
         envelope: &[u8],
         aad: &[u8],
     ) -> Result<(Vec<u8>, OpenOutcome)> {
-        let (hdr, header_end) = parse_header(envelope)?;
+        self.open_with_options(policy, EnvelopeOptions::legacy_compat(), envelope, aad)
+    }
+
+    fn open_v1_candidates(
+        &self,
+        policy: SecurityPolicy,
+        hdr: crate::envelope::EnvelopeHeader,
+        header_end: usize,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, OpenOutcome)> {
         let kem = hdr.kem();
         let aead_alg = hdr.aead();
-        policy.validate_kem(kem)?;
-
         let expected_ct_len = kem.ciphertext_len();
         if hdr.kem_ct_len() != expected_ct_len {
             return Err(Error::InvalidLength {
@@ -281,10 +395,10 @@ impl KemKeyring {
         let bound_aad = build_bound_aad_pub(header_bytes, aad);
 
         let mut spare = None;
-        for (idx, key) in candidates.iter().take(limit).enumerate() {
+        for (idx, slot) in candidates.iter().take(limit).enumerate() {
             if let Ok(pt) = decrypt_with_key(
                 policy,
-                key,
+                &slot.key,
                 aead_alg,
                 header_bytes,
                 aead_ct,
@@ -294,23 +408,129 @@ impl KemKeyring {
                 return Ok((
                     pt,
                     OpenOutcome {
+                        version: 1,
                         kem,
                         aead: aead_alg,
                         key_index: idx,
                         attempts: idx + 1,
+                        has_kid: false,
                     },
                 ));
             }
         }
         Err(Error::AuthenticationFailed)
     }
+
+    fn open_v2_candidates(
+        &self,
+        policy: SecurityPolicy,
+        layout: crate::envelope::v2::ParsedV2Layout,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, OpenOutcome)> {
+        let hdr = layout.header;
+        let kem = hdr.kem();
+        let aead_alg = hdr.aead();
+        let candidates = self.candidates(kem);
+        if self.max_attempts_per_algorithm == 0 || candidates.is_empty() {
+            return Err(Error::AuthenticationFailed);
+        }
+
+        // O(1) indexed lookup when `kid` is present: try at most 1 key, never fall back.
+        if let Some(&kid) = hdr.kid() {
+            let Some(&slot_idx) = self.kid_index.get(&(kem, kid)) else {
+                return Err(Error::AuthenticationFailed);
+            };
+            let Some(slot) = candidates.get(slot_idx) else {
+                return Err(Error::AuthenticationFailed);
+            };
+            let mut spare = None;
+            let pt = decrypt_v2_with_key(
+                policy,
+                &slot.key,
+                &slot.pk_hash,
+                layout,
+                envelope,
+                aad,
+                &mut spare,
+            )?;
+            return Ok((
+                pt,
+                OpenOutcome {
+                    version: 2,
+                    kem,
+                    aead: aead_alg,
+                    key_index: slot_idx,
+                    attempts: 1,
+                    has_kid: true,
+                },
+            ));
+        }
+
+        // `kid` omitted: try up to `max_attempts_per_algorithm` keys in the KEM bucket.
+        let limit = self.max_attempts_per_algorithm.min(candidates.len());
+        let mut spare = None;
+        for (idx, slot) in candidates.iter().take(limit).enumerate() {
+            if let Ok(pt) = decrypt_v2_with_key(
+                policy,
+                &slot.key,
+                &slot.pk_hash,
+                layout,
+                envelope,
+                aad,
+                &mut spare,
+            ) {
+                return Ok((
+                    pt,
+                    OpenOutcome {
+                        version: 2,
+                        kem,
+                        aead: aead_alg,
+                        key_index: idx,
+                        attempts: idx + 1,
+                        has_kid: false,
+                    },
+                ));
+            }
+        }
+        Err(Error::AuthenticationFailed)
+    }
+
+    /// Decrypts a QAEN v1 or v2 `envelope` under `policy` and `options`, returning
+    /// `(plaintext, OpenOutcome)`.
+    ///
+    /// When a QAEN v2 envelope carries a `kid`:
+    /// - If `max_attempts_per_algorithm == 0`, fails immediately with [`Error::AuthenticationFailed`]
+    ///   without touching any key.
+    /// - Otherwise performs an O(1) `(kem, kid)` lookup and attempts **at most 1 key**. Unknown
+    ///   or mismatched `kid`s never fall back to linear scanning.
+    pub fn open_with_options(
+        &self,
+        policy: SecurityPolicy,
+        options: EnvelopeOptions,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, OpenOutcome)> {
+        let parsed = parse_envelope(envelope)?;
+        let hdr = parsed.header();
+        options.validate_open(&hdr, parsed.ciphertext_body_len(), aad.len())?;
+        policy.validate_kem(hdr.kem())?;
+
+        match parsed {
+            ParsedEnvelope::V1 { header_end, .. } => {
+                self.open_v1_candidates(policy, hdr, header_end, envelope, aad)
+            }
+            ParsedEnvelope::V2(layout) => self.open_v2_candidates(policy, layout, envelope, aad),
+        }
+    }
 }
 
 impl Zeroize for KemKeyring {
     fn zeroize(&mut self) {
-        for (_, keys) in &mut self.buckets {
-            for key in keys.iter_mut() {
-                key.zeroize();
+        for (_, slots) in &mut self.buckets {
+            for slot in slots.iter_mut() {
+                slot.key.zeroize();
+                slot.pk_hash.zeroize();
             }
         }
     }
@@ -327,6 +547,7 @@ impl fmt::Debug for KemKeyring {
         f.debug_struct("KemKeyring")
             .field("total_keys", &self.total_keys)
             .field("algorithm_buckets", &self.buckets.len())
+            .field("indexed_kids", &self.kid_index.len())
             .field(
                 "max_attempts_per_algorithm",
                 &self.max_attempts_per_algorithm,
@@ -552,8 +773,9 @@ mod tests {
         assert_eq!(kem.buckets.len(), 4);
         for (alg, keys) in &kem.buckets {
             assert_eq!(keys.len(), 1);
-            assert_eq!(keys[0].algorithm(), *alg);
-            assert!(keys[0].expose_raw_bytes().iter().all(|&b| b == 0));
+            assert_eq!(keys[0].key.algorithm(), *alg);
+            assert!(keys[0].key.expose_raw_bytes().iter().all(|&b| b == 0));
+            assert!(keys[0].pk_hash.iter().all(|&b| b == 0));
         }
         Ok(())
     }

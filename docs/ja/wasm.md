@@ -37,25 +37,28 @@ assert.deepEqual(qa.XWing.decaps(dk, ct), sharedSecret);
 
 ESM ラッパーとバイナリは同じパッケージから取得してください。初期化関数は Wasm ABI バージョン 2 を確認し、バージョンのエクスポートがない場合や互換性がない場合に `WebAssembly.LinkError` を送出します。
 
-認証付き暗号化には、WebCrypto AEAD に依存せず WASM 内で同期完結するネイティブ `qa.Envelope`（`QAEN` v1、`AES-256-GCM` および `ChaCha20-Poly1305`）、`qa.AgileKem`、`qa.SecurityPolicy` を利用できます。
+認証付き暗号化には、WebCrypto AEAD に依存せず WASM 内で同期完結するネイティブ `qa.Envelope`（`QAEN` v1 および `QAEN` v2、`AES-256-GCM` / `ChaCha20-Poly1305`）、`qa.AgileKem`、`qa.SecurityPolicy`、および実験的単発 IETF HPKE Base の `qa.HpkeBase`（`ML-KEM-768` / `MLKEM768-X25519`）を利用できます。
 
 ```js
 const { publicKey, secretKey } = qa.Envelope.generateKeypair({
   algorithm: "x-wing",
   policy: qa.SecurityPolicy.HYBRID_REQUIRED,
 });
-const packet = qa.Envelope.seal(publicKey, "confidential payload", {
+const packet = qa.Envelope.sealV2(publicKey, "confidential payload", {
   aad: "order=42",
   aead: "aes-256-gcm",
+  kidMode: "derived",
   policy: qa.SecurityPolicy.HYBRID_REQUIRED,
 });
-const plaintext = qa.Envelope.open(secretKey, packet, {
+const plaintext = qa.Envelope.openAuto(secretKey, packet, {
   aad: "order=42",
+  allowV1: false,
+  requireKid: true,
   policy: qa.SecurityPolicy.HYBRID_REQUIRED,
 });
 ```
 
-無停止の鍵ローテーションには `qa.Envelope.openWithKeyring(secretKeys, packet, { aad, policy, ignoreUnknownAlgorithms, maxAttempts })` を利用できます。低レベル KEM API では `validateEk(ek)`（ML-KEM / X-Wing）および `validateDk(dk)`（ML-KEM）による単体鍵検証も利用可能です。ネイティブのエラーコードは `QuantAegisWasmError.code` で確認できます（`-11`: ポリシー違反、`-12`: 未対応アルゴリズム、`-13`: 未対応バージョン、`-14`: 認証失敗、`-15`: 暗号化失敗）。[JS/WASM の型宣言](wasm-declarations.md) · [X-Wing の入出力](x-wing.md)
+鍵ローテーションには従来の `qa.Envelope.openWithKeyring(secretKeys, packet, ...)` に加え、QAEN v2 の O(1) `kid` 索引に対応し `close()` 時に保持鍵を線形メモリから消去する `qa.Envelope.createKeyring({ maxAttempts })` ハンドル（`addKey`・`open`・`openWithMetadata`・`close`）を利用できます。外部標準との単発相互運用には `qa.HpkeBase.seal` / `open`（および `sealConcat` / `openConcat`）を使用します。低レベル KEM API では `validateEk(ek)`（ML-KEM / X-Wing）および `validateDk(dk)`（ML-KEM）による単体鍵検証も利用可能です。ネイティブのエラーコードは `QuantAegisWasmError.code` で確認できます（`-11`: ポリシー違反、`-12`: 未対応アルゴリズム、`-13`: 未対応バージョン、`-14`: 認証失敗、`-15`: 暗号化失敗）。[JS/WASM の型宣言](wasm-declarations.md) · [X-Wing の入出力](x-wing.md)
 
 `qa.shake256(data, outLen)` の出力長は 0 から 2,147,483,647 までの整数です。範囲外の値や整数以外の値には、メモリ確保前に `RangeError` が発生します。範囲内でも利用できるメモリに依存します。生のハッシュ関数は必須ポインタが NULL のとき `-1`、長さが不正なとき `-2` を返します。空のハッシュ入力と空の SHAKE 出力では長さ 0 と NULL を指定できます。
 

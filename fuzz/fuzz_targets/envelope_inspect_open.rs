@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use quantaegis_ml_kem::{ml_kem_512, ml_kem_768, ml_kem_1024};
-use quantaegis_sdk::{AgileSecretKey, Envelope, KemAlgorithm, SecurityPolicy};
+use quantaegis_sdk::{
+    AgileSecretKey, Envelope, EnvelopeOptions, KemAlgorithm, KemKeyring, SecurityPolicy,
+};
 
 #[path = "../../crates/quantaegis-sdk/tests/fixtures/envelope_v1/mod.rs"]
 mod v1;
@@ -16,7 +18,7 @@ mod v1;
 const POLICY: SecurityPolicy = SecurityPolicy::Permissive;
 
 /// One fixed, deterministic recipient key per supported KEM, so `open` reaches decapsulation,
-/// key derivation and AEAD verification for every header the fuzzer produces.
+/// key derivation, v2 commitment verification, and AEAD verification for every header the fuzzer produces.
 static KEYS: LazyLock<Vec<AgileSecretKey>> = LazyLock::new(|| {
     let (d, z) = ([0x11u8; 32], [0x22u8; 32]);
     let (_, dk512) = ml_kem_512::hazmat::keygen_internal(&d, &z);
@@ -34,8 +36,19 @@ static KEYS: LazyLock<Vec<AgileSecretKey>> = LazyLock::new(|| {
     ]
 });
 
+static INDEXED_RING: LazyLock<KemKeyring> = LazyLock::new(|| {
+    let mut ring = KemKeyring::new();
+    for key in KEYS.iter() {
+        let cloned = AgileSecretKey::from_raw(POLICY, key.algorithm(), key.expose_raw_bytes())
+            .expect("clone fixed key");
+        ring.try_add_with_derived_kid(cloned)
+            .expect("index fixed key");
+    }
+    ring
+});
+
 fuzz_target!(|data: &[u8]| {
-    let header = Envelope::inspect(data);
+    let header = Envelope::inspect_detailed(data);
     let mut plaintext = None;
 
     // Every key, including those whose algorithm does not match the header (rejection path).
@@ -61,5 +74,20 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(
         Envelope::open_with_keyring(POLICY, &keyring, data, v1::AAD).ok(),
         plaintext
+    );
+
+    // Exercise indexed KemKeyring + EnvelopeOptions (including v2_only and require_kid).
+    let ring_res = INDEXED_RING.open_with_options(POLICY, EnvelopeOptions::default(), data, v1::AAD);
+    if let Ok((ref pt, meta)) = ring_res {
+        let hdr = header.as_ref().expect("ring open succeeded without header");
+        assert_eq!(meta.version(), hdr.version());
+        assert_eq!(meta.has_kid(), hdr.has_kid());
+        assert_eq!(Some(pt.as_slice()), plaintext.as_deref());
+    }
+    let _ = INDEXED_RING.open_with_options(
+        POLICY,
+        EnvelopeOptions::v2_only().with_require_kid(true),
+        data,
+        v1::AAD,
     );
 });

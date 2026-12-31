@@ -265,21 +265,7 @@ fn expand_seed_to_secret(
 /// `DecapsulationKey::from_bytes` has already verified `H(ek)` (FIPS 203 Section 7.3), and for a
 /// key expanded from a seed this is exactly the derived `ek`.
 fn embedded_encapsulation_key(sk: &AgileSecretKey) -> Result<&[u8]> {
-    let ek_len = match sk.algorithm() {
-        KemAlgorithm::MlKem512 => ml_kem_512::EK_LEN,
-        KemAlgorithm::MlKem768 => ml_kem_768::EK_LEN,
-        KemAlgorithm::MlKem1024 => ml_kem_1024::EK_LEN,
-        KemAlgorithm::XWing => return Err(Error::InvalidDecapsulationKey),
-    };
-    let dk = sk.expose_raw_bytes();
-    let end = dk
-        .len()
-        .checked_sub(64)
-        .ok_or(Error::InvalidDecapsulationKey)?;
-    let start = end
-        .checked_sub(ek_len)
-        .ok_or(Error::InvalidDecapsulationKey)?;
-    dk.get(start..end).ok_or(Error::InvalidDecapsulationKey)
+    sk.embedded_ml_kem_encapsulation_key()
 }
 
 /// Decodes an RFC 9935 **PKCS#8 DER** ML-KEM private key (supports all three `CHOICE` forms:

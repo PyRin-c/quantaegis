@@ -1,19 +1,27 @@
-//! One-shot envelope encryption (`KEM + SHAKE256 KDF + 256-bit AEAD`).
+//! One-shot envelope encryption (`QAEN` v1 and `QAEN` v2).
 //!
-//! # Wire Format (`v1`)
-//! ```text
-//! +----------+---------+----------+----------+----------+--------+------------------+
-//! | "QAEN"   | ver (1) | kem (2B) | aead(1B) | ctlen(2) | kem_ct | aead_ct + tag16  |
-//! +----------+---------+----------+----------+----------+--------+------------------+
-//! ```
+//! # Wire Formats
+//! - **v1** (frozen): `"QAEN" | 0x01 | kem(2B) | aead(1B) | ctlen(2B) | kem_ct | aead_ct + tag16`
+//! - **v2** (see [`v2`]): `"QAEN" | 0x02 | flags(1B) | kem(2B) | aead(1B) | encLen(2B) | kid?(16B) | enc | C(32B) | aead_ct + tag16`
 //!
 //! # Security Properties
-//! - Every `seal` generates a fresh ephemeral KEM shared secret and derives a unique 256-bit AEAD
-//!   key + 96-bit nonce via `SHAKE256("quantaegis-sdk-envelope-v1" || header || shared_secret, 44)`.
-//! - The complete envelope header (`"QAEN" .. kem_ct`) is bound together with caller `aad` into
-//!   AEAD Additional Authenticated Data, preventing algorithm downgrade or header tampering.
-//! - All transient shared secrets and AEAD keys are zeroized immediately after use.
-//! - Supports zero-downtime migration via [`Envelope::open_with_keyring`].
+//! - Every `seal` (v1) generates a fresh ephemeral KEM shared secret, derives a 256-bit AEAD key
+//!   and 96-bit nonce via `SHAKE256("quantaegis-sdk-envelope-v1" || header || ss, 44)`, and binds
+//!   the full header plus length-prefixed caller AAD in AEAD AAD.
+//! - Every `seal_v2` (v2) additionally binds the recipient public key hash `P` and caller AAD into
+//!   a `SHA3-256` transcript `T` fed into `SHAKE256` key/nonce/commitment derivation, verifies the
+//!   32-byte commitment tag `C` in constant time before AEAD decryption, supports optional 16-byte
+//!   `kid` headers for O(1) keyring lookup, and enforces size/policy limits via [`EnvelopeOptions`]
+//!   before allocating payload buffers or invoking decapsulation.
+//! - Legacy [`Envelope::open`] and [`Envelope::open_with_keyring`] open both v1 and v2 without the
+//!   default `16 MiB` / `1 MiB` [`EnvelopeOptions`] caps for `v0.3.1` compatibility; use
+//!   [`Envelope::open_auto`], [`Envelope::open_auto_with_keyring`], or
+//!   [`crate::KemKeyring::open_with_options`] to enforce explicit version, AEAD, `kid`, and size
+//!   bounds.
+//! - All transient shared secrets, AEAD keys, and failed decryption buffers are zeroized
+//!   immediately after use.
+
+pub mod v2;
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInOut, KeyInit, inout::InOutBuf};
@@ -29,14 +37,20 @@ use crate::codec::SecretVec;
 use crate::keyring::DEFAULT_MAX_KEYRING_ATTEMPTS;
 use crate::policy::SecurityPolicy;
 
-const ENVELOPE_MAGIC: &[u8; 4] = b"QAEN";
+pub use v2::{
+    COMMITMENT_LEN, DEFAULT_MAX_AAD_LEN, DEFAULT_MAX_PLAINTEXT_LEN, ENVELOPE_VERSION_V2,
+    EnvelopeOptions, FLAG_HAS_KID, FLAG_STREAM, KEY_ID_LEN, KeyId, KidMode,
+};
+
+pub(crate) const ENVELOPE_MAGIC: &[u8; 4] = b"QAEN";
 const ENVELOPE_VERSION: u8 = 0x01;
 const KDF_DOMAIN: &[u8] = b"quantaegis-sdk-envelope-v1";
 pub(crate) const FIXED_HEADER_LEN: usize = 10; // 4 (magic) + 1 (ver) + 2 (kem) + 1 (aead) + 2 (ct_len)
 
 /// Parsed envelope header metadata (inspectable before decryption for routing / CBOM telemetry).
 ///
-/// The fields are unauthenticated until [`Envelope::open`] (or a keyring open) succeeds.
+/// All fields are **unauthenticated** until decryption succeeds via [`Envelope::open`],
+/// [`Envelope::open_auto`], or [`crate::KemKeyring`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct EnvelopeHeader {
@@ -44,10 +58,29 @@ pub struct EnvelopeHeader {
     kem: KemAlgorithm,
     aead: AeadAlgorithm,
     kem_ct_len: usize,
+    flags: u8,
+    kid: Option<KeyId>,
 }
 
 impl EnvelopeHeader {
-    /// Envelope wire format version (currently `1`).
+    pub(crate) const fn new_v2(
+        kem: KemAlgorithm,
+        aead: AeadAlgorithm,
+        kem_ct_len: usize,
+        flags: u8,
+        kid: Option<KeyId>,
+    ) -> Self {
+        Self {
+            version: ENVELOPE_VERSION_V2,
+            kem,
+            aead,
+            kem_ct_len,
+            flags,
+            kid,
+        }
+    }
+
+    /// Envelope wire format version (`1` for QAEN v1, `2` for QAEN v2).
     #[inline]
     pub const fn version(&self) -> u8 {
         self.version
@@ -69,6 +102,62 @@ impl EnvelopeHeader {
     #[inline]
     pub const fn kem_ct_len(&self) -> usize {
         self.kem_ct_len
+    }
+
+    /// QAEN v2 header flags byte (`0` for QAEN v1).
+    #[inline]
+    pub const fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    /// Unauthenticated 16-byte Key ID (`kid`), if present in a QAEN v2 header.
+    #[inline]
+    pub const fn kid(&self) -> Option<&KeyId> {
+        self.kid.as_ref()
+    }
+
+    /// Returns `true` if the header carries a 16-byte `kid`.
+    #[inline]
+    pub const fn has_kid(&self) -> bool {
+        self.kid.is_some()
+    }
+
+    /// Returns `true` if the QAEN v2 streaming flag bit is set (always `false` for one-shot envelopes).
+    #[inline]
+    pub const fn is_stream(&self) -> bool {
+        (self.flags & FLAG_STREAM) != 0
+    }
+}
+
+/// Unified parsed layout for QAEN v1 and QAEN v2 envelopes.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum ParsedEnvelope {
+    V1 {
+        header: EnvelopeHeader,
+        header_end: usize,
+        ciphertext_body_len: usize,
+    },
+    V2(v2::ParsedV2Layout),
+}
+
+impl ParsedEnvelope {
+    #[inline]
+    pub(crate) const fn header(&self) -> EnvelopeHeader {
+        match *self {
+            Self::V1 { header, .. } => header,
+            Self::V2(layout) => layout.header,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn ciphertext_body_len(&self) -> usize {
+        match *self {
+            Self::V1 {
+                ciphertext_body_len,
+                ..
+            } => ciphertext_body_len,
+            Self::V2(layout) => layout.ciphertext_body_len,
+        }
     }
 }
 
@@ -103,10 +192,99 @@ fn build_bound_aad(header_bytes: &[u8], caller_aad: &[u8]) -> Vec<u8> {
 pub struct Envelope;
 
 impl Envelope {
-    /// Inspects the envelope header metadata without decrypting.
+    /// Inspects the envelope header metadata (QAEN v1 or v2) without decrypting.
+    ///
+    /// Returned fields are **unauthenticated** until `open` / `open_auto` succeeds.
     pub fn inspect(envelope: &[u8]) -> Result<EnvelopeHeader> {
-        let (hdr, _header_end) = parse_header(envelope)?;
-        Ok(hdr)
+        Ok(parse_envelope(envelope)?.header())
+    }
+
+    /// Alias of [`Self::inspect`] emphasizing that QAEN v2 metadata (`flags`, optional `kid`)
+    /// is unauthenticated prior to decryption.
+    pub fn inspect_detailed(envelope: &[u8]) -> Result<EnvelopeHeader> {
+        Self::inspect(envelope)
+    }
+
+    /// Computes the deterministic 16-byte QAEN v2 Key ID for `recipient`:
+    /// `SHA3-256("QAEN2/kid" || SHA3-256("QAEN2/pk" || kem_be || raw_ek))[..16]`.
+    pub fn derive_kid(recipient: &AgilePublicKey) -> KeyId {
+        v2::derive_kid(recipient)
+    }
+
+    /// Computes the deterministic 16-byte QAEN v2 Key ID for `secret`.
+    pub fn derive_kid_from_secret(secret: &AgileSecretKey) -> Result<KeyId> {
+        v2::derive_kid_from_secret(secret)
+    }
+
+    /// Encrypts `plaintext` into a **QAEN v2** one-shot envelope using caller-supplied `rng`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_v2_with_rng<R: CryptoRng>(
+        policy: SecurityPolicy,
+        recipient: &AgilePublicKey,
+        aead: AeadAlgorithm,
+        kid_mode: KidMode,
+        options: EnvelopeOptions,
+        plaintext: &[u8],
+        associated_data: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>> {
+        v2::seal_v2_with_rng(
+            policy,
+            recipient,
+            aead,
+            kid_mode,
+            options,
+            plaintext,
+            associated_data,
+            rng,
+        )
+    }
+
+    /// Encrypts `plaintext` into a **QAEN v2** one-shot envelope using the OS CSPRNG and
+    /// default [`EnvelopeOptions`].
+    #[cfg(feature = "os-rng")]
+    pub fn seal_v2(
+        policy: SecurityPolicy,
+        recipient: &AgilePublicKey,
+        aead: AeadAlgorithm,
+        kid_mode: KidMode,
+        plaintext: &[u8],
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>> {
+        Self::seal_v2_with_options(
+            policy,
+            recipient,
+            aead,
+            kid_mode,
+            EnvelopeOptions::default(),
+            plaintext,
+            associated_data,
+        )
+    }
+
+    /// Encrypts `plaintext` into a **QAEN v2** one-shot envelope using the OS CSPRNG and
+    /// explicit [`EnvelopeOptions`].
+    #[cfg(feature = "os-rng")]
+    pub fn seal_v2_with_options(
+        policy: SecurityPolicy,
+        recipient: &AgilePublicKey,
+        aead: AeadAlgorithm,
+        kid_mode: KidMode,
+        options: EnvelopeOptions,
+        plaintext: &[u8],
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut rng = OsRng;
+        Self::seal_v2_with_rng(
+            policy,
+            recipient,
+            aead,
+            kid_mode,
+            options,
+            plaintext,
+            associated_data,
+            &mut rng,
+        )
     }
 
     /// Encrypts `plaintext` for `recipient` under `policy` using caller-supplied `rng`,
@@ -189,90 +367,167 @@ impl Envelope {
         )
     }
 
-    /// Decrypts an `envelope` with `recipient_secret`, enforcing `policy` and verifying `aad`.
+    /// Decrypts a QAEN v1 or v2 `envelope` with `recipient_secret`, enforcing `policy` and
+    /// verifying `aad`.
     ///
     /// Validation order:
-    /// 1. Parse the envelope header (`InvalidCiphertext`, `UnsupportedVersion`, or
-    ///    `UnsupportedAlgorithm`).
+    /// 1. Parse the envelope header (`InvalidCiphertext`, `UnsupportedVersion`,
+    ///    `UnsupportedAlgorithm`, or `InvalidLength` for non-canonical v2 `encLen`).
     /// 2. Validate the envelope KEM algorithm against `policy` (`PolicyViolation`).
     /// 3. Validate `recipient_secret`'s algorithm against `policy` (`PolicyViolation`).
     /// 4. Check algorithm match (`InvalidDecapsulationKey`).
-    /// 5. Validate KEM ciphertext length (`InvalidLength`) and perform KEM decapsulation + AEAD
-    ///    authentication (`AuthenticationFailed`).
+    /// 5. Validate KEM ciphertext length (`InvalidLength`) and perform KEM decapsulation +
+    ///    (for v2) constant-time commitment check + AEAD authentication (`AuthenticationFailed`).
     pub fn open(
         policy: SecurityPolicy,
         recipient_secret: &AgileSecretKey,
         envelope: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        let (hdr, header_end) = parse_header(envelope)?;
+        Self::open_auto(
+            policy,
+            recipient_secret,
+            EnvelopeOptions::legacy_compat(),
+            envelope,
+            aad,
+        )
+    }
+
+    /// Decrypts a QAEN v1 or v2 `envelope` with `recipient_secret`, enforcing both `policy` and
+    /// `options` (version, AEAD, `kid` presence, and size bounds) prior to key operations.
+    pub fn open_auto(
+        policy: SecurityPolicy,
+        recipient_secret: &AgileSecretKey,
+        options: EnvelopeOptions,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        let parsed = parse_envelope(envelope)?;
+        let hdr = parsed.header();
+        options.validate_open(&hdr, parsed.ciphertext_body_len(), aad.len())?;
         policy.validate_kem(hdr.kem)?;
         policy.validate_kem(recipient_secret.algorithm())?;
         if recipient_secret.algorithm() != hdr.kem {
             return Err(Error::InvalidDecapsulationKey);
         }
 
-        let header_bytes = &envelope[..header_end];
-        let aead_ct = &envelope[header_end..];
-        let bound_aad = build_bound_aad(header_bytes, aad);
-
-        decrypt_with_key(
-            policy,
-            recipient_secret,
-            hdr.aead,
-            header_bytes,
-            aead_ct,
-            &bound_aad,
-            &mut None,
-        )
+        match parsed {
+            ParsedEnvelope::V1 { header_end, .. } => {
+                let header_bytes = &envelope[..header_end];
+                let aead_ct = &envelope[header_end..];
+                let bound_aad = build_bound_aad(header_bytes, aad);
+                decrypt_with_key(
+                    policy,
+                    recipient_secret,
+                    hdr.aead,
+                    header_bytes,
+                    aead_ct,
+                    &bound_aad,
+                    &mut None,
+                )
+            }
+            ParsedEnvelope::V2(layout) => {
+                let pk_hash = v2::pk_hash_from_secret(recipient_secret)?;
+                v2::decrypt_v2_with_key(
+                    policy,
+                    recipient_secret,
+                    &pk_hash,
+                    layout,
+                    envelope,
+                    aad,
+                    &mut None,
+                )
+            }
+        }
     }
 
     /// Attempts decryption across a keyring of active/previous keys for zero-downtime key rotation
     /// and algorithm migration (e.g., transitioning from `ML-KEM-768` to `X-Wing` or `ML-KEM-1024`).
     ///
-    /// Parses the envelope header once and builds the bound AAD on the first matching key.
-    /// Tries at most [`DEFAULT_MAX_KEYRING_ATTEMPTS`] keys matching the envelope's KEM algorithm.
-    /// For indexed multi-algorithm storage, unknown-frame tolerance, and configurable attempt
-    /// budgets, use [`crate::KemKeyring`].
+    /// Supports both QAEN v1 and QAEN v2 envelopes. Tries at most [`DEFAULT_MAX_KEYRING_ATTEMPTS`]
+    /// keys matching the envelope's KEM algorithm. For O(1) `kid`-indexed lookup, unknown-frame
+    /// tolerance, and configurable attempt budgets, use [`crate::KemKeyring`].
     pub fn open_with_keyring(
         policy: SecurityPolicy,
         keyring: &[&AgileSecretKey],
         envelope: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        let (hdr, header_end) = parse_header(envelope)?;
+        Self::open_auto_with_keyring(
+            policy,
+            keyring,
+            EnvelopeOptions::legacy_compat(),
+            envelope,
+            aad,
+        )
+    }
+
+    /// Attempts decryption across a slice of keys for QAEN v1 or v2 envelopes while enforcing
+    /// `options` before attempting any decapsulation.
+    pub fn open_auto_with_keyring(
+        policy: SecurityPolicy,
+        keyring: &[&AgileSecretKey],
+        options: EnvelopeOptions,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        let parsed = parse_envelope(envelope)?;
+        let hdr = parsed.header();
+        options.validate_open(&hdr, parsed.ciphertext_body_len(), aad.len())?;
         policy.validate_kem(hdr.kem)?;
 
-        let expected_ct_len = hdr.kem.ciphertext_len();
-        if hdr.kem_ct_len != expected_ct_len {
-            return Err(Error::InvalidLength {
-                expected: expected_ct_len,
-                actual: hdr.kem_ct_len,
-            });
-        }
+        match parsed {
+            ParsedEnvelope::V1 { header_end, .. } => {
+                let expected_ct_len = hdr.kem.ciphertext_len();
+                if hdr.kem_ct_len != expected_ct_len {
+                    return Err(Error::InvalidLength {
+                        expected: expected_ct_len,
+                        actual: hdr.kem_ct_len,
+                    });
+                }
 
-        let header_bytes = &envelope[..header_end];
-        let aead_ct = &envelope[header_end..];
-        let mut bound_aad = None;
-        let mut spare = None;
-        for key in keyring
-            .iter()
-            .filter(|key| key.algorithm() == hdr.kem)
-            .take(DEFAULT_MAX_KEYRING_ATTEMPTS)
-        {
-            if let Ok(pt) = decrypt_with_key(
-                policy,
-                key,
-                hdr.aead,
-                header_bytes,
-                aead_ct,
-                bound_aad.get_or_insert_with(|| build_bound_aad(header_bytes, aad)),
-                &mut spare,
-            ) {
-                return Ok(pt);
+                let header_bytes = &envelope[..header_end];
+                let aead_ct = &envelope[header_end..];
+                let mut bound_aad = None;
+                let mut spare = None;
+                for key in keyring
+                    .iter()
+                    .filter(|key| key.algorithm() == hdr.kem)
+                    .take(DEFAULT_MAX_KEYRING_ATTEMPTS)
+                {
+                    if let Ok(pt) = decrypt_with_key(
+                        policy,
+                        key,
+                        hdr.aead,
+                        header_bytes,
+                        aead_ct,
+                        bound_aad.get_or_insert_with(|| build_bound_aad(header_bytes, aad)),
+                        &mut spare,
+                    ) {
+                        return Ok(pt);
+                    }
+                }
+                Err(Error::AuthenticationFailed)
+            }
+            ParsedEnvelope::V2(layout) => {
+                let mut spare = None;
+                for key in keyring
+                    .iter()
+                    .filter(|key| key.algorithm() == hdr.kem)
+                    .take(DEFAULT_MAX_KEYRING_ATTEMPTS)
+                {
+                    let Ok(pk_hash) = v2::pk_hash_from_secret(key) else {
+                        continue;
+                    };
+                    if let Ok(pt) = v2::decrypt_v2_with_key(
+                        policy, key, &pk_hash, layout, envelope, aad, &mut spare,
+                    ) {
+                        return Ok(pt);
+                    }
+                }
+                Err(Error::AuthenticationFailed)
             }
         }
-        Err(Error::AuthenticationFailed)
     }
 }
 
@@ -319,6 +574,28 @@ pub(crate) fn decrypt_with_key(
     Ok(plaintext.into_vec())
 }
 
+pub(crate) fn parse_envelope(envelope: &[u8]) -> Result<ParsedEnvelope> {
+    // Both QAEN v1 (min 26 bytes) and QAEN v2 (min 59 bytes) require at least 26 bytes.
+    // Checking the 26-byte minimum before inspecting the version byte preserves exact v1
+    // `InvalidCiphertext` precedence for truncated 5..25-byte frames carrying unknown versions.
+    if envelope.len() < FIXED_HEADER_LEN + 16 || &envelope[0..4] != ENVELOPE_MAGIC {
+        return Err(Error::InvalidCiphertext);
+    }
+    match envelope[4] {
+        ENVELOPE_VERSION => {
+            let (header, header_end) = parse_header(envelope)?;
+            let ciphertext_body_len = envelope.len() - header_end - header.aead.tag_len();
+            Ok(ParsedEnvelope::V1 {
+                header,
+                header_end,
+                ciphertext_body_len,
+            })
+        }
+        ENVELOPE_VERSION_V2 => Ok(ParsedEnvelope::V2(v2::parse_header_v2(envelope)?)),
+        _ => Err(Error::UnsupportedVersion),
+    }
+}
+
 pub(crate) fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
     if envelope.len() < FIXED_HEADER_LEN + 16 {
         return Err(Error::InvalidCiphertext);
@@ -347,6 +624,8 @@ pub(crate) fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader, usize)> {
             kem,
             aead,
             kem_ct_len,
+            flags: 0,
+            kid: None,
         },
         header_end,
     ))
@@ -534,7 +813,7 @@ mod tests {
 
                 // Unsupported version and unknown algorithm IDs are separated from auth errors
                 let mut bad_ver = ct.clone();
-                bad_ver[4] = 0x02;
+                bad_ver[4] = 0x03;
                 assert_eq!(Envelope::inspect(&bad_ver), Err(Error::UnsupportedVersion));
                 let mut bad_kem = ct.clone();
                 bad_kem[5] = 0xFF;
