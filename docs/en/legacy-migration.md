@@ -2,7 +2,7 @@
 
 We built QuantAegis to help existing systems move away from quantum-vulnerable public-key cryptography in stages while keeping data available. This guide takes stored records whose data keys are protected by RSA and moves them to X-Wing.
 
-During the transition, **use your existing cryptography library to read the old format and QuantAegis to read the new one**. The SDK creates and opens QuantAegis `QAEN` v1 envelopes. Your application handles the original reader, format selection, and replacement of stored records. [Envelope format](architecture.md)
+During the transition, **use your existing cryptography library to read the old format and QuantAegis to read the new one**. The SDK creates and opens QuantAegis `QAEN` v1/v2 envelopes (including streaming v2 for large payloads). Your application handles the original reader, format selection, and replacement of stored records. [Envelope format](architecture.md)
 
 ## Decide what to migrate
 

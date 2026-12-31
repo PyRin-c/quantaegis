@@ -8,7 +8,7 @@ QuantAegis implements revision 11 of the Internet-Draft. The public key is 1,216
 
 In Rust, use `xwing::EncapsulationKey::validate_bytes` to check the public key length and ML-KEM component without copying the key. `xwing::DecapsulationKey::validate_bytes` checks that the private seed is 32 bytes long.
 
-Agile KEM keys and `QAEN` v1 envelopes store the draft-11 identifier `0x0201`. If the final RFC is incompatible, it will use a new identifier and `0x0201` will remain readable for draft-11 data. [Release compatibility policy](https://github.com/PyRin-c/quantaegis/blob/main/RELEASING.md#4-draft-standard-compatibility-policy)
+Agile KEM keys and `QAEN` v1/v2 envelopes store the draft-11 identifier `0x0201`. If the final RFC is incompatible, it will use a new identifier and `0x0201` will remain readable for draft-11 data. [Release compatibility policy](https://github.com/PyRin-c/quantaegis/blob/main/RELEASING.md#4-draft-standard-compatibility-policy)
 
 ```python
 from quantaegis import XWing

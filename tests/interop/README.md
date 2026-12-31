@@ -4,8 +4,9 @@ Run the suites from the repository root with Rust 1.88 or newer.
 
 | Peer | Operations | Key exchange | Execution |
 | --- | --- | --- | --- |
-| Go stdlib 1.27.4 | ML-KEM-768/1024, ML-DSA-44/65/87 | Raw public keys and a Go decapsulation seed | PR and main CI |
+| Go stdlib 1.27.4 | ML-KEM-768/1024, ML-DSA-44/65/87, HPKE Base (`crypto/hpke`: `ML-KEM-768` `0x0041`, `MLKEM768-X25519` `0x647A`) | Raw public keys, Go decapsulation seed, and HPKE `enc`/`ct` (`tests/interop/go_hpke_interop.go`) | PR and main CI |
 | OpenSSL 3.5 LTS default provider | ML-KEM-512/768/1024, ML-DSA-44/65/87, all six SLH-DSA-SHAKE sets | SPKI and PKCS#8 in DER and PEM | PR and main CI |
+| OpenSSL 3.6+ / 4.x `openssl cms` | RFC 9629 / RFC 9936 CMS `AuthEnvelopedData` + `KEMRecipientInfo` (ML-KEM-768/1024, SKI + UKM + `IssuerAndSerialNumber`, DER & PEM) | X.509 certificates, PKCS#8 PEM, and CMS DER / PEM (`tests/cms_rfc9936.rs`) | Local strict (`QUANTAEGIS_CMS_OPENSSL_INTEROP_STRICT=1`); verbatim RFC 9936 Appendix C vector runs in PR and main CI |
 | RustCrypto `ml-kem` 0.3.4, `ml-dsa` 0.1.2, `x-wing` 0.1.1 | ML-KEM-512/768/1024, ML-DSA-44/65/87, X-Wing | SPKI and seed-only PKCS#8 in DER and PEM for ML-KEM and ML-DSA. Raw keys and ciphertexts for X-Wing. | PR and main CI |
 | Bouncy Castle Java `bcprov-jdk18on` 1.87 | RFC 10073 MLDSA65-Ed25519-SHA512 | Raw public keys and signatures | Local opt-in, candidate for weekly CI |
 
@@ -13,6 +14,8 @@ Run the suites from the repository root with Rust 1.88 or newer.
 cargo run --locked --release -p xtask -- interop --strict
 cargo run --locked --release -p xtask -- interop --backend openssl --strict
 cargo test --locked --manifest-path tests/interop/rustcrypto/Cargo.toml --release
+QUANTAEGIS_HPKE_GO_INTEROP_STRICT=1 cargo test --locked -p quantaegis-sdk --features hpke --test hpke_base
+QUANTAEGIS_CMS_OPENSSL_INTEROP_STRICT=1 cargo test --locked -p quantaegis-sdk --features cms --test cms_rfc9936
 ```
 
 Use Go 1.26 or newer for full stdlib coverage. With an earlier Go release that includes ML-KEM, the default Go command can skip ML-DSA locally when strict mode is off.

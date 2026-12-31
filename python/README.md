@@ -56,6 +56,8 @@ assert Envelope.open_with_keyring([xwing_sk, old_sk], legacy_packet, aad=b"recor
 assert Envelope.open_with_keyring([xwing_sk, old_sk], new_packet, aad=b"record-2") == b"new-record"
 ```
 
+For new deployments, `Envelope.seal_v2` / `Envelope.open_auto` add recipient public-key binding, key commitment, optional 16-byte `kid` (with O(1) lookup in `KemKeyring`), and default size bounds (`16 MiB` plaintext / `1 MiB` AAD). For large payloads, use `EnvelopeStreamSealer` / `EnvelopeStreamOpener` (or `seal_stream_iter` / `open_stream_iter`) and treat yielded chunks as provisional until `finish()` confirms EOF. For external standard interop, use `HpkeBase` (RFC 9180 Base one-shot) or `CmsAuthEnvelopedData` (RFC 9629 / RFC 9936 multi-recipient CMS DER & PEM).
+
 ### Key Encapsulation (ML-KEM-768 & X-Wing)
 
 ```python
@@ -110,7 +112,9 @@ assert algorithm == "ML-KEM-768" and decoded_ek == ek
 | **FIPS 205** | `SlhDsaShake128s/f`, `SlhDsaShake192s/f`, `SlhDsaShake256s/f` | Stateless Hash-Based Signature |
 | **RFC 10073** | `MlDsa65Ed25519` (`id-MLDSA65-Ed25519-SHA512`) | Composite Hybrid Signature |
 | **RFC 5958 / 9881 / 9909 / 9935** | `ml_kem_*`, `ml_dsa_*`, `slh_dsa_*` SPKI & PKCS#8 codecs | Standard PEM / DER Key Interchange |
-| **Migration SDK** | `Envelope`, `AgileKem`, `AgileSignature`, `SecurityPolicy` | Crypto-Agility, AEAD Envelopes & Keyrings |
+| **RFC 9180 / `draft-ietf-hpke-pq-05`** | `HpkeBase` (`ML-KEM-768`, `MLKEM768-X25519` + `HKDF-SHA256` + `AES-256-GCM`) | Experimental One-Shot Standard Interop |
+| **RFC 9629 / 9936 / 5083 / 5084 / 3394** | `CmsAuthEnvelopedData` (ML-KEM-512/768/1024 + `HKDF-SHA256` + `AES-KW` + `AES-GCM`, DER & PEM) | Standards-Track Multi-Recipient CMS |
+| **Migration SDK** | `Envelope` (`QAEN` v1/v2), `EnvelopeStreamSealer` / `EnvelopeStreamOpener` (`seal_stream_iter` / `open_stream_iter`), `KemKeyring` (O(1) `kid`), `AgileKem`, `AgileSignature`, `SignatureKeyring`, `SecurityPolicy` | Crypto-Agility, Streaming AEAD & Keyrings |
 
 ## Security & Memory Hygiene Notes
 
