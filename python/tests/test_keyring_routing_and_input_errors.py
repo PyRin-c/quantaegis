@@ -416,6 +416,18 @@ def test_codec_wrong_length_keys_and_seeds() -> None:
         ml_dsa_seed_to_pkcs8_pem("ml-dsa-65", b"\x00" * 31)
     with pytest.raises(InvalidKeyError):
         ml_dsa_seed_to_pkcs8_der("ml-dsa-65", b"\x00" * 33)
+
+    # Passing an expanded private key from keygen() fails with actionable seed guidance.
+    _, kem_dk = MlKem768.keygen()
+    with pytest.raises(InvalidKeyError, match=r"expanded ML-KEM-768 decapsulation key"):
+        ml_kem_seed_to_pkcs8_pem("ml-kem-768", kem_dk)
+    with pytest.raises(InvalidKeyError, match=r"expanded ML-KEM-768 decapsulation key"):
+        ml_kem_seed_to_pkcs8_der("ml-kem-768", kem_dk)
+    _, dsa_sk = MlDsa65.keygen()
+    with pytest.raises(InvalidKeyError, match=r"expanded ML-DSA-65 signing key"):
+        ml_dsa_seed_to_pkcs8_pem("ml-dsa-65", dsa_sk)
+    with pytest.raises(InvalidKeyError, match=r"expanded ML-DSA-65 signing key"):
+        ml_dsa_seed_to_pkcs8_der("ml-dsa-65", dsa_sk)
     with pytest.raises(InvalidKeyError):
         ml_kem_public_to_spki_pem("ml-kem-768", b"\x00" * 10)
     with pytest.raises(InvalidKeyError):

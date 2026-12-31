@@ -133,11 +133,22 @@ def ml_kem_public_to_spki_der(algorithm: str, raw_ek: bytes) -> bytes: ...
 def ml_kem_public_from_spki_der(
     der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def ml_kem_seed_to_pkcs8_pem(algorithm: str, seed: bytes) -> str: ...
+def ml_kem_seed_to_pkcs8_pem(algorithm: str, seed: bytes) -> str:
+    """Encodes a 64-byte ML-KEM ``(d || z)`` CSPRNG seed to RFC 9935 PKCS#8 PEM.
+
+    Do not pass an expanded decapsulation key from ``MlKem*.keygen()``; generate a
+    64-byte CSPRNG seed instead and expand it via ``ml_kem_private_from_pkcs8_pem``.
+    """
+
 def ml_kem_private_from_pkcs8_pem(
     pem: str, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def ml_kem_seed_to_pkcs8_der(algorithm: str, seed: bytes) -> bytes: ...
+def ml_kem_seed_to_pkcs8_der(algorithm: str, seed: bytes) -> bytes:
+    """Encodes a 64-byte ML-KEM ``(d || z)`` CSPRNG seed to RFC 9935 PKCS#8 DER.
+
+    Do not pass an expanded decapsulation key from ``MlKem*.keygen()``.
+    """
+
 def ml_kem_private_from_pkcs8_der(
     der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
@@ -150,11 +161,22 @@ def ml_dsa_public_to_spki_der(algorithm: str, raw_pk: bytes) -> bytes: ...
 def ml_dsa_public_from_spki_der(
     der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def ml_dsa_seed_to_pkcs8_pem(algorithm: str, seed: bytes) -> str: ...
+def ml_dsa_seed_to_pkcs8_pem(algorithm: str, seed: bytes) -> str:
+    """Encodes a 32-byte ML-DSA CSPRNG seed to RFC 9881 PKCS#8 PEM.
+
+    Do not pass an expanded signing key from ``MlDsa*.keygen()``; generate a
+    32-byte CSPRNG seed, derive the key pair with ``MlDsa*.from_seed(seed)``, and
+    pass that seed here.
+    """
+
 def ml_dsa_private_from_pkcs8_pem(
     pem: str, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...
-def ml_dsa_seed_to_pkcs8_der(algorithm: str, seed: bytes) -> bytes: ...
+def ml_dsa_seed_to_pkcs8_der(algorithm: str, seed: bytes) -> bytes:
+    """Encodes a 32-byte ML-DSA CSPRNG seed to RFC 9881 PKCS#8 DER.
+
+    Do not pass an expanded signing key from ``MlDsa*.keygen()``.
+    """
 def ml_dsa_private_from_pkcs8_der(
     der: bytes, *, policy: str = "cryptrec_category3_plus"
 ) -> tuple[str, bytes]: ...

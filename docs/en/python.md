@@ -46,4 +46,19 @@ Before checking the authentication tag, `Envelope.open` checks the envelope head
 
 Python DER/PEM encoders use the permissive policy. For example, exporting an ML-KEM-512 public key to PEM succeeds, but loading it under the default policy raises `PolicyViolationError`. Pass an explicit policy to the decoder when your application accepts that algorithm. The public-key inspection helpers on `AgileKem` and `AgileSignature` default to `permissive`.
 
+For RFC 9935 / RFC 9881 seed-only PKCS#8 export, pass a CSPRNG seed rather than the expanded private key returned by `keygen()` (which raises `InvalidKeyError` with guidance):
+
+```python
+import os
+from quantaegis import MlDsa65, ml_dsa_seed_to_pkcs8_pem, ml_kem_seed_to_pkcs8_pem, ml_kem_private_from_pkcs8_pem
+
+dsa_seed = os.urandom(32)
+dsa_pk, dsa_sk = MlDsa65.from_seed(dsa_seed)
+dsa_pkcs8_pem = ml_dsa_seed_to_pkcs8_pem("ml-dsa-65", dsa_seed)
+
+kem_seed = os.urandom(64)
+kem_pkcs8_pem = ml_kem_seed_to_pkcs8_pem("ml-kem-768", kem_seed)
+_, kem_dk = ml_kem_private_from_pkcs8_pem(kem_pkcs8_pem)
+```
+
 Signing and verification accept a context of up to 255 bytes. An overlong context raises `QuantAegisError`, and a malformed verification key raises `InvalidKeyError`. Python owns immutable `bytes` and `str` objects holding keys, shared secrets, decrypted plaintext or private-key PEM. The library cannot wipe these objects. Minimize their lifetime and copies. [Encryption tutorial](encrypt.md) · [Signing tutorial](sign.md)

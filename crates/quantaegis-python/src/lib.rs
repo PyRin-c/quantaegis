@@ -197,6 +197,44 @@ fn exact_key_seed<'a, const N: usize>(bytes: &'a [u8], name: &str) -> PyResult<&
     exact_bytes(bytes, name, InvalidKeyError::new_err)
 }
 
+/// Validates a 64-byte ML-KEM `(d || z)` seed for RFC 9935 PKCS#8 encoding, adding an
+/// actionable hint when the caller passes an expanded decapsulation key from `keygen()`.
+fn exact_ml_kem_pkcs8_seed(alg: KemAlgorithm, bytes: &[u8]) -> PyResult<&[u8; 64]> {
+    bytes.try_into().map_err(|_| {
+        if bytes.len() == alg.decapsulation_key_len() {
+            InvalidKeyError::new_err(format!(
+                "invalid seed length: expected 64, got {} (this matches an expanded {} decapsulation key from keygen(); RFC 9935 seed-only PKCS#8 encoding requires a 64-byte CSPRNG seed (d || z) — generate 64 random bytes, encode with ml_kem_seed_to_pkcs8_*, and expand via ml_kem_private_from_pkcs8_*)",
+                bytes.len(),
+                alg.name(),
+            ))
+        } else {
+            InvalidKeyError::new_err(length_mismatch("seed", 64, bytes.len()))
+        }
+    })
+}
+
+/// Validates a 32-byte ML-DSA seed `xi` for RFC 9881 PKCS#8 encoding, adding an actionable
+/// hint when the caller passes an expanded signing key from `keygen()`.
+fn exact_ml_dsa_pkcs8_seed(alg: SignatureAlgorithm, bytes: &[u8]) -> PyResult<&[u8; 32]> {
+    let expanded_sk_len = match alg {
+        SignatureAlgorithm::MlDsa44 => Some(quantaegis_ml_dsa::ml_dsa_44::SK_LEN),
+        SignatureAlgorithm::MlDsa65 => Some(quantaegis_ml_dsa::ml_dsa_65::SK_LEN),
+        SignatureAlgorithm::MlDsa87 => Some(quantaegis_ml_dsa::ml_dsa_87::SK_LEN),
+        _ => None,
+    };
+    bytes.try_into().map_err(|_| {
+        if expanded_sk_len == Some(bytes.len()) {
+            InvalidKeyError::new_err(format!(
+                "invalid seed length: expected 32, got {} (this matches an expanded {} signing key from keygen(); RFC 9881 seed-only PKCS#8 encoding requires a 32-byte CSPRNG seed — generate 32 random bytes, derive the key pair with from_seed(seed), and pass that 32-byte seed here)",
+                bytes.len(),
+                alg.name(),
+            ))
+        } else {
+            InvalidKeyError::new_err(length_mismatch("seed", 32, bytes.len()))
+        }
+    })
+}
+
 /// Heap byte buffer holding secret material (wire-format secret keys, PKCS#8 DER, decrypted
 /// plaintext). Zeroized on drop, so every exit path (success, `?` early return, or unwinding)
 /// clears the binding's private copy.
@@ -1564,7 +1602,7 @@ fn ml_kem_seed_to_pkcs8_pem(
     seed: &[u8],
 ) -> PyResult<Py<PyString>> {
     let alg = parse_rfc9935_alg(algorithm)?;
-    let seed_arr = exact_key_seed::<64>(seed, "seed")?;
+    let seed_arr = exact_ml_kem_pkcs8_seed(alg, seed)?;
     let pem =
         SecretString(rfc9935::encode_pkcs8_seed_pem(alg, seed_arr).map_err(map_serialization_err)?);
     Ok(PyString::new(py, &pem).unbind())
@@ -1590,7 +1628,7 @@ fn ml_kem_private_from_pkcs8_pem(
 #[pyfunction]
 fn ml_kem_seed_to_pkcs8_der(py: Python<'_>, algorithm: &str, seed: &[u8]) -> PyResult<Py<PyBytes>> {
     let alg = parse_rfc9935_alg(algorithm)?;
-    let seed_arr = exact_key_seed::<64>(seed, "seed")?;
+    let seed_arr = exact_ml_kem_pkcs8_seed(alg, seed)?;
     let der =
         SecretVec(rfc9935::encode_pkcs8_seed_der(alg, seed_arr).map_err(map_serialization_err)?);
     Ok(PyBytes::new(py, &der).unbind())
@@ -1968,7 +2006,7 @@ fn ml_dsa_seed_to_pkcs8_pem(
     seed: &[u8],
 ) -> PyResult<Py<PyString>> {
     let alg = parse_rfc9881_alg(algorithm)?;
-    let seed_arr = exact_key_seed::<32>(seed, "seed")?;
+    let seed_arr = exact_ml_dsa_pkcs8_seed(alg, seed)?;
     let pem =
         SecretString(rfc9881::encode_pkcs8_seed_pem(alg, seed_arr).map_err(map_serialization_err)?);
     Ok(PyString::new(py, &pem).unbind())
@@ -1994,7 +2032,7 @@ fn ml_dsa_private_from_pkcs8_pem(
 #[pyfunction]
 fn ml_dsa_seed_to_pkcs8_der(py: Python<'_>, algorithm: &str, seed: &[u8]) -> PyResult<Py<PyBytes>> {
     let alg = parse_rfc9881_alg(algorithm)?;
-    let seed_arr = exact_key_seed::<32>(seed, "seed")?;
+    let seed_arr = exact_ml_dsa_pkcs8_seed(alg, seed)?;
     let der =
         SecretVec(rfc9881::encode_pkcs8_seed_der(alg, seed_arr).map_err(map_serialization_err)?);
     Ok(PyBytes::new(py, &der).unbind())
