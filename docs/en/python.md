@@ -7,9 +7,9 @@ Import names from the public `quantaegis` module. Keys, packets, messages and si
 | `Envelope.generate_keypair("ml-kem-768")` | A tuple containing the serialized public key and secret key, in that order |
 | `Envelope.seal(public_key, plaintext, aad=..., aead=..., policy=...)` | QAEN v1 packet bytes for transmission |
 | `Envelope.seal_v2(public_key, plaintext, aad=..., aead=..., kid_mode=..., kid=..., policy=...)` | QAEN v2 packet bytes with recipient-key binding, commitment, and optional 16-byte `kid` |
-| `Envelope.open(secret_key, packet, aad=...)` / `Envelope.open_auto(...)` | Authenticated plaintext (QAEN v1 or v2; `open_auto` enforces version/AEAD/`kid`/size options). Failed authentication raises `DecryptionError` |
+| `Envelope.open(secret_key, packet, aad=...)` / `Envelope.open_auto(...)` | Authenticated plaintext (QAEN v1 or v2; `open` preserves v0.3.1 unbounded limits while `open_auto` enforces version/AEAD/`kid`/size options). Failed authentication raises `DecryptionError` |
 | `Envelope.inspect(packet)` / `Envelope.inspect_detailed(packet)` | Unauthenticated header metadata (`inspect` keeps the 3-tuple `(kem, aead, kem_ct_len)`; `inspect_detailed` adds `(version, ..., flags, kid)`) |
-| `HpkeBase.seal(public_key, plaintext, suite=..., info=..., aad=..., policy=...)` | Experimental IETF HPKE Base one-shot `(enc, ct_tag)` for `ML-KEM-768` or `MLKEM768-X25519` (accepts raw or `QAPK` keys; also `seal_concat` / `open_concat`) |
+| `HpkeBase.seal(public_key, plaintext, suite=..., info=..., aad=..., policy=...)` | Experimental IETF HPKE Base one-shot `(enc, ct_tag)` for `ML-KEM-768` (expanded 2,400-byte DK for `open`, not 64-byte standard seed) or `MLKEM768-X25519` (32-byte seed); accepts raw or `QAPK`/`QASK` keys (also `seal_concat` / `open_concat`) |
 | `MlDsa65.sign(signing_key, message, ctx=...)` | Signature bytes |
 | `MlDsa65.verify(verify_key, message, signature, ctx=...)` | `None` on success. A mismatched signature raises `VerificationError` |
 

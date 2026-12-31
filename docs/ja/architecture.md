@@ -39,4 +39,6 @@
 - `ML-KEM-768 / HKDF-SHA256 / AES-256-GCM`（`0x0041 / 0x0001 / 0x0002`、`Nenc = 1088`）
 - `MLKEM768-X25519 / HKDF-SHA256 / AES-256-GCM`（`0x647A / 0x0001 / 0x0002`、`Nenc = 1120`）
 
-`HpkeBase` は RFC 9180 標準の labeled key schedule を厳守して `QAEN` の ID や KDF を流用せず、Go 標準ライブラリ `crypto/hpke` との双方向相互運用テストで検証されています。鍵更新時は先に読み込み側を配備してから書き込み側を `QAEN` v2 へ移行・ポリシー厳格化してください。[Rust のエンベロープ仕様](../rustdoc/quantaegis_sdk/envelope/index.html) · [Python の呼び出し方](python.md) · [JS/WASM の使い方](wasm.md)
+`HpkeBase` は RFC 9180 標準の labeled key schedule を厳守して `QAEN` の ID や KDF を流用せず、Go 標準ライブラリ `crypto/hpke` との双方向相互運用テストで検証されています。秘密鍵表現の違いに注意してください：`MLKEM768-X25519` は 32 バイトのシードをそのまま扱う一方、QuantAegis の `ML-KEM-768` 秘密鍵は FIPS 203 の展開済み 2,400 バイト復号鍵であり（HPKE の `open` にはそのまま利用可能）、標準 HPKE の 64 バイト秘密シードとしては出力できません。
+
+`QAEN` のサイズ上限について、既存の `Envelope::open` / `open_with_keyring` / `KemKeyring::open` は `v0.3.1` 互換のため v1/v2 ともに既定の 16 MiB / 1 MiB 上限を課しません。上限やバージョン・`kid` 必須条件を強制する場合は `open_auto` / `open_with_options`（JS/WASM では `openAuto` / `createKeyring().open(...)`）を使ってください。鍵更新時は先に読み込み側を配備してから書き込み側を `QAEN` v2 へ移行・ポリシー厳格化してください。[Rust のエンベロープ仕様](../rustdoc/quantaegis_sdk/envelope/index.html) · [Python の呼び出し方](python.md) · [JS/WASM の使い方](wasm.md)

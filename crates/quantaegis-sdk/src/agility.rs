@@ -202,7 +202,8 @@ enum SecretInner {
     MlKem512(Box<ml_kem_512::DecapsulationKey>),
     MlKem768(Box<ml_kem_768::DecapsulationKey>),
     MlKem1024(Box<ml_kem_1024::DecapsulationKey>),
-    XWing(xwing::DecapsulationKey),
+    // Boxed so `Vec<KemSlot>` reallocations in `KemKeyring` never relocate secret seed bytes.
+    XWing(Box<xwing::DecapsulationKey>),
 }
 
 impl AgileSecretKey {
@@ -240,7 +241,9 @@ impl AgileSecretKey {
             KemAlgorithm::MlKem1024 => SecretInner::MlKem1024(
                 ml_kem_1024::DecapsulationKey::from_bytes(bytes).map(Box::new)?,
             ),
-            KemAlgorithm::XWing => SecretInner::XWing(xwing::DecapsulationKey::from_bytes(bytes)?),
+            KemAlgorithm::XWing => {
+                SecretInner::XWing(xwing::DecapsulationKey::from_bytes(bytes).map(Box::new)?)
+            }
         };
         Ok(Self { inner })
     }
@@ -457,7 +460,10 @@ impl AgileKeyPair {
             }
             KemAlgorithm::XWing => {
                 let (ek, dk) = XWing::keygen(rng)?;
-                (PublicInner::XWing(Box::new(ek)), SecretInner::XWing(dk))
+                (
+                    PublicInner::XWing(Box::new(ek)),
+                    SecretInner::XWing(Box::new(dk)),
+                )
             }
         };
 

@@ -1621,37 +1621,37 @@ pub unsafe extern "C" fn quantaegis_wasm_kem_keyring_add_wire_key(
         return -1;
     };
 
-    match mode {
-        KidMode::Omit => {
-            let res = if ignore_unknown != 0 {
-                ring.add_wire_bytes_ignoring_unknown(policy, sk_bytes)
-            } else {
-                ring.add_wire_bytes(policy, sk_bytes)
-            };
-            match res {
-                Ok(KeyringInsertOutcome::Inserted { algorithm, .. }) => {
-                    if !kem_wire_id_out.is_null()
-                        && let Err(rc) = unsafe {
-                            write_u32_out(kem_wire_id_out, u32::from(algorithm.wire_id()))
-                        }
-                    {
-                        return rc;
-                    }
-                    0
+    if ignore_unknown != 0 {
+        match AgileSecretKey::wire_algorithm(sk_bytes) {
+            Ok(_) => {}
+            Err(Error::UnsupportedAlgorithm) if sk_bytes.len() > 7 => {
+                let wire_id = u16::from_be_bytes([sk_bytes[5], sk_bytes[6]]);
+                if !kem_wire_id_out.is_null()
+                    && let Err(rc) = unsafe { write_u32_out(kem_wire_id_out, u32::from(wire_id)) }
+                {
+                    return rc;
                 }
-                Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id }) => {
-                    if !kem_wire_id_out.is_null()
-                        && let Err(rc) =
-                            unsafe { write_u32_out(kem_wire_id_out, u32::from(wire_id)) }
-                    {
-                        return rc;
-                    }
-                    1
-                }
-                Ok(_) => -99,
-                Err(e) => map_err(e),
+                return 1;
             }
+            Err(Error::UnsupportedAlgorithm) => return -4,
+            Err(e) => return map_err(e),
         }
+    }
+
+    match mode {
+        KidMode::Omit => match ring.add_wire_bytes(policy, sk_bytes) {
+            Ok(KeyringInsertOutcome::Inserted { algorithm, .. }) => {
+                if !kem_wire_id_out.is_null()
+                    && let Err(rc) =
+                        unsafe { write_u32_out(kem_wire_id_out, u32::from(algorithm.wire_id())) }
+                {
+                    return rc;
+                }
+                0
+            }
+            Ok(_) => -99,
+            Err(e) => map_err(e),
+        },
         KidMode::Derived => {
             let dst = match unsafe { exact_out::<KEY_ID_LEN>(kid_out, kid_out_len) } {
                 Ok(v) => v,

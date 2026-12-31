@@ -103,6 +103,12 @@ const KEM_NAME_BY_WIRE_ID = new Map([
   [ML_KEM_1024.wireId, ML_KEM_1024.name],
   [X_WING.wireId, X_WING.name],
 ]);
+const KEM_CT_LEN_BY_WIRE_ID = new Map([
+  [ML_KEM_512.wireId, ML_KEM_512.ctLen],
+  [ML_KEM_768.wireId, ML_KEM_768.ctLen],
+  [ML_KEM_1024.wireId, ML_KEM_1024.ctLen],
+  [X_WING.wireId, X_WING.ctLen],
+]);
 
 const AES_256_GCM = Object.freeze({ wireId: 0x01, name: "AES-256-GCM" });
 const CHACHA20_POLY1305 = Object.freeze({ wireId: 0x02, name: "ChaCha20-Poly1305" });
@@ -215,6 +221,95 @@ function parseEnvelopeOptionsFlags(opts) {
     throw new RangeError("maxAadLen must be a valid non-negative 32-bit integer");
   }
   return { optFlags, allowedAead, maxPlaintextLen, maxAadLen };
+}
+
+function precheckOpenEnvelope(envBytes, aadBytes, envOpts, opName) {
+  if (envBytes.length < ENVELOPE_FIXED_HEADER_LEN + AEAD_TAG_LEN) {
+    throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+  }
+  if (
+    envBytes[0] !== 0x51 ||
+    envBytes[1] !== 0x41 ||
+    envBytes[2] !== 0x45 ||
+    envBytes[3] !== 0x4e
+  ) {
+    throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+  }
+  const version = envBytes[4];
+  let kemWireId;
+  let aeadWireId;
+  let encLen;
+  let hasKid = false;
+  let overhead;
+  if (version === 1) {
+    kemWireId = (envBytes[5] << 8) | envBytes[6];
+    aeadWireId = envBytes[7];
+    encLen = (envBytes[8] << 8) | envBytes[9];
+    if (!KEM_NAME_BY_WIRE_ID.has(kemWireId) || !AEAD_NAME_BY_WIRE_ID.has(aeadWireId)) {
+      throw new QuantAegisWasmError(-12, `${opName} failed: unsupported algorithm`);
+    }
+    overhead = ENVELOPE_FIXED_HEADER_LEN + encLen + AEAD_TAG_LEN;
+    if (envBytes.length < overhead) {
+      throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+    }
+  } else if (version === 2) {
+    const flags = envBytes[5];
+    if ((flags & 0x02) !== 0) {
+      throw new QuantAegisWasmError(-13, `${opName} failed: unsupported format version`);
+    }
+    if ((flags & ~0x01) !== 0) {
+      throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+    }
+    hasKid = (flags & 0x01) !== 0;
+    kemWireId = (envBytes[6] << 8) | envBytes[7];
+    aeadWireId = envBytes[8];
+    encLen = (envBytes[9] << 8) | envBytes[10];
+    if (!KEM_NAME_BY_WIRE_ID.has(kemWireId) || !AEAD_NAME_BY_WIRE_ID.has(aeadWireId)) {
+      throw new QuantAegisWasmError(-12, `${opName} failed: unsupported algorithm`);
+    }
+    if (encLen !== KEM_CT_LEN_BY_WIRE_ID.get(kemWireId)) {
+      throw new QuantAegisWasmError(-2, `${opName} failed: invalid buffer length`);
+    }
+    overhead = 11 + (hasKid ? KEY_ID_LEN : 0) + encLen + 32 + AEAD_TAG_LEN;
+    if (envBytes.length < overhead) {
+      throw new QuantAegisWasmError(-5, `${opName} failed: invalid ciphertext`);
+    }
+  } else {
+    throw new QuantAegisWasmError(-13, `${opName} failed: unsupported format version`);
+  }
+
+  if (
+    (version === 1 && (envOpts.optFlags & 0x01) === 0) ||
+    (version === 2 && (envOpts.optFlags & 0x02) === 0)
+  ) {
+    throw new QuantAegisWasmError(
+      -11,
+      `${opName} failed: algorithm violates active security policy`,
+    );
+  }
+  if (envOpts.allowedAead !== 0 && aeadWireId !== envOpts.allowedAead) {
+    throw new QuantAegisWasmError(
+      -11,
+      `${opName} failed: algorithm violates active security policy`,
+    );
+  }
+  if ((envOpts.optFlags & 0x04) !== 0 && !hasKid) {
+    throw new QuantAegisWasmError(
+      -11,
+      `${opName} failed: algorithm violates active security policy`,
+    );
+  }
+  if (aadBytes.length > envOpts.maxAadLen) {
+    throw new QuantAegisWasmError(-2, `${opName} failed: invalid buffer length`);
+  }
+  const bodyLen = envBytes.length - overhead;
+  if (bodyLen > envOpts.maxPlaintextLen) {
+    throw new QuantAegisWasmError(-2, `${opName} failed: invalid buffer length`);
+  }
+  if (envBytes.length > MAX_SLICE_LEN || bodyLen > MAX_SLICE_LEN) {
+    throw new RangeError("envelope length exceeds maximum WASM slice capacity");
+  }
+  return bodyLen;
 }
 
 function parseHpkeSuite(suite) {
@@ -1116,6 +1211,27 @@ export async function initQuantAegisWasm(wasmSource) {
       const pkBytes = asBytes(publicKey, "publicKey");
       const ptBytes = asBytes(plaintext, "plaintext");
       const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
+      if ((envOpts.optFlags & 0x02) === 0) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.sealV2 failed: algorithm violates active security policy",
+        );
+      }
+      if (envOpts.allowedAead !== 0 && aeadSpec.wireId !== envOpts.allowedAead) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.sealV2 failed: algorithm violates active security policy",
+        );
+      }
+      if ((envOpts.optFlags & 0x04) !== 0 && kidSpec.code === 0) {
+        throw new QuantAegisWasmError(
+          -11,
+          "Envelope.sealV2 failed: algorithm violates active security policy",
+        );
+      }
+      if (aadBytes.length > envOpts.maxAadLen || ptBytes.length > envOpts.maxPlaintextLen) {
+        throw new QuantAegisWasmError(-2, "Envelope.sealV2 failed: invalid buffer length");
+      }
       const outCap = ENVELOPE_V2_OVERHEAD + ptBytes.length;
       if (outCap > MAX_SLICE_LEN) {
         throw new RangeError("plaintext length exceeds maximum WASM envelope capacity");
@@ -1174,10 +1290,7 @@ export async function initQuantAegisWasm(wasmSource) {
       const skBytes = asBytes(secretKey, "secretKey");
       const envBytes = asBytes(envelope, "envelope");
       const aadBytes = opts.aad !== undefined ? asBytes(opts.aad, "aad") : EMPTY_INPUT;
-      const ptCap = envBytes.length;
-      if (ptCap > MAX_SLICE_LEN) {
-        throw new RangeError("envelope length exceeds maximum WASM slice capacity");
-      }
+      const ptCap = precheckOpenEnvelope(envBytes, aadBytes, envOpts, "Envelope.openAuto");
       let skPtr = 0;
       let envPtr = 0;
       let aadPtr = 0;
@@ -1296,10 +1409,7 @@ export async function initQuantAegisWasm(wasmSource) {
           const envOpts = parseEnvelopeOptionsFlags(oOpts);
           const envBytes = asBytes(envelope, "envelope");
           const aadBytes = oOpts.aad !== undefined ? asBytes(oOpts.aad, "aad") : EMPTY_INPUT;
-          const ptCap = envBytes.length;
-          if (ptCap > MAX_SLICE_LEN) {
-            throw new RangeError("envelope length exceeds maximum WASM slice capacity");
-          }
+          const ptCap = precheckOpenEnvelope(envBytes, aadBytes, envOpts, "KemKeyring.open");
           let envPtr = 0;
           let aadPtr = 0;
           let ptPtr = 0;

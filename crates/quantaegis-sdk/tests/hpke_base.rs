@@ -308,17 +308,28 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn quantaegis_seal_opens_in_go_stdlib_crypto_hpke_when_available() {
+    let strict = std::env::var("QUANTAEGIS_HPKE_GO_INTEROP_STRICT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let go_helper = manifest_dir.join("../../tests/interop/go_hpke_interop.go");
     if !go_helper.exists() {
+        assert!(
+            !strict,
+            "QUANTAEGIS_HPKE_GO_INTEROP_STRICT is set, but {} is missing",
+            go_helper.display()
+        );
         return;
     }
-    let Ok(ver) = std::process::Command::new("go").arg("version").output() else {
-        return;
+    let ver = match std::process::Command::new("go").arg("version").output() {
+        Ok(out) if out.status.success() => out,
+        _ => {
+            assert!(
+                !strict,
+                "QUANTAEGIS_HPKE_GO_INTEROP_STRICT is set, but `go` is unavailable"
+            );
+            return;
+        }
     };
-    if !ver.status.success() {
-        return;
-    }
     let ver_str = String::from_utf8_lossy(&ver.stdout);
     // `crypto/hpke` was added in Go 1.26.
     let minor = ver_str
@@ -328,6 +339,11 @@ fn quantaegis_seal_opens_in_go_stdlib_crypto_hpke_when_available() {
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or(0);
     if minor < 26 {
+        assert!(
+            !strict,
+            "QUANTAEGIS_HPKE_GO_INTEROP_STRICT is set, but Go >= 1.26 is required (got `{}`)",
+            ver_str.trim()
+        );
         return;
     }
 

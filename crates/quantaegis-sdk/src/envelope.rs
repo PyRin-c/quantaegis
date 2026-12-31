@@ -5,12 +5,19 @@
 //! - **v2** (see [`v2`]): `"QAEN" | 0x02 | flags(1B) | kem(2B) | aead(1B) | encLen(2B) | kid?(16B) | enc | C(32B) | aead_ct + tag16`
 //!
 //! # Security Properties
-//! - Every `seal` / `seal_v2` generates a fresh ephemeral KEM shared secret and derives unique
-//!   256-bit AEAD key + 96-bit nonce material bound to the full header and caller AAD.
-//! - QAEN v2 additionally binds the recipient public key hash `P`, derives a 32-byte commitment tag
-//!   `C` verified in constant time before AEAD decryption, supports optional 16-byte `kid` headers
-//!   for O(1) keyring lookup, and enforces size/policy limits via [`EnvelopeOptions`] before
-//!   allocating payload buffers or invoking decapsulation.
+//! - Every `seal` (v1) generates a fresh ephemeral KEM shared secret, derives a 256-bit AEAD key
+//!   and 96-bit nonce via `SHAKE256("quantaegis-sdk-envelope-v1" || header || ss, 44)`, and binds
+//!   the full header plus length-prefixed caller AAD in AEAD AAD.
+//! - Every `seal_v2` (v2) additionally binds the recipient public key hash `P` and caller AAD into
+//!   a `SHA3-256` transcript `T` fed into `SHAKE256` key/nonce/commitment derivation, verifies the
+//!   32-byte commitment tag `C` in constant time before AEAD decryption, supports optional 16-byte
+//!   `kid` headers for O(1) keyring lookup, and enforces size/policy limits via [`EnvelopeOptions`]
+//!   before allocating payload buffers or invoking decapsulation.
+//! - Legacy [`Envelope::open`] and [`Envelope::open_with_keyring`] open both v1 and v2 without the
+//!   default `16 MiB` / `1 MiB` [`EnvelopeOptions`] caps for `v0.3.1` compatibility; use
+//!   [`Envelope::open_auto`], [`Envelope::open_auto_with_keyring`], or
+//!   [`crate::KemKeyring::open_with_options`] to enforce explicit version, AEAD, `kid`, and size
+//!   bounds.
 //! - All transient shared secrets, AEAD keys, and failed decryption buffers are zeroized
 //!   immediately after use.
 
@@ -568,7 +575,10 @@ pub(crate) fn decrypt_with_key(
 }
 
 pub(crate) fn parse_envelope(envelope: &[u8]) -> Result<ParsedEnvelope> {
-    if envelope.len() < 5 || &envelope[0..4] != ENVELOPE_MAGIC {
+    // Both QAEN v1 (min 26 bytes) and QAEN v2 (min 59 bytes) require at least 26 bytes.
+    // Checking the 26-byte minimum before inspecting the version byte preserves exact v1
+    // `InvalidCiphertext` precedence for truncated 5..25-byte frames carrying unknown versions.
+    if envelope.len() < FIXED_HEADER_LEN + 16 || &envelope[0..4] != ENVELOPE_MAGIC {
         return Err(Error::InvalidCiphertext);
     }
     match envelope[4] {

@@ -263,12 +263,16 @@ impl HpkeSuite {
     }
 }
 
-/// RFC 2104 HMAC-SHA256 with immediate zeroization of key blocks and inner digest.
+/// RFC 2104 HMAC-SHA256 with immediate zeroization of key blocks, SHA-256 states, and inner digest.
 fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> SecretBytes<SHA256_OUT_LEN> {
     let mut key_block = SecretBytes::new([0u8; SHA256_BLOCK_LEN]);
     if key.len() > SHA256_BLOCK_LEN {
-        let hashed = Sha256::digest(key);
-        key_block.expose_secret_mut()[..SHA256_OUT_LEN].copy_from_slice(&hashed);
+        let mut kh = Sha256::new();
+        kh.update(key);
+        let mut hashed = SecretBytes::new([0u8; SHA256_OUT_LEN]);
+        kh.finalize_into(hashed.expose_secret_mut().into());
+        key_block.expose_secret_mut()[..SHA256_OUT_LEN].copy_from_slice(hashed.expose_secret());
+        drop(hashed);
     } else {
         key_block.expose_secret_mut()[..key.len()].copy_from_slice(key);
     }
@@ -288,16 +292,14 @@ fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> SecretBytes<SHA256_OUT_LEN> {
         inner.update(chunk);
     }
     let mut inner_digest = SecretBytes::new([0u8; SHA256_OUT_LEN]);
-    inner_digest
-        .expose_secret_mut()
-        .copy_from_slice(&inner.finalize());
+    inner.finalize_into(inner_digest.expose_secret_mut().into());
     drop(ipad);
 
     let mut outer = Sha256::new();
     outer.update(opad.expose_secret());
     outer.update(inner_digest.expose_secret());
     let mut out = SecretBytes::new([0u8; SHA256_OUT_LEN]);
-    out.expose_secret_mut().copy_from_slice(&outer.finalize());
+    outer.finalize_into(out.expose_secret_mut().into());
     drop((opad, inner_digest));
     out
 }

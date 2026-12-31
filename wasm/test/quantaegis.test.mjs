@@ -1652,13 +1652,113 @@ test("WASM QAEN v2 sealV2/openAuto, indexed KemKeyring handle with close() zeroi
     const rawTargetDk = glue.AgileKem.secretToRaw(target.secretKey, {
       policy: SecurityPolicy.PERMISSIVE,
     });
+    // Also insert 12 X-Wing keys (crossing Vec capacity growths 4 -> 8 -> 16) and verify
+    // EVERY registered X-Wing seed (including index 0 before reallocation) leaves 0 residue on close().
+    const xwingSeeds = [];
+    for (let i = 0; i < 12; i += 1) {
+      const xwPair = glue.Envelope.generateKeypair({
+        algorithm: "x-wing",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      });
+      xwingSeeds.push(
+        glue.AgileKem.secretToRaw(xwPair.secretKey, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      );
+      ring.addKey(xwPair.secretKey, {
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        kidMode: "derived",
+      });
+    }
+    // ignoreUnknownAlgorithms=true skips unknown QASK frames consistently across all kidModes.
+    const unknownQask = Uint8Array.from([
+      0x51, 0x41, 0x53, 0x4b, 0x01, 0xfe, 0xfe, 0xaa, 0xbb, 0xcc, 0xdd,
+    ]);
+    for (const [kidMode, kid] of [
+      ["omit", undefined],
+      ["derived", undefined],
+      ["explicit", explicitKid],
+    ]) {
+      const skipped = ring.addKey(unknownQask, {
+        policy: SecurityPolicy.PERMISSIVE,
+        kidMode,
+        kid,
+        ignoreUnknownAlgorithms: true,
+      });
+      assert.equal(skipped.skipped, true);
+      assert.equal(skipped.algorithm, null);
+      assert.equal(skipped.kid, null);
+    }
+
+    // Oversized plaintext / AAD / envelope (including 20 MiB > default 16 MiB) fail BEFORE allocating WASM linear memory.
+    const memPagesBefore = memory.buffer.byteLength;
+    const huge20M = new Uint8Array(20 * 1024 * 1024);
+    assert.throws(
+      () => glue.Envelope.sealV2(kp.publicKey, huge20M, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    const huge20MEnv = new Uint8Array(11 + 1120 + 32 + 16 + 20 * 1024 * 1024);
+    huge20MEnv.set([0x51, 0x41, 0x45, 0x4e, 0x02, 0x00, 0x02, 0x01, 0x01, 0x04, 0x60], 0);
+    assert.throws(
+      () => glue.Envelope.openAuto(kp.secretKey, huge20MEnv, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    assert.throws(
+      () => ring.open(huge20MEnv, { policy: SecurityPolicy.HYBRID_REQUIRED }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    const hugePt = new Uint8Array(64);
+    assert.throws(
+      () =>
+        glue.Envelope.sealV2(kp.publicKey, hugePt, {
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+          maxPlaintextLen: 32,
+        }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    assert.throws(
+      () =>
+        glue.Envelope.sealV2(kp.publicKey, "ok", {
+          aad: hugePt,
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+          maxAadLen: 16,
+        }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    const bigEnv = glue.Envelope.sealV2(kp.publicKey, hugePt, {
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      kidMode: "derived",
+    });
+    assert.throws(
+      () =>
+        glue.Envelope.openAuto(kp.secretKey, bigEnv, {
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+          maxPlaintextLen: 32,
+        }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    assert.throws(
+      () =>
+        ring.open(bigEnv, {
+          policy: SecurityPolicy.HYBRID_REQUIRED,
+          maxPlaintextLen: 32,
+        }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -2,
+    );
+    assert.equal(memory.buffer.byteLength, memPagesBefore);
+
     ring.close();
     assert.throws(() => ring.size, (err) => err instanceof QuantAegisWasmError && err.code === -1);
     assert.equal(
       countSliceInLinearMemory(memory, rawTargetDk.subarray(0, 32)),
       0,
-      "KemKeyring.close() must zeroize registered secret keys in WASM linear memory",
+      "KemKeyring.close() must zeroize registered ML-KEM secret keys in WASM linear memory",
     );
+    for (let i = 0; i < xwingSeeds.length; i += 1) {
+      assert.equal(
+        countSliceInLinearMemory(memory, xwingSeeds[i]),
+        0,
+        `KemKeyring.close() must zeroize X-Wing seed #${i} across Vec capacity reallocations`,
+      );
+    }
   } finally {
     ring.close();
   }

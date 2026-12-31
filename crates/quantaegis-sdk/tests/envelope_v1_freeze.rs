@@ -219,6 +219,23 @@ fn qaen_v1_header_and_policy_error_precedence() {
         Envelope::open(hybrid_only, &kp512.secret, b"short", b""),
         Err(Error::InvalidCiphertext)
     );
+    // 5..25-byte frames with "QAEN" + unknown version still report InvalidCiphertext (v1 min 26B).
+    assert_eq!(
+        Envelope::inspect(b"QAEN\x99"),
+        Err(Error::InvalidCiphertext)
+    );
+    let mut short_unknown_ver = [0u8; 25];
+    short_unknown_ver[..5].copy_from_slice(b"QAEN\x99");
+    assert_eq!(
+        Envelope::inspect(&short_unknown_ver),
+        Err(Error::InvalidCiphertext)
+    );
+    let mut min_unknown_ver = [0u8; 26];
+    min_unknown_ver[..5].copy_from_slice(b"QAEN\x99");
+    assert_eq!(
+        Envelope::inspect(&min_unknown_ver),
+        Err(Error::UnsupportedVersion)
+    );
     let mut bad_magic = env512.clone();
     bad_magic[0] = b'X';
     assert_eq!(
