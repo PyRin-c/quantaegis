@@ -1516,3 +1516,198 @@ test("WASM Envelope.openWithKeyring validates maxAttempts, secretKeys, kemCtLen,
     (err) => err instanceof QuantAegisWasmError && err.code === -4,
   );
 });
+
+test("WASM QAEN v2 sealV2/openAuto, indexed KemKeyring handle with close() zeroization, and HpkeBase", async () => {
+  const { glue, memory } = await initWithMemory();
+  const kp = glue.Envelope.generateKeypair({
+    algorithm: "x-wing",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const derivedPub = glue.Envelope.deriveKid(kp.publicKey, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  const derivedSec = glue.Envelope.deriveKidFromSecret(kp.secretKey, {
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  assert.equal(derivedPub.length, 16);
+  assert.deepEqual(derivedPub, derivedSec);
+
+  const explicitKid = Uint8Array.from({ length: 16 }, (_, i) => 0x50 + i);
+  for (const [kidMode, kid, expKid] of [
+    ["omit", undefined, null],
+    ["derived", undefined, derivedPub],
+    ["explicit", explicitKid, explicitKid],
+  ]) {
+    const wire = glue.Envelope.sealV2(kp.publicKey, "wasm-qaen-v2-payload", {
+      aad: "wasm-aad",
+      aead: "aes-256-gcm",
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      kidMode,
+      kid,
+    });
+    const detail = glue.Envelope.inspectDetailed(wire);
+    assert.equal(detail.version, 2);
+    assert.equal(detail.kem, "X-Wing");
+    assert.equal(detail.aead, "AES-256-GCM");
+    assert.equal(detail.kemCtLen, 1120);
+    assert.equal(detail.flags, expKid ? 1 : 0);
+    assert.deepEqual(detail.kid, expKid);
+
+    const opened = glue.Envelope.openAuto(kp.secretKey, wire, {
+      aad: "wasm-aad",
+      policy: SecurityPolicy.HYBRID_REQUIRED,
+      allowV1: false,
+      requireKid: expKid !== null,
+    });
+    assert.equal(new TextDecoder().decode(opened), "wasm-qaen-v2-payload");
+  }
+
+  // Options enforcement: v1 rejected when allowV1=false, omit rejected when requireKid=true.
+  const v1Env = glue.Envelope.seal(kp.publicKey, "legacy", {
+    aad: "wasm-aad",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  assert.throws(
+    () =>
+      glue.Envelope.openAuto(kp.secretKey, v1Env, {
+        aad: "wasm-aad",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+        allowV1: false,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -11,
+  );
+
+  // Indexed WASM KemKeyring handle: O(1) lookup beyond 64-key linear limit + close() zeroization.
+  const ring = glue.Envelope.createKeyring();
+  try {
+    for (let i = 0; i < 66; i += 1) {
+      const decoy = glue.Envelope.generateKeypair({
+        algorithm: "ml-kem-512",
+        policy: SecurityPolicy.PERMISSIVE,
+      });
+      ring.addKey(decoy.secretKey, {
+        policy: SecurityPolicy.PERMISSIVE,
+        kidMode: "derived",
+      });
+    }
+    const target = glue.Envelope.generateKeypair({
+      algorithm: "ml-kem-512",
+      policy: SecurityPolicy.PERMISSIVE,
+    });
+    const added = ring.addKey(target.secretKey, {
+      policy: SecurityPolicy.PERMISSIVE,
+      kidMode: "derived",
+    });
+    assert.equal(added.skipped, false);
+    assert.equal(added.algorithm, "ML-KEM-512");
+    assert.equal(added.kid.length, 16);
+    assert.equal(ring.size, 67);
+
+    // Duplicate (kem, kid) rejected with -4 without mutating size.
+    assert.throws(
+      () =>
+        ring.addKey(target.secretKey, {
+          policy: SecurityPolicy.PERMISSIVE,
+          kidMode: "explicit",
+          kid: added.kid,
+        }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -4,
+    );
+    assert.equal(ring.size, 67);
+
+    const indexedEnv = glue.Envelope.sealV2(target.publicKey, "wasm-o1-indexed", {
+      aad: "ctx",
+      policy: SecurityPolicy.PERMISSIVE,
+      kidMode: "derived",
+    });
+    const res = ring.openWithMetadata(indexedEnv, {
+      aad: "ctx",
+      policy: SecurityPolicy.PERMISSIVE,
+      allowV1: false,
+      requireKid: true,
+    });
+    assert.equal(new TextDecoder().decode(res.plaintext), "wasm-o1-indexed");
+    assert.equal(res.version, 2);
+    assert.equal(res.kem, "ML-KEM-512");
+    assert.equal(res.keyIndex, 66);
+    assert.equal(res.attempts, 1);
+    assert.equal(res.hasKid, true);
+
+    // Unknown kid never falls back to linear scan (-14).
+    const unknownKidEnv = glue.Envelope.sealV2(target.publicKey, "no-fallback", {
+      aad: "ctx",
+      policy: SecurityPolicy.PERMISSIVE,
+      kidMode: "explicit",
+      kid: Uint8Array.from({ length: 16 }, () => 0xee),
+    });
+    assert.throws(
+      () =>
+        ring.open(unknownKidEnv, {
+          aad: "ctx",
+          policy: SecurityPolicy.PERMISSIVE,
+        }),
+      (err) => err instanceof QuantAegisWasmError && err.code === -14,
+    );
+
+    const rawTargetDk = glue.AgileKem.secretToRaw(target.secretKey, {
+      policy: SecurityPolicy.PERMISSIVE,
+    });
+    ring.close();
+    assert.throws(() => ring.size, (err) => err instanceof QuantAegisWasmError && err.code === -1);
+    assert.equal(
+      countSliceInLinearMemory(memory, rawTargetDk.subarray(0, 32)),
+      0,
+      "KemKeyring.close() must zeroize registered secret keys in WASM linear memory",
+    );
+  } finally {
+    ring.close();
+  }
+
+  // Experimental HpkeBase: ML-KEM-768 (raw keys) and MLKEM768-X25519 (QAPK/QASK wire keys + concat).
+  const raw768 = glue.MlKem768.keygen();
+  const { enc, ctTag } = glue.HpkeBase.seal(raw768.ek, "wasm-hpke-768", {
+    suite: glue.HpkeBase.SUITE_ML_KEM_768,
+    info: "info-768",
+    aad: "aad-768",
+  });
+  assert.equal(enc.length, 1088);
+  const pt768 = glue.HpkeBase.open(raw768.dk, enc, ctTag, {
+    suite: glue.HpkeBase.SUITE_ML_KEM_768,
+    info: "info-768",
+    aad: "aad-768",
+  });
+  assert.equal(new TextDecoder().decode(pt768), "wasm-hpke-768");
+  assert.throws(
+    () =>
+      glue.HpkeBase.seal(raw768.ek, "blocked", {
+        suite: glue.HpkeBase.SUITE_ML_KEM_768,
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -11,
+  );
+
+  const combinedXw = glue.HpkeBase.sealConcat(kp.publicKey, "wasm-hpke-xwing", {
+    suite: glue.HpkeBase.SUITE_MLKEM768_X25519,
+    info: "info-xw",
+    aad: "aad-xw",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  assert.equal(combinedXw.length, 1120 + "wasm-hpke-xwing".length + 16);
+  const ptXw = glue.HpkeBase.openConcat(kp.secretKey, combinedXw, {
+    suite: glue.HpkeBase.SUITE_MLKEM768_X25519,
+    info: "info-xw",
+    aad: "aad-xw",
+    policy: SecurityPolicy.HYBRID_REQUIRED,
+  });
+  assert.equal(new TextDecoder().decode(ptXw), "wasm-hpke-xwing");
+  assert.throws(
+    () =>
+      glue.HpkeBase.openConcat(kp.secretKey, combinedXw, {
+        suite: glue.HpkeBase.SUITE_MLKEM768_X25519,
+        info: "wrong-info",
+        aad: "aad-xw",
+        policy: SecurityPolicy.HYBRID_REQUIRED,
+      }),
+    (err) => err instanceof QuantAegisWasmError && err.code === -14,
+  );
+});

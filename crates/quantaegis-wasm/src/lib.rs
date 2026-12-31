@@ -15,14 +15,16 @@
 
 use core::slice;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::sync::Mutex;
 
 use quantaegis_core::{CryptoRng, Error, Kem, Result, SharedSecret, Signature, Zeroize};
 use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{
-    AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, Envelope, KemAlgorithm,
-    SecurityPolicy,
+    AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, Envelope, EnvelopeOptions,
+    HpkeBase, HpkeSuite, KEY_ID_LEN, KemAlgorithm, KemKeyring, KeyId, KeyringInsertOutcome,
+    KidMode, SecurityPolicy,
 };
 use quantaegis_sha3::{Sha3_256, Shake256};
 use quantaegis_slh_dsa::{
@@ -1178,6 +1180,721 @@ pub unsafe extern "C" fn quantaegis_wasm_envelope_open(
         Err(e) => return map_err(e),
     };
     let pt = match Envelope::open(policy, &parsed_sk, env_bytes, aad_bytes) {
+        Ok(v) => SecretVec(v),
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(&pt.0, pt_out, pt_cap, pt_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+const MAX_KEYRING_HANDLES: usize = 1024;
+static KEM_KEYRINGS: Mutex<Vec<Option<KemKeyring>>> = Mutex::new(Vec::new());
+
+fn parse_wasm_envelope_options(
+    opt_flags: u32,
+    allowed_aead: u32,
+    max_pt_len: u32,
+    max_aad_len: u32,
+) -> core::result::Result<EnvelopeOptions, i32> {
+    if (opt_flags & !0x07) != 0 {
+        return Err(-2);
+    }
+    let aead_opt = if allowed_aead == 0 {
+        None
+    } else {
+        Some(parse_aead_wire_id(allowed_aead)?)
+    };
+    Ok(EnvelopeOptions::new()
+        .with_allow_v1((opt_flags & 0x01) != 0)
+        .with_allow_v2((opt_flags & 0x02) != 0)
+        .with_require_kid((opt_flags & 0x04) != 0)
+        .with_allowed_aead(aead_opt)
+        .with_max_plaintext_len(max_pt_len as usize)
+        .with_max_aad_len(max_aad_len as usize))
+}
+
+unsafe fn parse_wasm_kid_mode(
+    kid_mode: u32,
+    kid: *const u8,
+    kid_len: usize,
+) -> core::result::Result<KidMode, i32> {
+    match kid_mode {
+        0 => {
+            if kid_len != 0 {
+                return Err(-2);
+            }
+            Ok(KidMode::Omit)
+        }
+        1 => {
+            if kid_len != 0 {
+                return Err(-2);
+            }
+            Ok(KidMode::Derived)
+        }
+        2 => {
+            let bytes = unsafe { in_slice(kid, kid_len, false) }?;
+            let id: KeyId = bytes.try_into().map_err(|_| -2)?;
+            Ok(KidMode::Explicit(id))
+        }
+        _ => Err(-12),
+    }
+}
+
+fn parse_wasm_hpke_suite(
+    kem_id: u32,
+    kdf_id: u32,
+    aead_id: u32,
+) -> core::result::Result<HpkeSuite, i32> {
+    let kem = u16::try_from(kem_id).map_err(|_| -12)?;
+    let kdf = u16::try_from(kdf_id).map_err(|_| -12)?;
+    let aead = u16::try_from(aead_id).map_err(|_| -12)?;
+    HpkeSuite::from_ids(kem, kdf, aead).map_err(map_err)
+}
+
+fn parse_wasm_hpke_pk(
+    policy: SecurityPolicy,
+    suite: HpkeSuite,
+    bytes: &[u8],
+) -> core::result::Result<AgilePublicKey, i32> {
+    let kem = suite.kem().kem_algorithm();
+    if bytes.starts_with(b"QAPK") && bytes.len() == 7 + kem.encapsulation_key_len() {
+        AgilePublicKey::from_wire_bytes(policy, bytes).map_err(map_err)
+    } else {
+        AgilePublicKey::from_raw(policy, kem, bytes).map_err(map_err)
+    }
+}
+
+fn parse_wasm_hpke_sk(
+    policy: SecurityPolicy,
+    suite: HpkeSuite,
+    bytes: &[u8],
+) -> core::result::Result<AgileSecretKey, i32> {
+    let kem = suite.kem().kem_algorithm();
+    if bytes.starts_with(b"QASK") && bytes.len() == 7 + kem.decapsulation_key_len() {
+        AgileSecretKey::from_wire_bytes(policy, bytes).map_err(map_err)
+    } else {
+        AgileSecretKey::from_raw(policy, kem, bytes).map_err(map_err)
+    }
+}
+
+/// Inspects a `QAEN` v1 or v2 envelope header including v2 `flags` and optional 16-byte `kid`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_envelope_inspect_v2(
+    env: *const u8,
+    env_len: usize,
+    version_out: *mut u32,
+    kem_wire_id_out: *mut u32,
+    aead_wire_id_out: *mut u32,
+    kem_ct_len_out: *mut u32,
+    flags_out: *mut u32,
+    has_kid_out: *mut u32,
+    kid_out: *mut u8,
+    kid_out_len: usize,
+) -> i32 {
+    let env_bytes = match unsafe { in_slice(env, env_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let hdr = match Envelope::inspect_detailed(env_bytes) {
+        Ok(h) => h,
+        Err(e) => return map_err(e),
+    };
+    if let Err(rc) = unsafe { write_u32_out(version_out, u32::from(hdr.version())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(kem_wire_id_out, u32::from(hdr.kem().wire_id())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(aead_wire_id_out, u32::from(hdr.aead().wire_id())) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_len_out(kem_ct_len_out, hdr.kem_ct_len()) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { write_u32_out(flags_out, u32::from(hdr.flags())) } {
+        return rc;
+    }
+    if let Some(kid) = hdr.kid() {
+        let dst = match unsafe { exact_out::<KEY_ID_LEN>(kid_out, kid_out_len) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        dst.copy_from_slice(kid);
+        if let Err(rc) = unsafe { write_u32_out(has_kid_out, 1) } {
+            return rc;
+        }
+    } else if let Err(rc) = unsafe { write_u32_out(has_kid_out, 0) } {
+        return rc;
+    }
+    0
+}
+
+/// Computes the deterministic 16-byte QAEN v2 Key ID from a `QAPK` wire public key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_envelope_derive_kid(
+    policy_id: u32,
+    pk: *const u8,
+    pk_len: usize,
+    kid_out: *mut u8,
+    kid_out_len: usize,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let dst = match unsafe { exact_out::<KEY_ID_LEN>(kid_out, kid_out_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_pk = match AgilePublicKey::from_wire_bytes(policy, pk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    dst.copy_from_slice(&Envelope::derive_kid(&parsed_pk));
+    0
+}
+
+/// Computes the deterministic 16-byte QAEN v2 Key ID from a `QASK` wire secret key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_envelope_derive_kid_from_secret(
+    policy_id: u32,
+    sk: *const u8,
+    sk_len: usize,
+    kid_out: *mut u8,
+    kid_out_len: usize,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let dst = match unsafe { exact_out::<KEY_ID_LEN>(kid_out, kid_out_len) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_sk = match AgileSecretKey::from_wire_bytes(policy, sk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let kid = match Envelope::derive_kid_from_secret(&parsed_sk) {
+        Ok(k) => k,
+        Err(e) => return map_err(e),
+    };
+    dst.copy_from_slice(&kid);
+    0
+}
+
+/// Seals `pt` with optional `aad` into a **QAEN v2** one-shot envelope under `policy_id` and options.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub unsafe extern "C" fn quantaegis_wasm_envelope_seal_v2(
+    policy_id: u32,
+    pk: *const u8,
+    pk_len: usize,
+    aead_wire_id: u32,
+    kid_mode: u32,
+    kid: *const u8,
+    kid_len: usize,
+    opt_flags: u32,
+    allowed_aead: u32,
+    max_pt_len: u32,
+    max_aad_len: u32,
+    pt: *const u8,
+    pt_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let aead = match parse_aead_wire_id(aead_wire_id) {
+        Ok(a) => a,
+        Err(rc) => return rc,
+    };
+    let mode = match unsafe { parse_wasm_kid_mode(kid_mode, kid, kid_len) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    let opts = match parse_wasm_envelope_options(opt_flags, allowed_aead, max_pt_len, max_aad_len) {
+        Ok(o) => o,
+        Err(rc) => return rc,
+    };
+    let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let pt_bytes = match unsafe { in_slice(pt, pt_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_pk = match AgilePublicKey::from_wire_bytes(policy, pk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let mut rng = HostRng;
+    let sealed = match Envelope::seal_v2_with_rng(
+        policy, &parsed_pk, aead, mode, opts, pt_bytes, aad_bytes, &mut rng,
+    ) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(&sealed, out, out_cap, out_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Opens a QAEN v1 or v2 envelope with `QASK` secret `sk`, enforcing `policy_id` and `EnvelopeOptions`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_envelope_open_auto(
+    policy_id: u32,
+    sk: *const u8,
+    sk_len: usize,
+    opt_flags: u32,
+    allowed_aead: u32,
+    max_pt_len: u32,
+    max_aad_len: u32,
+    env: *const u8,
+    env_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    pt_out: *mut u8,
+    pt_cap: usize,
+    pt_len_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let opts = match parse_wasm_envelope_options(opt_flags, allowed_aead, max_pt_len, max_aad_len) {
+        Ok(o) => o,
+        Err(rc) => return rc,
+    };
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let env_bytes = match unsafe { in_slice(env, env_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let hdr = match Envelope::inspect(env_bytes) {
+        Ok(h) => h,
+        Err(e) => return map_err(e),
+    };
+    if let Err(e) = policy.validate_kem(hdr.kem()) {
+        return map_err(e);
+    }
+    let parsed_sk = match AgileSecretKey::from_wire_bytes(policy, sk_bytes) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    let pt = match Envelope::open_auto(policy, &parsed_sk, opts, env_bytes, aad_bytes) {
+        Ok(v) => SecretVec(v),
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(&pt.0, pt_out, pt_cap, pt_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Allocates a new indexed `KemKeyring` handle inside WASM memory (freed & zeroized by
+/// [`quantaegis_wasm_kem_keyring_free`]). Returns handle `>= 1` or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_kem_keyring_new(max_attempts: u32) -> i32 {
+    let Ok(mut table) = KEM_KEYRINGS.lock() else {
+        return -99;
+    };
+    let ring = KemKeyring::new().with_max_attempts_per_algorithm(max_attempts as usize);
+    if let Some((idx, slot)) = table.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+        *slot = Some(ring);
+        return i32::try_from(idx + 1).unwrap_or(-99);
+    }
+    if table.len() >= MAX_KEYRING_HANDLES {
+        return -99;
+    }
+    table.push(Some(ring));
+    i32::try_from(table.len()).unwrap_or(-99)
+}
+
+/// Zeroizes and frees an indexed `KemKeyring` handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_kem_keyring_free(handle: i32) -> i32 {
+    let Ok(idx) = usize::try_from(handle.saturating_sub(1)) else {
+        return -1;
+    };
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(mut table) = KEM_KEYRINGS.lock() else {
+        return -99;
+    };
+    let Some(slot) = table.get_mut(idx) else {
+        return -1;
+    };
+    if slot.take().is_some() { 0 } else { -1 }
+}
+
+/// Returns the number of registered keys in a `KemKeyring` handle, or `-1` if invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn quantaegis_wasm_kem_keyring_len(handle: i32) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let Ok(table) = KEM_KEYRINGS.lock() else {
+        return -99;
+    };
+    let Some(Some(ring)) = table.get(idx) else {
+        return -1;
+    };
+    i32::try_from(ring.len()).unwrap_or(-99)
+}
+
+/// Registers a `QASK` wire key in a `KemKeyring` handle.
+///
+/// `kid_mode`: `0` = unindexed, `1` = derived `kid` (written to `kid_out`), `2` = explicit `kid`.
+/// Returns `0` when inserted, `1` when skipped unknown algorithm, or a negative status code.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_kem_keyring_add_wire_key(
+    handle: i32,
+    policy_id: u32,
+    sk: *const u8,
+    sk_len: usize,
+    kid_mode: u32,
+    kid: *const u8,
+    kid_len: usize,
+    ignore_unknown: u32,
+    kem_wire_id_out: *mut u32,
+    kid_out: *mut u8,
+    kid_out_len: usize,
+) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let mode = match unsafe { parse_wasm_kid_mode(kid_mode, kid, kid_len) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    let Ok(mut table) = KEM_KEYRINGS.lock() else {
+        return -99;
+    };
+    let Some(Some(ring)) = table.get_mut(idx) else {
+        return -1;
+    };
+
+    match mode {
+        KidMode::Omit => {
+            let res = if ignore_unknown != 0 {
+                ring.add_wire_bytes_ignoring_unknown(policy, sk_bytes)
+            } else {
+                ring.add_wire_bytes(policy, sk_bytes)
+            };
+            match res {
+                Ok(KeyringInsertOutcome::Inserted { algorithm, .. }) => {
+                    if !kem_wire_id_out.is_null()
+                        && let Err(rc) = unsafe {
+                            write_u32_out(kem_wire_id_out, u32::from(algorithm.wire_id()))
+                        }
+                    {
+                        return rc;
+                    }
+                    0
+                }
+                Ok(KeyringInsertOutcome::SkippedUnknownAlgorithm { wire_id }) => {
+                    if !kem_wire_id_out.is_null()
+                        && let Err(rc) =
+                            unsafe { write_u32_out(kem_wire_id_out, u32::from(wire_id)) }
+                    {
+                        return rc;
+                    }
+                    1
+                }
+                Ok(_) => -99,
+                Err(e) => map_err(e),
+            }
+        }
+        KidMode::Derived => {
+            let dst = match unsafe { exact_out::<KEY_ID_LEN>(kid_out, kid_out_len) } {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            match ring.try_add_wire_bytes_with_derived_kid(policy, sk_bytes) {
+                Ok((KeyringInsertOutcome::Inserted { algorithm, .. }, derived_kid)) => {
+                    dst.copy_from_slice(&derived_kid);
+                    if !kem_wire_id_out.is_null()
+                        && let Err(rc) = unsafe {
+                            write_u32_out(kem_wire_id_out, u32::from(algorithm.wire_id()))
+                        }
+                    {
+                        return rc;
+                    }
+                    0
+                }
+                Ok(_) => -99,
+                Err(e) => map_err(e),
+            }
+        }
+        KidMode::Explicit(id) => match ring.try_add_wire_bytes_with_kid(policy, sk_bytes, id) {
+            Ok(KeyringInsertOutcome::Inserted { algorithm, .. }) => {
+                if !kem_wire_id_out.is_null()
+                    && let Err(rc) =
+                        unsafe { write_u32_out(kem_wire_id_out, u32::from(algorithm.wire_id())) }
+                {
+                    return rc;
+                }
+                0
+            }
+            Ok(_) => -99,
+            Err(e) => map_err(e),
+        },
+        _ => -12,
+    }
+}
+
+/// Opens a QAEN v1 or v2 envelope against an indexed `KemKeyring` handle, writing 6 `u32`
+/// metadata values `[version, kem_wire_id, aead_wire_id, key_index, attempts, has_kid]` to
+/// `meta_out` when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_kem_keyring_open(
+    handle: i32,
+    policy_id: u32,
+    opt_flags: u32,
+    allowed_aead: u32,
+    max_pt_len: u32,
+    max_aad_len: u32,
+    env: *const u8,
+    env_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    pt_out: *mut u8,
+    pt_cap: usize,
+    pt_len_out: *mut u32,
+    meta_out: *mut u32,
+) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let Ok(idx) = usize::try_from(handle - 1) else {
+        return -1;
+    };
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let opts = match parse_wasm_envelope_options(opt_flags, allowed_aead, max_pt_len, max_aad_len) {
+        Ok(o) => o,
+        Err(rc) => return rc,
+    };
+    let env_bytes = match unsafe { in_slice(env, env_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let Ok(table) = KEM_KEYRINGS.lock() else {
+        return -99;
+    };
+    let Some(Some(ring)) = table.get(idx) else {
+        return -1;
+    };
+    let (pt, meta) = match ring.open_with_options(policy, opts, env_bytes, aad_bytes) {
+        Ok((v, m)) => (SecretVec(v), m),
+        Err(e) => return map_err(e),
+    };
+    if let Err(rc) = unsafe { write_var_out(&pt.0, pt_out, pt_cap, pt_len_out) } {
+        return rc;
+    }
+    if !meta_out.is_null() {
+        let fields = [
+            u32::from(meta.version()),
+            u32::from(meta.kem().wire_id()),
+            u32::from(meta.aead().wire_id()),
+            u32::try_from(meta.key_index()).unwrap_or(u32::MAX),
+            u32::try_from(meta.attempts()).unwrap_or(u32::MAX),
+            u32::from(meta.has_kid()),
+        ];
+        for (i, val) in fields.into_iter().enumerate() {
+            // SAFETY: Caller allocates 6 * 4 = 24 writable bytes when `meta_out` is non-null.
+            if let Err(rc) = unsafe { write_u32_out(meta_out.add(i), val) } {
+                return rc;
+            }
+        }
+    }
+    0
+}
+
+/// Experimental single-shot IETF HPKE Base seal returning separate `enc` and `ct_tag`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub unsafe extern "C" fn quantaegis_wasm_hpke_base_seal(
+    policy_id: u32,
+    kem_id: u32,
+    kdf_id: u32,
+    aead_id: u32,
+    pk: *const u8,
+    pk_len: usize,
+    info: *const u8,
+    info_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    pt: *const u8,
+    pt_len: usize,
+    enc_out: *mut u8,
+    enc_cap: usize,
+    enc_len_out: *mut u32,
+    ct_out: *mut u8,
+    ct_cap: usize,
+    ct_len_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let suite = match parse_wasm_hpke_suite(kem_id, kdf_id, aead_id) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    if let Err(e) = policy.validate_kem(suite.kem().kem_algorithm()) {
+        return map_err(e);
+    }
+    let pk_bytes = match unsafe { in_slice(pk, pk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let info_bytes = match unsafe { in_slice(info, info_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let pt_bytes = match unsafe { in_slice(pt, pt_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_pk = match parse_wasm_hpke_pk(policy, suite, pk_bytes) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let mut rng = HostRng;
+    let (enc, ct_tag) = match HpkeBase::seal_with_rng(
+        policy, suite, &parsed_pk, info_bytes, aad_bytes, pt_bytes, &mut rng,
+    ) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    if let Err(rc) = unsafe { write_var_out(&enc, enc_out, enc_cap, enc_len_out) } {
+        return rc;
+    }
+    match unsafe { write_var_out(&ct_tag, ct_out, ct_cap, ct_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Experimental single-shot IETF HPKE Base open taking separate `enc` and `ct_tag`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn quantaegis_wasm_hpke_base_open(
+    policy_id: u32,
+    kem_id: u32,
+    kdf_id: u32,
+    aead_id: u32,
+    sk: *const u8,
+    sk_len: usize,
+    enc: *const u8,
+    enc_len: usize,
+    info: *const u8,
+    info_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    ct: *const u8,
+    ct_len: usize,
+    pt_out: *mut u8,
+    pt_cap: usize,
+    pt_len_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let suite = match parse_wasm_hpke_suite(kem_id, kdf_id, aead_id) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    if let Err(e) = policy.validate_kem(suite.kem().kem_algorithm()) {
+        return map_err(e);
+    }
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let enc_bytes = match unsafe { in_slice(enc, enc_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let info_bytes = match unsafe { in_slice(info, info_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let aad_bytes = match unsafe { in_slice(aad, aad_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ct_bytes = match unsafe { in_slice(ct, ct_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_sk = match parse_wasm_hpke_sk(policy, suite, sk_bytes) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let pt = match HpkeBase::open(
+        policy, suite, &parsed_sk, enc_bytes, info_bytes, aad_bytes, ct_bytes,
+    ) {
         Ok(v) => SecretVec(v),
         Err(e) => return map_err(e),
     };

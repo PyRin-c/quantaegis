@@ -4,19 +4,20 @@ Rust の `quantaegis-sdk` と Python の `quantaegis` は、本文の暗号化�
 
 | やりたいこと | 使う API |
 | --- | --- |
-| 受信者向けのメッセージや保存レコードを保護し、注文 ID などに結び付ける | `Envelope.seal` と `Envelope.open`。本文の暗号化と追加認証データ（AAD）の照合をまとめて扱えます |
+| 受信者向けのメッセージや保存レコードを保護し、注文 ID などに結び付ける | `Envelope.seal_v2` と `Envelope.open_auto`（または凍結版 v1 の `seal` / `open`）。本文の暗号化・AAD・任意の `kid`・サイズ上限をまとめて扱えます |
+| 外部の標準 HPKE 実装（Go `crypto/hpke` 等）と単発で相互運用する | `HpkeBase.seal` / `HpkeBase.open`（Rust では `hpke` feature、Python / JS・WASM では `HpkeBase`）。`ML-KEM-768` と `MLKEM768-X25519` に対応 |
 | 既存データを読みながら新しい方式や鍵に切り替える | `Envelope.open_with_keyring` と `SecurityPolicy`。新旧の鍵で復号できる期間と、古い方式を拒否する時点を決められます |
 | 配布物の署名鍵を更新し、更新前後の署名を検証する | `AgileSignature`（Python）、`AgileSigningKey` と `AgileVerifyingKey`（Rust） |
 | 既存のツールから公開鍵を受け取る | 対象方式の SPKI コーデックで読み込み、SDK の鍵型に変換します |
 | 既存のプロトコルが定める形式で鍵カプセルや署名を扱う | プロトコルの実装と、各方式の生の鍵・署名を扱う API を使います |
 
-高水準の `QAEN` v1 エンベロープ・`AgileKem`・`SecurityPolicy` API は Rust・Python・JS/WASM で利用できます（Agile 署名鍵リングと標準 DER/PEM コーデックは Rust と Python で提供）。方式別の索引・試行上限・構造上妥当な未知アルゴリズムフレームのスキップ機能が必要な場合は、Rust と Python の構造化鍵リング（`KemKeyring` / `SignatureKeyring`）を使ってください。言語別の対応範囲は[言語別の対応表](api.md)を参照してください。
+高水準の `QAEN` v1/v2 エンベロープ・実験的単発 `HpkeBase`・`AgileKem`・`SecurityPolicy` API は Rust・Python・JS/WASM で利用できます（Agile 署名鍵リングと標準 DER/PEM コーデックは Rust と Python で提供）。方式別および QAEN v2 の O(1) `kid` 索引・試行上限が必要な場合は、Rust / Python の `KemKeyring` または JS/WASM の `Envelope.createKeyring()`（`close()` で消去）、署名には `SignatureKeyring` を使ってください。言語別の対応範囲は[言語別の対応表](api.md)を参照してください。
 
 ## 基本操作
 
-暗号化では、受信者が生成した公開鍵を送信者が信頼できる経路で受け取ります。送信者は `seal` に公開鍵、本文、必要に応じて AAD を渡し、受信者は自分の秘密鍵と同じ AAD で `open` します。たとえば別の注文 ID を指定すると、受信側は本文を受け付けません。AAD はアプリケーション側で管理します。[暗号化の基本例](encrypt.md)
+暗号化では、受信者が生成した公開鍵を送信者が信頼できる経路で受け取ります。送信者は `seal`（v1）または `seal_v2`（受信者公開鍵結合・コミットメント・任意の 16 バイト `kid`・`EnvelopeOptions` 上限付き v2）に公開鍵、本文、必要に応じて AAD を渡し、受信者は自分の秘密鍵と同じ AAD で `open` / `open_auto` します。たとえば別の注文 ID を指定すると、受信側は本文を受け付けません。AAD はアプリケーション側で管理します。[暗号化の基本例](encrypt.md)
 
-例の `Envelope` が作るエンベロープは QuantAegis の `QAEN` v1 形式です。送受信側がこの形式を扱える構成で使います。`inspect` は暗号文ヘッダから方式を取り出すための API です（Rust の `EnvelopeHeader` は `version()`・`kem()`・`aead()`・`kem_ct_len()` アクセサーを提供します）。受信したヘッダの値は振り分けに使い、本文を利用するのは認証付き復号が成功した後にします。AEAD 認証失敗は Rust では `Error::AuthenticationFailed`（Python では `DecryptionError`、WASM ではコード `-14`）になります。[エンベロープの構成](architecture.md) · [Python の例外とポリシー](python.md)
+`Envelope` は QuantAegis 間で利用する凍結版 `QAEN` v1 および `QAEN` v2 形式の両方に対応します。相手先と suite・`info` を合意して標準規格で相互運用する場合は `HpkeBase` を使います。`inspect` / `inspect_detailed` は暗号文ヘッダから未認証のメタデータを取り出します（Rust の `EnvelopeHeader` は `version()`・`kem()`・`aead()`・`kem_ct_len()`・`flags()`・`kid()`・`has_kid()` を提供）。受信したヘッダの値は振り分けに使い、本文を利用するのは認証付き復号が成功した後にします。AEAD 認証失敗は Rust では `Error::AuthenticationFailed`（Python では `DecryptionError`、WASM ではコード `-14`）になります。[エンベロープの構成](architecture.md) · [Python の例外とポリシー](python.md)
 
 ## 保存済みの暗号文を X-Wing に切り替える
 

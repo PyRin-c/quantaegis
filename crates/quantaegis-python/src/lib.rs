@@ -31,8 +31,9 @@ use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, m
 use quantaegis_sdk::{
     AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, AgileSignature, AgileSignatureRef,
     AgileSigningKey, AgileSigningKeyPair, AgileVerifyingKey, DEFAULT_MAX_KEYRING_ATTEMPTS,
-    Envelope, KemAlgorithm, KemKeyring, KeyringInsertOutcome, SecurityPolicy, SignatureAlgorithm,
-    SignatureKeyring, rfc9881, rfc9909, rfc9935,
+    Envelope, EnvelopeOptions, HpkeBase, HpkeSuite, KEY_ID_LEN, KemAlgorithm, KemKeyring, KeyId,
+    KeyringInsertOutcome, KidMode, SecurityPolicy, SignatureAlgorithm, SignatureKeyring, rfc9881,
+    rfc9909, rfc9935,
 };
 use quantaegis_sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
 use quantaegis_slh_dsa::{
@@ -882,6 +883,414 @@ impl PyEnvelope {
         let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
         Ok((hdr.kem().name(), hdr.aead().name(), hdr.kem_ct_len()))
     }
+
+    /// Inspects detailed (unauthenticated) QAEN v1/v2 header metadata:
+    /// `(version, kem_name, aead_name, kem_ct_len, flags, kid_or_none)`.
+    #[staticmethod]
+    #[allow(clippy::type_complexity)]
+    fn inspect_detailed(
+        py: Python<'_>,
+        envelope: &[u8],
+    ) -> PyResult<(
+        u8,
+        &'static str,
+        &'static str,
+        usize,
+        u8,
+        Option<Py<PyBytes>>,
+    )> {
+        let hdr = Envelope::inspect_detailed(envelope).map_err(map_decryption_err)?;
+        let kid = match hdr.kid() {
+            Some(id) => Some(copy_to_py_bytes(py, id)?.unbind()),
+            None => None,
+        };
+        Ok((
+            hdr.version(),
+            hdr.kem().name(),
+            hdr.aead().name(),
+            hdr.kem_ct_len(),
+            hdr.flags(),
+            kid,
+        ))
+    }
+
+    /// Computes the deterministic 16-byte QAEN v2 Key ID for a `QAPK` wire public key.
+    #[staticmethod]
+    #[pyo3(signature = (public_key, *, policy = "cryptrec_category3_plus"))]
+    fn derive_kid(py: Python<'_>, public_key: &[u8], policy: &str) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
+        let kid = Envelope::derive_kid(&pk);
+        Ok(copy_to_py_bytes(py, &kid)?.unbind())
+    }
+
+    /// Computes the deterministic 16-byte QAEN v2 Key ID for a `QASK` wire secret key.
+    #[staticmethod]
+    #[pyo3(signature = (secret_key, *, policy = "cryptrec_category3_plus"))]
+    fn derive_kid_from_secret(
+        py: Python<'_>,
+        secret_key: &[u8],
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let sk = AgileSecretKey::from_wire_bytes(pol, secret_key).map_err(map_key_err)?;
+        let kid = Envelope::derive_kid_from_secret(&sk).map_err(map_key_err)?;
+        Ok(copy_to_py_bytes(py, &kid)?.unbind())
+    }
+
+    /// Encrypts `plaintext` into a **QAEN v2** one-shot envelope under `policy`.
+    #[staticmethod]
+    #[allow(clippy::similar_names, clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        public_key,
+        plaintext,
+        *,
+        aad = None,
+        aead = "aes-256-gcm",
+        policy = "cryptrec_category3_plus",
+        kid_mode = "omit",
+        kid = None,
+        require_kid = false,
+        max_plaintext_len = 16_777_216,
+        max_aad_len = 1_048_576,
+    ))]
+    fn seal_v2(
+        py: Python<'_>,
+        public_key: &[u8],
+        plaintext: &[u8],
+        aad: Option<&[u8]>,
+        aead: &str,
+        policy: &str,
+        kid_mode: &str,
+        kid: Option<&[u8]>,
+        require_kid: bool,
+        max_plaintext_len: usize,
+        max_aad_len: usize,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let aead_alg = parse_aead_alg(aead)?;
+        let mode = parse_kid_mode(kid_mode, kid)?;
+        let opts = EnvelopeOptions::new()
+            .with_require_kid(require_kid)
+            .with_max_plaintext_len(max_plaintext_len)
+            .with_max_aad_len(max_aad_len);
+        let aad = aad.unwrap_or(&[]);
+        let ct = py.detach(|| -> PyResult<_> {
+            let pk = AgilePublicKey::from_wire_bytes(pol, public_key).map_err(map_key_err)?;
+            Envelope::seal_v2_with_options(pol, &pk, aead_alg, mode, opts, plaintext, aad)
+                .map_err(map_qa_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &ct)?.unbind())
+    }
+
+    /// Decrypts a QAEN v1 or v2 `envelope` with `secret_key`, enforcing `policy` and options.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        secret_key,
+        envelope,
+        *,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+        allow_v1 = true,
+        allow_v2 = true,
+        allowed_aead = None,
+        require_kid = false,
+        max_plaintext_len = 16_777_216,
+        max_aad_len = 1_048_576,
+    ))]
+    fn open_auto(
+        py: Python<'_>,
+        secret_key: &[u8],
+        envelope: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+        allow_v1: bool,
+        allow_v2: bool,
+        allowed_aead: Option<&str>,
+        require_kid: bool,
+        max_plaintext_len: usize,
+        max_aad_len: usize,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let opts = build_envelope_options(
+            allow_v1,
+            allow_v2,
+            allowed_aead,
+            require_kid,
+            max_plaintext_len,
+            max_aad_len,
+        )?;
+        let aad = aad.unwrap_or(&[]);
+        let pt = py.detach(|| -> PyResult<_> {
+            let hdr = Envelope::inspect(envelope).map_err(map_decryption_err)?;
+            pol.validate_kem(hdr.kem()).map_err(map_qa_err)?;
+            let sk = AgileSecretKey::from_wire_bytes(pol, secret_key).map_err(map_key_err)?;
+            Envelope::open_auto(pol, &sk, opts, envelope, aad)
+                .map(SecretVec)
+                .map_err(map_decryption_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
+    }
+}
+
+fn parse_kid_mode(kid_mode: &str, kid: Option<&[u8]>) -> PyResult<KidMode> {
+    match kid_mode.to_ascii_lowercase().as_str() {
+        "omit" => {
+            if kid.is_some() {
+                return Err(QuantAegisError::new_err(
+                    "explicit `kid` bytes may only be provided when kid_mode='explicit'",
+                ));
+            }
+            Ok(KidMode::Omit)
+        }
+        "derived" => {
+            if kid.is_some() {
+                return Err(QuantAegisError::new_err(
+                    "explicit `kid` bytes may only be provided when kid_mode='explicit'",
+                ));
+            }
+            Ok(KidMode::Derived)
+        }
+        "explicit" => {
+            let raw = kid.ok_or_else(|| {
+                QuantAegisError::new_err("kid_mode='explicit' requires a 16-byte `kid`")
+            })?;
+            let id: KeyId = raw.try_into().map_err(|_| {
+                QuantAegisError::new_err(format!(
+                    "invalid kid length: expected {KEY_ID_LEN}, got {}",
+                    raw.len()
+                ))
+            })?;
+            Ok(KidMode::Explicit(id))
+        }
+        other => Err(QuantAegisError::new_err(format!(
+            "unknown kid_mode '{other}' (expected 'omit', 'derived', or 'explicit')"
+        ))),
+    }
+}
+
+fn build_envelope_options(
+    allow_v1: bool,
+    allow_v2: bool,
+    allowed_aead: Option<&str>,
+    require_kid: bool,
+    max_plaintext_len: usize,
+    max_aad_len: usize,
+) -> PyResult<EnvelopeOptions> {
+    let aead_opt = match allowed_aead {
+        Some(name) => Some(parse_aead_alg(name)?),
+        None => None,
+    };
+    Ok(EnvelopeOptions::new()
+        .with_allow_v1(allow_v1)
+        .with_allow_v2(allow_v2)
+        .with_allowed_aead(aead_opt)
+        .with_require_kid(require_kid)
+        .with_max_plaintext_len(max_plaintext_len)
+        .with_max_aad_len(max_aad_len))
+}
+
+fn parse_hpke_suite(suite: &str) -> PyResult<HpkeSuite> {
+    match suite.to_ascii_lowercase().as_str() {
+        "ml-kem-768/hkdf-sha256/aes-256-gcm"
+        | "mlkem768/hkdf-sha256/aes-256-gcm"
+        | "ml-kem-768" => Ok(HpkeSuite::ML_KEM_768_HKDF_SHA256_AES_256_GCM),
+        "mlkem768-x25519/hkdf-sha256/aes-256-gcm"
+        | "x-wing/hkdf-sha256/aes-256-gcm"
+        | "mlkem768-x25519"
+        | "x-wing" => Ok(HpkeSuite::MLKEM768_X25519_HKDF_SHA256_AES_256_GCM),
+        other => Err(UnsupportedAlgorithmError::new_err(format!(
+            "unsupported HPKE suite '{other}'"
+        ))),
+    }
+}
+
+fn parse_hpke_public_key(
+    pol: SecurityPolicy,
+    suite: HpkeSuite,
+    bytes: &[u8],
+) -> PyResult<AgilePublicKey> {
+    let kem = suite.kem().kem_algorithm();
+    if bytes.starts_with(b"QAPK") && bytes.len() == 7 + kem.encapsulation_key_len() {
+        AgilePublicKey::from_wire_bytes(pol, bytes).map_err(map_key_err)
+    } else {
+        AgilePublicKey::from_raw(pol, kem, bytes).map_err(map_key_err)
+    }
+}
+
+fn parse_hpke_secret_key(
+    pol: SecurityPolicy,
+    suite: HpkeSuite,
+    bytes: &[u8],
+) -> PyResult<AgileSecretKey> {
+    let kem = suite.kem().kem_algorithm();
+    if bytes.starts_with(b"QASK") && bytes.len() == 7 + kem.decapsulation_key_len() {
+        AgileSecretKey::from_wire_bytes(pol, bytes).map_err(map_key_err)
+    } else {
+        AgileSecretKey::from_raw(pol, kem, bytes).map_err(map_key_err)
+    }
+}
+
+/// Experimental one-shot IETF HPKE Base (`RFC 9180` + `draft-ietf-hpke-pq-05`).
+#[pyclass(name = "HpkeBase", frozen)]
+struct PyHpkeBase;
+
+#[pymethods]
+impl PyHpkeBase {
+    /// Post-quantum suite: `ML-KEM-768` (`0x0041`) / `HKDF-SHA256` (`0x0001`) / `AES-256-GCM` (`0x0002`).
+    #[classattr]
+    const SUITE_ML_KEM_768: &'static str = "ML-KEM-768/HKDF-SHA256/AES-256-GCM";
+
+    /// Hybrid suite: `MLKEM768-X25519` (`0x647A`) / `HKDF-SHA256` (`0x0001`) / `AES-256-GCM` (`0x0002`).
+    #[classattr]
+    const SUITE_MLKEM768_X25519: &'static str = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM";
+
+    /// Single-shot HPKE Base seal returning `(enc, ct_tag)`.
+    ///
+    /// Accepts either raw KEM public key bytes or `QAPK` wire bytes.
+    #[staticmethod]
+    #[pyo3(signature = (
+        public_key,
+        plaintext,
+        *,
+        suite = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info = None,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+    ))]
+    fn seal(
+        py: Python<'_>,
+        public_key: &[u8],
+        plaintext: &[u8],
+        suite: &str,
+        info: Option<&[u8]>,
+        aad: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+        let pol = parse_policy(policy)?;
+        let suite = parse_hpke_suite(suite)?;
+        let info = info.unwrap_or(&[]);
+        let aad = aad.unwrap_or(&[]);
+        let (enc, ct_tag) = py.detach(|| -> PyResult<_> {
+            pol.validate_kem(suite.kem().kem_algorithm())
+                .map_err(map_qa_err)?;
+            let pk = parse_hpke_public_key(pol, suite, public_key)?;
+            HpkeBase::seal(pol, suite, &pk, info, aad, plaintext).map_err(map_qa_err)
+        })?;
+        Ok((
+            copy_to_py_bytes(py, &enc)?.unbind(),
+            copy_to_py_bytes(py, &ct_tag)?.unbind(),
+        ))
+    }
+
+    /// Single-shot HPKE Base open taking separate `(enc, ct_tag)`.
+    ///
+    /// Accepts either raw KEM secret key bytes or `QASK` wire bytes.
+    #[staticmethod]
+    #[pyo3(signature = (
+        secret_key,
+        enc,
+        ct_tag,
+        *,
+        suite = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info = None,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        py: Python<'_>,
+        secret_key: &[u8],
+        enc: &[u8],
+        ct_tag: &[u8],
+        suite: &str,
+        info: Option<&[u8]>,
+        aad: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let suite = parse_hpke_suite(suite)?;
+        let info = info.unwrap_or(&[]);
+        let aad = aad.unwrap_or(&[]);
+        let pt = py.detach(|| -> PyResult<_> {
+            pol.validate_kem(suite.kem().kem_algorithm())
+                .map_err(map_qa_err)?;
+            let sk = parse_hpke_secret_key(pol, suite, secret_key)?;
+            HpkeBase::open(pol, suite, &sk, enc, info, aad, ct_tag)
+                .map(SecretVec)
+                .map_err(map_decryption_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
+    }
+
+    /// Single-shot HPKE Base seal returning concatenated `enc || ct_tag`.
+    #[staticmethod]
+    #[pyo3(signature = (
+        public_key,
+        plaintext,
+        *,
+        suite = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info = None,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+    ))]
+    fn seal_concat(
+        py: Python<'_>,
+        public_key: &[u8],
+        plaintext: &[u8],
+        suite: &str,
+        info: Option<&[u8]>,
+        aad: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let suite = parse_hpke_suite(suite)?;
+        let info = info.unwrap_or(&[]);
+        let aad = aad.unwrap_or(&[]);
+        let combined = py.detach(|| -> PyResult<_> {
+            pol.validate_kem(suite.kem().kem_algorithm())
+                .map_err(map_qa_err)?;
+            let pk = parse_hpke_public_key(pol, suite, public_key)?;
+            HpkeBase::seal_concat(pol, suite, &pk, info, aad, plaintext).map_err(map_qa_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &combined)?.unbind())
+    }
+
+    /// Single-shot HPKE Base open taking concatenated `enc || ct_tag`.
+    #[staticmethod]
+    #[pyo3(signature = (
+        secret_key,
+        combined,
+        *,
+        suite = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info = None,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+    ))]
+    fn open_concat(
+        py: Python<'_>,
+        secret_key: &[u8],
+        combined: &[u8],
+        suite: &str,
+        info: Option<&[u8]>,
+        aad: Option<&[u8]>,
+        policy: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let pol = parse_policy(policy)?;
+        let suite = parse_hpke_suite(suite)?;
+        let info = info.unwrap_or(&[]);
+        let aad = aad.unwrap_or(&[]);
+        let pt = py.detach(|| -> PyResult<_> {
+            pol.validate_kem(suite.kem().kem_algorithm())
+                .map_err(map_qa_err)?;
+            let sk = parse_hpke_secret_key(pol, suite, secret_key)?;
+            HpkeBase::open_concat(pol, suite, &sk, combined, info, aad)
+                .map(SecretVec)
+                .map_err(map_decryption_err)
+        })?;
+        Ok(copy_to_py_bytes(py, &pt)?.unbind())
+    }
 }
 
 /// Self-describing crypto-agile KEM key management & encapsulation/decapsulation.
@@ -1314,6 +1723,75 @@ impl PyKemKeyring {
         Ok(ring.len_for(alg))
     }
 
+    /// Number of keys registered with a QAEN v2 `kid` index entry.
+    #[getter]
+    fn indexed_kid_count(&self) -> PyResult<usize> {
+        let ring = self
+            .inner
+            .lock()
+            .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+        Ok(ring.indexed_kid_count())
+    }
+
+    /// Validates and adds a `QASK` wire-encoded secret key indexed by an explicit 16-byte `kid`.
+    ///
+    /// Rejects duplicate `(algorithm, kid)` registrations with `InvalidKeyError`.
+    #[pyo3(signature = (secret_key, kid, *, policy = "permissive"))]
+    fn add_wire_key_with_kid(
+        &self,
+        py: Python<'_>,
+        secret_key: &[u8],
+        kid: &[u8],
+        policy: &str,
+    ) -> PyResult<&'static str> {
+        let pol = parse_policy(policy)?;
+        let kid_arr: KeyId = kid.try_into().map_err(|_| {
+            QuantAegisError::new_err(format!(
+                "invalid kid length: expected {KEY_ID_LEN}, got {}",
+                kid.len()
+            ))
+        })?;
+        py.detach(|| {
+            let mut ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            let outcome = ring
+                .try_add_wire_bytes_with_kid(pol, secret_key, kid_arr)
+                .map_err(map_key_err)?;
+            match outcome {
+                KeyringInsertOutcome::Inserted { algorithm, .. } => Ok(algorithm.name()),
+                _ => Err(InvalidKeyError::new_err("unexpected keyring outcome")),
+            }
+        })
+    }
+
+    /// Validates and adds a `QASK` wire-encoded secret key indexed by its deterministic QAEN v2
+    /// derived `kid`, returning `(algorithm_name, kid_bytes)`.
+    #[pyo3(signature = (secret_key, *, policy = "permissive"))]
+    fn add_wire_key_with_derived_kid(
+        &self,
+        py: Python<'_>,
+        secret_key: &[u8],
+        policy: &str,
+    ) -> PyResult<(&'static str, Py<PyBytes>)> {
+        let pol = parse_policy(policy)?;
+        let (alg_name, kid) = py.detach(|| -> PyResult<_> {
+            let mut ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            let (outcome, kid) = ring
+                .try_add_wire_bytes_with_derived_kid(pol, secret_key)
+                .map_err(map_key_err)?;
+            match outcome {
+                KeyringInsertOutcome::Inserted { algorithm, .. } => Ok((algorithm.name(), kid)),
+                _ => Err(InvalidKeyError::new_err("unexpected keyring outcome")),
+            }
+        })?;
+        Ok((alg_name, copy_to_py_bytes(py, &kid)?.unbind()))
+    }
+
     /// Validates and adds a `QASK` wire-encoded secret key.
     ///
     /// Returns the canonical algorithm name if inserted, or `None` if `ignore_unknown_algorithm`
@@ -1395,6 +1873,73 @@ impl PyKemKeyring {
             meta.aead().name(),
             meta.key_index(),
             meta.attempts(),
+        ))
+    }
+
+    /// Decrypts a QAEN v1 or v2 `envelope` enforcing `EnvelopeOptions`, returning
+    /// `(plaintext, version, kem_name, aead_name, key_index, attempts, has_kid)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (
+        envelope,
+        *,
+        aad = None,
+        policy = "cryptrec_category3_plus",
+        allow_v1 = true,
+        allow_v2 = true,
+        allowed_aead = None,
+        require_kid = false,
+        max_plaintext_len = 16_777_216,
+        max_aad_len = 1_048_576,
+    ))]
+    fn open_with_options(
+        &self,
+        py: Python<'_>,
+        envelope: &[u8],
+        aad: Option<&[u8]>,
+        policy: &str,
+        allow_v1: bool,
+        allow_v2: bool,
+        allowed_aead: Option<&str>,
+        require_kid: bool,
+        max_plaintext_len: usize,
+        max_aad_len: usize,
+    ) -> PyResult<(
+        Py<PyBytes>,
+        u8,
+        &'static str,
+        &'static str,
+        usize,
+        usize,
+        bool,
+    )> {
+        let pol = parse_policy(policy)?;
+        let opts = build_envelope_options(
+            allow_v1,
+            allow_v2,
+            allowed_aead,
+            require_kid,
+            max_plaintext_len,
+            max_aad_len,
+        )?;
+        let aad = aad.unwrap_or(&[]);
+        let (pt, meta) = py.detach(|| -> PyResult<_> {
+            let ring = self
+                .inner
+                .lock()
+                .map_err(|_| QuantAegisError::new_err("keyring lock poisoned"))?;
+            let (pt, meta) = ring
+                .open_with_options(pol, opts, envelope, aad)
+                .map_err(map_decryption_err)?;
+            Ok((SecretVec(pt), meta))
+        })?;
+        Ok((
+            copy_to_py_bytes(py, &pt)?.unbind(),
+            meta.version(),
+            meta.kem().name(),
+            meta.aead().name(),
+            meta.key_index(),
+            meta.attempts(),
+            meta.has_kid(),
         ))
     }
 }
@@ -2496,6 +3041,7 @@ fn native_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("_HazmatXWing", py.get_type::<PyHazmatXWing>())?;
     // Commercial Migration & Crypto-Agility SDK
     m.add("Envelope", py.get_type::<PyEnvelope>())?;
+    m.add("HpkeBase", py.get_type::<PyHpkeBase>())?;
     m.add("AgileKem", py.get_type::<PyAgileKem>())?;
     m.add("AgileSignature", py.get_type::<PyAgileSignature>())?;
     m.add("KemKeyring", py.get_type::<PyKemKeyring>())?;

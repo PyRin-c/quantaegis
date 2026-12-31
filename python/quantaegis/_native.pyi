@@ -613,6 +613,99 @@ class Envelope:
         """
     @staticmethod
     def inspect(envelope: bytes) -> tuple[str, str, int]: ...
+    @staticmethod
+    def inspect_detailed(
+        envelope: bytes,
+    ) -> tuple[int, str, str, int, int, bytes | None]: ...
+    @staticmethod
+    def derive_kid(
+        public_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def derive_kid_from_secret(
+        secret_key: bytes,
+        *,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def seal_v2(
+        public_key: bytes,
+        plaintext: bytes,
+        *,
+        aad: bytes | None = None,
+        aead: str = "aes-256-gcm",
+        policy: str = "cryptrec_category3_plus",
+        kid_mode: str = "omit",
+        kid: bytes | None = None,
+        require_kid: bool = False,
+        max_plaintext_len: int = 16_777_216,
+        max_aad_len: int = 1_048_576,
+    ) -> bytes: ...
+    @staticmethod
+    def open_auto(
+        secret_key: bytes,
+        envelope: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        allow_v1: bool = True,
+        allow_v2: bool = True,
+        allowed_aead: str | None = None,
+        require_kid: bool = False,
+        max_plaintext_len: int = 16_777_216,
+        max_aad_len: int = 1_048_576,
+    ) -> bytes: ...
+
+@final
+class HpkeBase:
+    """Experimental one-shot IETF HPKE Base (`RFC 9180` + `draft-ietf-hpke-pq-05`)."""
+
+    SUITE_ML_KEM_768: Final[str]
+    SUITE_MLKEM768_X25519: Final[str]
+
+    @staticmethod
+    def seal(
+        public_key: bytes,
+        plaintext: bytes,
+        *,
+        suite: str = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info: bytes | None = None,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> tuple[bytes, bytes]: ...
+    @staticmethod
+    def open(
+        secret_key: bytes,
+        enc: bytes,
+        ct_tag: bytes,
+        *,
+        suite: str = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info: bytes | None = None,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def seal_concat(
+        public_key: bytes,
+        plaintext: bytes,
+        *,
+        suite: str = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info: bytes | None = None,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
+    @staticmethod
+    def open_concat(
+        secret_key: bytes,
+        combined: bytes,
+        *,
+        suite: str = "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM",
+        info: bytes | None = None,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+    ) -> bytes: ...
 
 @final
 class AgileKem:
@@ -776,6 +869,8 @@ class KemKeyring:
     def __new__(cls, *, max_attempts_per_algorithm: int = 64) -> KemKeyring: ...
     @property
     def max_attempts_per_algorithm(self) -> int: ...
+    @property
+    def indexed_kid_count(self) -> int: ...
     def __len__(self) -> int: ...
     def len_for(self, algorithm: str) -> int: ...
     def add_wire_key(
@@ -785,6 +880,19 @@ class KemKeyring:
         policy: str = "permissive",
         ignore_unknown_algorithm: bool = False,
     ) -> str | None: ...
+    def add_wire_key_with_kid(
+        self,
+        secret_key: bytes,
+        kid: bytes,
+        *,
+        policy: str = "permissive",
+    ) -> str: ...
+    def add_wire_key_with_derived_kid(
+        self,
+        secret_key: bytes,
+        *,
+        policy: str = "permissive",
+    ) -> tuple[str, bytes]: ...
     def open(
         self,
         envelope: bytes,
@@ -799,6 +907,19 @@ class KemKeyring:
         aad: bytes | None = None,
         policy: str = "cryptrec_category3_plus",
     ) -> tuple[bytes, str, str, int, int]: ...
+    def open_with_options(
+        self,
+        envelope: bytes,
+        *,
+        aad: bytes | None = None,
+        policy: str = "cryptrec_category3_plus",
+        allow_v1: bool = True,
+        allow_v2: bool = True,
+        allowed_aead: str | None = None,
+        require_kid: bool = False,
+        max_plaintext_len: int = 16_777_216,
+        max_aad_len: int = 1_048_576,
+    ) -> tuple[bytes, int, str, str, int, int, bool]: ...
 
 @final
 class SignatureKeyring:

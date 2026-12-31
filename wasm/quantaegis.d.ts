@@ -97,11 +97,19 @@ export interface AgileKemApi {
   secretToRaw(secretKey: Uint8Array, options?: PolicyOptions): Uint8Array;
 }
 
+export type KidModeName = "omit" | "derived" | "explicit";
+
 export interface EnvelopeHeader {
   readonly version: number;
   readonly kem: KemAlgorithmName;
   readonly aead: AeadAlgorithmName;
   readonly kemCtLen: number;
+}
+
+export interface DetailedEnvelopeHeader extends EnvelopeHeader {
+  readonly flags: number;
+  /** Unauthenticated 16-byte Key ID (`kid`), or `null` when absent. */
+  readonly kid: Uint8Array | null;
 }
 
 export interface EnvelopeSealOptions {
@@ -110,9 +118,26 @@ export interface EnvelopeSealOptions {
   readonly policy?: SecurityPolicyName;
 }
 
+export interface EnvelopeSealV2Options extends EnvelopeSealOptions {
+  readonly kidMode?: KidModeName;
+  readonly kid?: Uint8Array;
+  readonly requireKid?: boolean;
+  readonly maxPlaintextLen?: number;
+  readonly maxAadLen?: number;
+}
+
 export interface EnvelopeOpenOptions {
   readonly aad?: BytesLike;
   readonly policy?: SecurityPolicyName;
+}
+
+export interface EnvelopeAutoOpenOptions extends EnvelopeOpenOptions {
+  readonly allowV1?: boolean;
+  readonly allowV2?: boolean;
+  readonly allowedAead?: AeadAlgorithmInput | null;
+  readonly requireKid?: boolean;
+  readonly maxPlaintextLen?: number;
+  readonly maxAadLen?: number;
 }
 
 export interface EnvelopeKeyringOpenOptions extends EnvelopeOpenOptions {
@@ -120,20 +145,93 @@ export interface EnvelopeKeyringOpenOptions extends EnvelopeOpenOptions {
   readonly maxAttempts?: number;
 }
 
+export interface KemKeyringCreateOptions {
+  readonly maxAttempts?: number;
+}
+
+export interface KemKeyringAddOptions {
+  readonly policy?: SecurityPolicyName;
+  readonly kidMode?: KidModeName;
+  readonly kid?: Uint8Array;
+  readonly ignoreUnknownAlgorithms?: boolean;
+}
+
+export interface KemKeyringAddResult {
+  readonly skipped: boolean;
+  readonly algorithm: KemAlgorithmName | null;
+  readonly kid: Uint8Array | null;
+}
+
+export interface KemKeyringOpenResult {
+  readonly plaintext: Uint8Array;
+  readonly version: number;
+  readonly kem: KemAlgorithmName;
+  readonly aead: AeadAlgorithmName;
+  readonly keyIndex: number;
+  readonly attempts: number;
+  readonly hasKid: boolean;
+}
+
+export interface KemKeyringHandle {
+  readonly size: number;
+  addKey(secretKey: Uint8Array, options?: KemKeyringAddOptions): KemKeyringAddResult;
+  open(envelope: Uint8Array, options?: EnvelopeAutoOpenOptions): Uint8Array;
+  openWithMetadata(envelope: Uint8Array, options?: EnvelopeAutoOpenOptions): KemKeyringOpenResult;
+  /** Zeroizes and frees all keys held by this WASM keyring handle. */
+  close(): void;
+}
+
 export interface EnvelopeApi {
   generateKeypair(options?: AgileKemKeygenOptions): AgileKemKeyPair;
-  /** Inspects a `QAEN` v1 header without decrypting. Values are unauthenticated until `open` succeeds. */
+  /** Inspects a `QAEN` v1/v2 header without decrypting. Values are unauthenticated until `open` succeeds. */
   inspect(envelope: Uint8Array): EnvelopeHeader;
+  /** Inspects detailed (unauthenticated) `QAEN` v1/v2 header fields including `flags` and optional `kid`. */
+  inspectDetailed(envelope: Uint8Array): DetailedEnvelopeHeader;
+  /** Computes the deterministic 16-byte QAEN v2 Key ID from a `QAPK` wire public key. */
+  deriveKid(publicKey: Uint8Array, options?: PolicyOptions): Uint8Array;
+  /** Computes the deterministic 16-byte QAEN v2 Key ID from a `QASK` wire secret key. */
+  deriveKidFromSecret(secretKey: Uint8Array, options?: PolicyOptions): Uint8Array;
   /** Seals `plaintext` into a `QAEN` v1 envelope (`AES-256-GCM` or `ChaCha20-Poly1305`) synchronously inside WASM. */
   seal(publicKey: Uint8Array, plaintext: BytesLike, options?: EnvelopeSealOptions): Uint8Array;
-  /** Opens a `QAEN` v1 envelope synchronously inside WASM. */
+  /** Seals `plaintext` into a `QAEN` v2 one-shot envelope with explicit recipient-key binding, commitment, and optional `kid`. */
+  sealV2(publicKey: Uint8Array, plaintext: BytesLike, options?: EnvelopeSealV2Options): Uint8Array;
+  /** Opens a `QAEN` v1 or v2 envelope synchronously inside WASM. */
   open(secretKey: Uint8Array, envelope: Uint8Array, options?: EnvelopeOpenOptions): Uint8Array;
+  /** Opens a `QAEN` v1 or v2 envelope enforcing version, AEAD, `kid`, and size options prior to decapsulation. */
+  openAuto(secretKey: Uint8Array, envelope: Uint8Array, options?: EnvelopeAutoOpenOptions): Uint8Array;
   /** Attempts decryption across a rotation keyring of `QASK` wire keys (attempt-bounded, optional unknown-algorithm skip). */
   openWithKeyring(
     secretKeys: Iterable<Uint8Array>,
     envelope: Uint8Array,
     options?: EnvelopeKeyringOpenOptions,
   ): Uint8Array;
+  /** Creates an indexed WASM `KemKeyring` handle supporting O(1) QAEN v2 `kid` lookup and explicit `close()` zeroization. */
+  createKeyring(options?: KemKeyringCreateOptions): KemKeyringHandle;
+}
+
+export type HpkeSuiteName =
+  | "ML-KEM-768/HKDF-SHA256/AES-256-GCM"
+  | "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM";
+
+export interface HpkeBaseOptions {
+  readonly suite?: HpkeSuiteName | string;
+  readonly info?: BytesLike;
+  readonly aad?: BytesLike;
+  readonly policy?: SecurityPolicyName;
+}
+
+export interface HpkeSealResult {
+  readonly enc: Uint8Array;
+  readonly ctTag: Uint8Array;
+}
+
+export interface HpkeBaseApi {
+  readonly SUITE_ML_KEM_768: "ML-KEM-768/HKDF-SHA256/AES-256-GCM";
+  readonly SUITE_MLKEM768_X25519: "MLKEM768-X25519/HKDF-SHA256/AES-256-GCM";
+  seal(publicKey: Uint8Array, plaintext: BytesLike, options?: HpkeBaseOptions): HpkeSealResult;
+  open(secretKey: Uint8Array, enc: Uint8Array, ctTag: Uint8Array, options?: HpkeBaseOptions): Uint8Array;
+  sealConcat(publicKey: Uint8Array, plaintext: BytesLike, options?: HpkeBaseOptions): Uint8Array;
+  openConcat(secretKey: Uint8Array, combined: Uint8Array, options?: HpkeBaseOptions): Uint8Array;
 }
 
 export interface XWingHazmatApi {
@@ -215,6 +313,7 @@ export interface QuantAegisWasmInstance {
   readonly XWing: KemApi;
   readonly AgileKem: AgileKemApi;
   readonly Envelope: EnvelopeApi;
+  readonly HpkeBase: HpkeBaseApi;
   readonly MlDsa44: SeededSignatureApi;
   readonly MlDsa65: SeededSignatureApi;
   readonly MlDsa87: SeededSignatureApi;

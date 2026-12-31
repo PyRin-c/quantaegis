@@ -134,7 +134,7 @@ flowchart TB
 
 [Rust パッケージの導入](https://pyrin-c.github.io/quantaegis/ja/rust.html) · [C ABI アーカイブ](https://pyrin-c.github.io/quantaegis/ja/c.html) · [Wasm パッケージの導入](https://pyrin-c.github.io/quantaegis/ja/wasm.html) · [言語別の API 対応表](https://pyrin-c.github.io/quantaegis/ja/api.html)
 
-Rust と Python はプリミティブ・ハイブリッド・移行 SDK（SPKI / PKCS#8 の DER / PEM コーデックを含む）の全機能を提供します。WebAssembly はプリミティブに加えてネイティブの `QAEN` v1 `Envelope`・`AgileKem`・`SecurityPolicy` に対応し、C ABI は Layer 1 / Layer 2 の生プリミティブを提供します。
+Rust と Python はプリミティブ・ハイブリッド・移行 SDK（`QAEN` v1/v2 エンベロープ・`KemKeyring` O(1) `kid` 索引・実験的単発 IETF `HpkeBase`・SPKI / PKCS#8 の DER / PEM コーデックを含む）の全機能を提供します。WebAssembly はプリミティブに加えてネイティブの `QAEN` v1/v2 `Envelope`（索引付き `createKeyring()` ハンドル含む）・`HpkeBase`・`AgileKem`・`SecurityPolicy` に対応し、C ABI は Layer 1 / Layer 2 の生プリミティブを提供します。
 
 ### Rust ワークスペース & 検証ゲート
 ```bash
@@ -181,7 +181,7 @@ MlDsa65.verify(pk, b"release-artifact", sig, ctx=b"v1")
 Python に返される秘密値（鍵、シード、共有鍵、復号した平文、PEM 文字列）は不変の `bytes` / `str` オブジェクトであり、ライブラリからはゼロ化できません。ネイティブ側は自身のコピーを消去するので、Python 側の秘密オブジェクトはできるだけ短い期間だけ保持してください。
 
 ### WebAssembly（`crates/quantaegis-wasm` + `wasm/`）
-外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（`0.3.1` で約 395 KiB / 404,221 B。ネイティブ `QAEN` v1 `Envelope`（`AES-256-GCM`・`ChaCha20-Poly1305`）・`AgileKem`・`SecurityPolicy` 搭載）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
+外部 JS ツールチェーン不要で単体 `quantaegis_wasm.wasm`（ネイティブ `QAEN` v1/v2 `Envelope`（`AES-256-GCM`・`ChaCha20-Poly1305`）・索引付き `createKeyring()` ハンドル・実験的 `HpkeBase`・`AgileKem`・`SecurityPolicy` 搭載）をビルドし、ブラウザ・Node.js 20+・Deno・Bun・Cloudflare Workers からゼロ依存で利用できます。
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build -p quantaegis-wasm --target wasm32-unknown-unknown --release

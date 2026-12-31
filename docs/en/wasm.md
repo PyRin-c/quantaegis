@@ -23,25 +23,28 @@ In Node.js, read the compiled module with `readFile` and pass the bytes to `init
 
 Use the ESM wrapper and binary from the same package. The initializer checks for Wasm ABI version 2 and rejects a missing or incompatible version with `WebAssembly.LinkError`.
 
-For authenticated encryption, use the native synchronous `qa.Envelope` (`QAEN` v1 with `AES-256-GCM` or `ChaCha20-Poly1305`), `qa.AgileKem`, and `qa.SecurityPolicy`:
+For authenticated encryption, use the native synchronous `qa.Envelope` (`QAEN` v1 and `QAEN` v2 with `AES-256-GCM` or `ChaCha20-Poly1305`), `qa.AgileKem`, and `qa.SecurityPolicy`, or `qa.HpkeBase` for experimental one-shot IETF HPKE Base (`ML-KEM-768` / `MLKEM768-X25519`):
 
 ```js
 const { publicKey, secretKey } = qa.Envelope.generateKeypair({
   algorithm: "x-wing",
   policy: qa.SecurityPolicy.HYBRID_REQUIRED,
 });
-const packet = qa.Envelope.seal(publicKey, "confidential payload", {
+const packet = qa.Envelope.sealV2(publicKey, "confidential payload", {
   aad: "order=42",
   aead: "aes-256-gcm",
+  kidMode: "derived",
   policy: qa.SecurityPolicy.HYBRID_REQUIRED,
 });
-const plaintext = qa.Envelope.open(secretKey, packet, {
+const plaintext = qa.Envelope.openAuto(secretKey, packet, {
   aad: "order=42",
+  allowV1: false,
+  requireKid: true,
   policy: qa.SecurityPolicy.HYBRID_REQUIRED,
 });
 ```
 
-`qa.Envelope.openWithKeyring(secretKeys, packet, { aad, policy, ignoreUnknownAlgorithms, maxAttempts })` supports zero-downtime key rotation. On the lower-level KEM APIs, `qa.XWing.keygen()` returns `{ ek, dk }`, `encaps(ek)` returns `{ ct, sharedSecret }`, `decaps(dk, ct)` recovers the 32-byte secret, and `validateEk(ek)` / `validateDk(dk)` (ML-KEM) validate raw keys independently. Native failures expose a numeric code via `QuantAegisWasmError.code` (including `-11` policy violation, `-12` unsupported algorithm, `-13` unsupported version, `-14` authentication failed, and `-15` encryption failed). [TypeScript declarations](wasm-declarations.md)
+`qa.Envelope.openWithKeyring(secretKeys, packet, { aad, policy, ignoreUnknownAlgorithms, maxAttempts })` supports list-based key rotation, while `qa.Envelope.createKeyring({ maxAttempts })` creates an indexed WASM keyring handle supporting O(1) QAEN v2 `kid` lookup (`addKey`, `open`, `openWithMetadata`) that zeroizes all registered keys when `close()` is called. For standard external interop, `qa.HpkeBase.seal` / `open` (and `sealConcat` / `openConcat`) implement RFC 9180 Base mode (`seq = 0`) with `SUITE_ML_KEM_768` and `SUITE_MLKEM768_X25519`. On the lower-level KEM APIs, `qa.XWing.keygen()` returns `{ ek, dk }`, `encaps(ek)` returns `{ ct, sharedSecret }`, `decaps(dk, ct)` recovers the 32-byte secret, and `validateEk(ek)` / `validateDk(dk)` (ML-KEM) validate raw keys independently. Native failures expose a numeric code via `QuantAegisWasmError.code` (including `-11` policy violation, `-12` unsupported algorithm, `-13` unsupported version, `-14` authentication failed, and `-15` encryption failed). [TypeScript declarations](wasm-declarations.md)
 
 `qa.shake256(data, outLen)` takes an integer from 0 to 2,147,483,647. Out-of-range or non-integer values raise `RangeError` before allocation. Allowed lengths are subject to available memory. Raw hash exports return `-1` for a required null pointer and `-2` for an invalid length. Empty hash input and empty SHAKE output may use a null pointer with length zero.
 
