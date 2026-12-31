@@ -18,7 +18,7 @@ quantaegis-core = { version = "0.3.1", path = "../quantaegis-core" }
 quantaegis-hybrid = { version = "0.3.1", path = "../quantaegis-hybrid", features = ["hazmat"] }
 quantaegis-ml-dsa = { version = "0.3.1", path = "../quantaegis-ml-dsa" }
 quantaegis-ml-kem = { version = "0.3.1", path = "../quantaegis-ml-kem" }
-quantaegis-sdk = { version = "0.3.1", path = "../quantaegis-sdk", default-features = false, features = ["hpke"] }
+quantaegis-sdk = { version = "0.3.1", path = "../quantaegis-sdk", default-features = false, features = ["hpke", "cms"] }
 quantaegis-sha3 = { version = "0.3.1", path = "../quantaegis-sha3" }
 quantaegis-slh-dsa = { version = "0.3.1", path = "../quantaegis-slh-dsa" }
 

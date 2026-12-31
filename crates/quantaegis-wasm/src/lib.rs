@@ -22,9 +22,11 @@ use quantaegis_hybrid::{MlDsa65Ed25519, XWing, mldsa65_ed25519, xwing};
 use quantaegis_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ml_dsa_44, ml_dsa_65, ml_dsa_87};
 use quantaegis_ml_kem::{MlKem512, MlKem768, MlKem1024, ml_kem_512, ml_kem_768, ml_kem_1024};
 use quantaegis_sdk::{
-    AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, Envelope, EnvelopeOptions,
-    EnvelopeStreamOpener, EnvelopeStreamSealer, HpkeBase, HpkeSuite, KEY_ID_LEN, KemAlgorithm,
-    KemKeyring, KeyId, KeyringInsertOutcome, KidMode, SecurityPolicy, StreamOptions,
+    AeadAlgorithm, AgileKeyPair, AgilePublicKey, AgileSecretKey, CmsAuthEnvelopedData,
+    CmsContentAead, CmsKeyWrap, CmsOptions, CmsRecipient, CmsRecipientId, Envelope,
+    EnvelopeOptions, EnvelopeStreamOpener, EnvelopeStreamSealer, HpkeBase, HpkeSuite, KEY_ID_LEN,
+    KemAlgorithm, KemKeyring, KeyId, KeyringInsertOutcome, KidMode, SecurityPolicy, StreamOptions,
+    rfc9935,
 };
 use quantaegis_sha3::{Sha3_256, Shake256};
 use quantaegis_slh_dsa::{
@@ -2442,6 +2444,334 @@ pub unsafe extern "C" fn quantaegis_wasm_hpke_base_open(
         Err(e) => return map_err(e),
     };
     match unsafe { write_var_out(&pt.0, pt_out, pt_cap, pt_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+fn parse_wasm_cms_aead(id: u32) -> core::result::Result<CmsContentAead, i32> {
+    match id {
+        1 => Ok(CmsContentAead::Aes128Gcm),
+        2 => Ok(CmsContentAead::Aes256Gcm),
+        _ => Err(-12),
+    }
+}
+
+fn parse_wasm_cms_wrap(id: u32) -> core::result::Result<Option<CmsKeyWrap>, i32> {
+    match id {
+        0 => Ok(None),
+        1 => Ok(Some(CmsKeyWrap::Aes128Wrap)),
+        2 => Ok(Some(CmsKeyWrap::Aes256Wrap)),
+        _ => Err(-12),
+    }
+}
+
+fn cms_aead_to_u32(aead: CmsContentAead) -> u32 {
+    match aead {
+        CmsContentAead::Aes128Gcm => 1,
+        CmsContentAead::Aes256Gcm => 2,
+        _ => 0,
+    }
+}
+
+fn cms_wrap_to_u32(wrap: CmsKeyWrap) -> u32 {
+    match wrap {
+        CmsKeyWrap::Aes128Wrap => 1,
+        CmsKeyWrap::Aes256Wrap => 2,
+        _ => 0,
+    }
+}
+
+fn parse_wasm_cms_pk(
+    policy: SecurityPolicy,
+    bytes: &[u8],
+) -> core::result::Result<AgilePublicKey, i32> {
+    if bytes.starts_with(b"QAPK") {
+        AgilePublicKey::from_wire_bytes(policy, bytes).map_err(map_err)
+    } else {
+        rfc9935::decode_spki_der(policy, bytes).map_err(map_err)
+    }
+}
+
+fn parse_wasm_cms_sk(
+    policy: SecurityPolicy,
+    bytes: &[u8],
+) -> core::result::Result<AgileSecretKey, i32> {
+    if bytes.starts_with(b"QASK") {
+        AgileSecretKey::from_wire_bytes(policy, bytes).map_err(map_err)
+    } else {
+        rfc9935::decode_pkcs8_der(policy, bytes).map_err(map_err)
+    }
+}
+
+fn read_u32_le(cur: &mut &[u8]) -> core::result::Result<u32, i32> {
+    if cur.len() < 4 {
+        return Err(-2);
+    }
+    let val = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+    *cur = &cur[4..];
+    Ok(val)
+}
+
+fn read_slice_le<'a>(cur: &mut &'a [u8]) -> core::result::Result<&'a [u8], i32> {
+    let len = read_u32_le(cur)? as usize;
+    if cur.len() < len {
+        return Err(-2);
+    }
+    let (head, tail) = cur.split_at(len);
+    *cur = tail;
+    Ok(head)
+}
+
+type ParsedCmsRecipientEntry<'a> = (
+    AgilePublicKey,
+    Vec<u8>,
+    Option<&'a [u8]>,
+    Option<CmsKeyWrap>,
+);
+
+/// Encrypts `pt` into DER-encoded CMS `AuthEnvelopedData` for one or more ML-KEM recipients.
+///
+/// `recips_blob` format (little-endian):
+/// `count:u32 | (pk_len:u32 | pk | ski_len:u32 | ski | ukm_flag:u32 | ukm_len:u32 | ukm | wrap_id:u32)*`
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub unsafe extern "C" fn quantaegis_wasm_cms_encrypt(
+    policy_id: u32,
+    content_aead_id: u32,
+    recips_blob: *const u8,
+    recips_blob_len: usize,
+    auth_attrs: *const u8,
+    auth_attrs_len: usize,
+    max_pt_len: u32,
+    max_recipients: u32,
+    pt: *const u8,
+    pt_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let aead = match parse_wasm_cms_aead(content_aead_id) {
+        Ok(a) => a,
+        Err(rc) => return rc,
+    };
+    let mut cur = match unsafe { in_slice(recips_blob, recips_blob_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let auth_attrs_bytes = match unsafe { in_slice(auth_attrs, auth_attrs_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let pt_bytes = match unsafe { in_slice(pt, pt_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let count = match read_u32_le(&mut cur) {
+        Ok(c) => c as usize,
+        Err(rc) => return rc,
+    };
+    let max_recips = max_recipients as usize;
+    if count == 0 || count > max_recips {
+        return -2;
+    }
+    let mut parsed_entries: Vec<ParsedCmsRecipientEntry<'_>> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pk_bytes = match read_slice_le(&mut cur) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let ski_bytes = match read_slice_le(&mut cur) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let has_ukm = match read_u32_le(&mut cur) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let ukm_bytes = match read_slice_le(&mut cur) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let wrap_id = match read_u32_le(&mut cur) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let wrap = match parse_wasm_cms_wrap(wrap_id) {
+            Ok(w) => w,
+            Err(rc) => return rc,
+        };
+        let pk = match parse_wasm_cms_pk(policy, pk_bytes) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let ukm = if has_ukm != 0 { Some(ukm_bytes) } else { None };
+        parsed_entries.push((pk, ski_bytes.to_vec(), ukm, wrap));
+    }
+    if !cur.is_empty() {
+        return -2;
+    }
+
+    let mut recips = Vec::with_capacity(parsed_entries.len());
+    for (pk, ski, ukm, wrap) in &parsed_entries {
+        let mut r = CmsRecipient::with_ski(ski.clone(), pk);
+        if let Some(u) = *ukm {
+            r = r.with_ukm(u);
+        }
+        if let Some(w) = *wrap {
+            r = r.with_wrap(w);
+        }
+        recips.push(r);
+    }
+
+    let mut opts = CmsOptions::new()
+        .with_max_plaintext_len(max_pt_len as usize)
+        .with_max_recipients(max_recips);
+    if !auth_attrs_bytes.is_empty() {
+        opts = opts.with_auth_attrs_body_der(auth_attrs_bytes.to_vec());
+    }
+    let mut rng = HostRng;
+    let der = match CmsAuthEnvelopedData::encrypt_with_rng(
+        policy, aead, &recips, pt_bytes, &opts, &mut rng,
+    ) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(&der, out, out_cap, out_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Decrypts DER-encoded CMS `AuthEnvelopedData` with `sk` (`QASK` or RFC 9935 PKCS#8 DER).
+///
+/// Writes `[content_aead_id, kem_wire_id, wrap_id, recipient_index, has_ukm, has_auth_attrs]`
+/// to `meta_out` when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub unsafe extern "C" fn quantaegis_wasm_cms_decrypt(
+    policy_id: u32,
+    sk: *const u8,
+    sk_len: usize,
+    expected_ski: *const u8,
+    expected_ski_len: usize,
+    max_pt_len: u32,
+    max_recipients: u32,
+    der: *const u8,
+    der_len: usize,
+    pt_out: *mut u8,
+    pt_cap: usize,
+    pt_len_out: *mut u32,
+    meta_out: *mut u32,
+) -> i32 {
+    let policy = match parse_policy_id(policy_id) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let sk_bytes = match unsafe { in_slice(sk, sk_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ski_bytes = match unsafe { in_slice(expected_ski, expected_ski_len, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let der_bytes = match unsafe { in_slice(der, der_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let parsed_sk = match parse_wasm_cms_sk(policy, sk_bytes) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let expected_rid = if ski_bytes.is_empty() {
+        None
+    } else {
+        Some(CmsRecipientId::SubjectKeyIdentifier(ski_bytes.to_vec()))
+    };
+    let opts = CmsOptions::new()
+        .with_max_plaintext_len(max_pt_len as usize)
+        .with_max_recipients(max_recipients as usize);
+    let (pt, meta) = match CmsAuthEnvelopedData::decrypt(
+        policy,
+        &parsed_sk,
+        expected_rid.as_ref(),
+        der_bytes,
+        &opts,
+    ) {
+        Ok((v, m)) => (SecretVec(v), m),
+        Err(e) => return map_err(e),
+    };
+    if let Err(rc) = unsafe { write_var_out(&pt.0, pt_out, pt_cap, pt_len_out) } {
+        return rc;
+    }
+    if !meta_out.is_null() {
+        let fields = [
+            cms_aead_to_u32(meta.content_aead()),
+            u32::from(meta.kem().wire_id()),
+            cms_wrap_to_u32(meta.wrap()),
+            u32::try_from(meta.recipient_index()).unwrap_or(u32::MAX),
+            u32::from(meta.has_ukm()),
+            u32::from(meta.has_auth_attrs()),
+        ];
+        for (i, val) in fields.into_iter().enumerate() {
+            // SAFETY: Caller allocates 6 * 4 = 24 writable bytes when `meta_out` is non-null.
+            if let Err(rc) = unsafe { write_u32_out(meta_out.add(i), val) } {
+                return rc;
+            }
+        }
+    }
+    0
+}
+
+/// Encodes CMS DER bytes into an RFC 7468 `-----BEGIN CMS-----` PEM UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_cms_encode_pem(
+    der: *const u8,
+    der_len: usize,
+    pem_out: *mut u8,
+    pem_cap: usize,
+    pem_len_out: *mut u32,
+) -> i32 {
+    let der_bytes = match unsafe { in_slice(der, der_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let pem = match CmsAuthEnvelopedData::encode_pem(der_bytes) {
+        Ok(s) => s,
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(pem.as_bytes(), pem_out, pem_cap, pem_len_out) } {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Decodes a `-----BEGIN CMS-----` PEM UTF-8 string into CMS DER bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quantaegis_wasm_cms_decode_pem(
+    pem: *const u8,
+    pem_len: usize,
+    der_out: *mut u8,
+    der_cap: usize,
+    der_len_out: *mut u32,
+) -> i32 {
+    let pem_bytes = match unsafe { in_slice(pem, pem_len, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let Ok(pem_str) = core::str::from_utf8(pem_bytes) else {
+        return -5;
+    };
+    let der = match CmsAuthEnvelopedData::decode_pem(pem_str) {
+        Ok(v) => v,
+        Err(e) => return map_err(e),
+    };
+    match unsafe { write_var_out(&der, der_out, der_cap, der_len_out) } {
         Ok(()) => 0,
         Err(rc) => rc,
     }

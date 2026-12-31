@@ -13,6 +13,9 @@ as defined in [RELEASING.md](RELEASING.md).
 
 ### Added
 
+- **Standards-track CMS `AuthEnvelopedData` + `KEMRecipientInfo` adapter for ML-KEM (`RFC 9629`, `RFC 9936`, `RFC 5083`, `RFC 5084`, `RFC 3394`)** across Rust (`quantaegis-sdk` opt-in `cms` feature, zero new crates in `Cargo.lock`), Python (`CmsAuthEnvelopedData`), and WebAssembly (`qa.Cms`):
+  - Supports multi-recipient `ML-KEM-512` / `ML-KEM-768` / `ML-KEM-1024` with `HKDF-SHA256`, pure-Rust constant-time RFC 3394 `AES-128-KW` / `AES-256-KW`, `AES-128-GCM` / `AES-256-GCM`, both `subjectKeyIdentifier` and `issuerAndSerialNumber` recipient identifiers, optional `ukm`, optional RFC 5083 `authAttrs` AAD, strict canonical DER & `-----BEGIN CMS-----` PEM, and `SecurityPolicy` enforcement (blocking 128-bit symmetric suites under `CryptrecCategory3Plus`).
+  - Verified against the verbatim official RFC 9936 Appendix C test vector (Rust, Python, and WASM), official RFC 3394 §4.1/§4.6 AES-KW vectors, and live bidirectional OpenSSL 4.1 `openssl cms` multi-recipient interoperability.
 - **QAEN v2 streaming authenticated encryption (`FLAG_STREAM = 0x02`)** across Rust (`quantaegis-sdk`), Python (`quantaegis`), and WebAssembly (`@quantaegis/wasm`):
   - Wire format `H | C[32]` followed by sequential authenticated records `R_i (i:u32 | final:u8 | n:u32) | ct[n] | tag[16]` with per-record nonce `base_nonce XOR (0[8] || i_be)`, per-record AAD `H || C || T || R_i`, fixed `1 MiB` non-final records, mandatory single `final = 1` record (`0 <= n < 1 MiB`), default `4 GiB` / hard `64 GiB` total plaintext cap (`StreamOptions`), O(1) `KemKeyring::open_stream` support, and poison-on-error zeroization.
   - Rust: `EnvelopeStreamSealer`, `EnvelopeStreamOpener`, `StreamOptions`, `OpenStreamOutcome`, `Envelope::{inspect_stream_header, stream_prefix_len, stream_sealer*, stream_opener*}`, `KemKeyring::open_stream`.

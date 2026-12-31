@@ -3,6 +3,8 @@
 //! bodies ([`base64`]), and RFC 5958 `OneAsymmetricKey` framing ([`pkcs8`]).
 
 pub(crate) mod base64;
+#[cfg(any(feature = "hpke", feature = "cms"))]
+pub(crate) mod hkdf_sha256;
 pub(crate) mod pkcs8;
 mod secret_vec;
 

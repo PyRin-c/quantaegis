@@ -201,7 +201,7 @@ jobs:
       - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets
-          cargo test --locked -p quantaegis-sdk --features hpke
+          cargo test --locked -p quantaegis-sdk --features hpke,cms
           cargo test --locked --doc
           cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p quantaegis-wasm --lib
@@ -797,7 +797,7 @@ jobs:
       - name: Run Rust workspace, doctest, and xtask tests
         run: |
           cargo test --locked --all-targets
-          cargo test --locked -p quantaegis-sdk --features hpke
+          cargo test --locked -p quantaegis-sdk --features hpke,cms
           cargo test --locked --doc
           cargo test --locked -p quantaegis-fips-cdylib
           cargo test --locked -p quantaegis-wasm --lib
@@ -1068,7 +1068,9 @@ jobs:
       - name: Live bidirectional interop and DER/PEM key exchange against OpenSSL
         env:
           QUANTAEGIS_OPENSSL: /usr/bin/openssl
-        run: cargo run --locked --release -p xtask -- interop --backend openssl --strict
+        run: |
+          cargo run --locked --release -p xtask -- interop --backend openssl --strict
+          cargo test --locked -p quantaegis-sdk --features cms --test cms_rfc9936
       - name: Live bidirectional interop and DER/PEM key exchange against RustCrypto
         run: cargo test --locked --manifest-path tests/interop/rustcrypto/Cargo.toml --release
       - name: Supply-chain gate, CycloneDX 1.5 SBOM & THIRD_PARTY_NOTICES check

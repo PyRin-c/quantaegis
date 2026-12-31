@@ -23,6 +23,7 @@ from enum import Enum
 from ._native import (
     AgileKem,
     AgileSignature,
+    CmsAuthEnvelopedData,
     DecryptionError,
     Envelope,
     EnvelopeStreamOpener,
@@ -213,6 +214,7 @@ def open_stream_iter(
 __all__ = [
     "AgileKem",
     "AgileSignature",
+    "CmsAuthEnvelopedData",
     "DecryptionError",
     "Envelope",
     "EnvelopeStreamOpener",

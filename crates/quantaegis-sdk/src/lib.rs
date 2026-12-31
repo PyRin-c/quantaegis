@@ -18,6 +18,8 @@
 
 pub mod agility;
 pub mod algorithm;
+#[cfg(feature = "cms")]
+pub mod cms;
 mod codec;
 pub mod envelope;
 #[cfg(feature = "hpke")]
@@ -31,6 +33,12 @@ pub mod signature_agility;
 
 pub use agility::{AgileKeyPair, AgilePublicKey, AgileSecretKey};
 pub use algorithm::{AeadAlgorithm, KemAlgorithm, SignatureAlgorithm};
+#[cfg(feature = "cms")]
+pub use cms::{
+    CmsAuthEnvelopedData, CmsContentAead, CmsDecryptOutcome, CmsInspection, CmsKeyWrap, CmsOptions,
+    CmsRecipient, CmsRecipientId, CmsRecipientInspection, DEFAULT_MAX_CMS_PLAINTEXT_LEN,
+    DEFAULT_MAX_CMS_RECIPIENTS, MAX_CMS_DER_LEN,
+};
 pub use envelope::{
     DEFAULT_MAX_STREAM_PLAINTEXT_LEN, Envelope, EnvelopeHeader, EnvelopeOptions,
     EnvelopeStreamOpener, EnvelopeStreamSealer, HARD_MAX_STREAM_PLAINTEXT_LEN, KEY_ID_LEN, KeyId,

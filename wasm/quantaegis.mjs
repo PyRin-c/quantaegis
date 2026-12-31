@@ -2179,6 +2179,284 @@ export async function initQuantAegisWasm(wasmSource) {
     }
   }
 
+  const CMS_AEAD_TO_ID = new Map([
+    ["aes-128-gcm", 1],
+    ["aes_128_gcm", 1],
+    ["aes128-gcm", 1],
+    ["aes-256-gcm", 2],
+    ["aes_256_gcm", 2],
+    ["aes256-gcm", 2],
+  ]);
+  const CMS_AEAD_NAME_BY_ID = new Map([
+    [1, "AES-128-GCM"],
+    [2, "AES-256-GCM"],
+  ]);
+  const CMS_WRAP_TO_ID = new Map([
+    ["aes-128-kw", 1],
+    ["aes128-wrap", 1],
+    ["aes_128_kw", 1],
+    ["aes-256-kw", 2],
+    ["aes256-wrap", 2],
+    ["aes_256_kw", 2],
+  ]);
+  const CMS_WRAP_NAME_BY_ID = new Map([
+    [1, "AES-128-KW"],
+    [2, "AES-256-KW"],
+  ]);
+
+  function packCmsRecipients(recipients) {
+    if (!Array.isArray(recipients) || recipients.length === 0) {
+      throw new QuantAegisWasmError(-2, "Cms.encrypt failed: recipients must be a non-empty array");
+    }
+    const items = [];
+    let totalLen = 4;
+    let overheadEst = 256;
+    for (const r of recipients) {
+      if (r === null || typeof r !== "object") {
+        throw new TypeError("each CMS recipient must be an object { publicKey, ski, ukm?, wrap? }");
+      }
+      const pk = asBytes(r.publicKey, "recipient.publicKey");
+      const ski = asBytes(r.ski, "recipient.ski");
+      const hasUkm = r.ukm !== undefined && r.ukm !== null ? 1 : 0;
+      const ukm = hasUkm ? asBytes(r.ukm, "recipient.ukm") : EMPTY_INPUT;
+      let wrapId = 0;
+      if (r.wrap !== undefined && r.wrap !== null) {
+        if (typeof r.wrap !== "string") throw new TypeError("recipient.wrap must be a string");
+        wrapId = CMS_WRAP_TO_ID.get(r.wrap.toLowerCase()) ?? -1;
+        if (wrapId < 0) {
+          throw new QuantAegisWasmError(-12, `unsupported CMS wrap algorithm: ${r.wrap}`);
+        }
+      }
+      totalLen += 4 + pk.length + 4 + ski.length + 4 + 4 + ukm.length + 4;
+      overheadEst += 2048 + ski.length + ukm.length;
+      items.push({ pk, ski, hasUkm, ukm, wrapId });
+    }
+    const buf = new Uint8Array(totalLen);
+    const dv = new DataView(buf.buffer);
+    let off = 0;
+    dv.setUint32(off, items.length, true);
+    off += 4;
+    for (const it of items) {
+      dv.setUint32(off, it.pk.length, true);
+      off += 4;
+      buf.set(it.pk, off);
+      off += it.pk.length;
+      dv.setUint32(off, it.ski.length, true);
+      off += 4;
+      buf.set(it.ski, off);
+      off += it.ski.length;
+      dv.setUint32(off, it.hasUkm, true);
+      off += 4;
+      dv.setUint32(off, it.ukm.length, true);
+      off += 4;
+      buf.set(it.ukm, off);
+      off += it.ukm.length;
+      dv.setUint32(off, it.wrapId, true);
+      off += 4;
+    }
+    return { blob: buf, overheadEst };
+  }
+
+  const Cms = Object.freeze({
+    encrypt(recipients, plaintext, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const aeadName = opts.contentAead === undefined ? "aes-256-gcm" : opts.contentAead;
+      if (typeof aeadName !== "string") throw new TypeError("contentAead must be a string");
+      const contentAeadId = CMS_AEAD_TO_ID.get(aeadName.toLowerCase());
+      if (contentAeadId === undefined) {
+        throw new QuantAegisWasmError(-12, `unsupported CMS contentAead: ${aeadName}`);
+      }
+      const maxPtLen =
+        opts.maxPlaintextLen === undefined ? DEFAULT_MAX_PLAINTEXT_LEN : opts.maxPlaintextLen;
+      const maxRecipients =
+        opts.maxRecipients === undefined ? DEFAULT_MAX_KEYRING_ATTEMPTS : opts.maxRecipients;
+      if (!Number.isInteger(maxPtLen) || maxPtLen < 0 || maxPtLen > MAX_SLICE_LEN) {
+        throw new RangeError("maxPlaintextLen must be a valid non-negative 32-bit integer");
+      }
+      if (!Number.isInteger(maxRecipients) || maxRecipients < 1 || maxRecipients > MAX_SLICE_LEN) {
+        throw new RangeError("maxRecipients must be a positive 32-bit integer");
+      }
+      const ptBytes = asBytes(plaintext, "plaintext");
+      if (ptBytes.length > maxPtLen) {
+        throw new QuantAegisWasmError(-2, "Cms.encrypt failed: invalid buffer length");
+      }
+      const authAttrsBytes =
+        opts.authAttrsDer !== undefined && opts.authAttrsDer !== null
+          ? asBytes(opts.authAttrsDer, "authAttrsDer")
+          : EMPTY_INPUT;
+      const { blob, overheadEst } = packCmsRecipients(recipients);
+      const outCap = overheadEst + authAttrsBytes.length + ptBytes.length;
+      if (outCap > MAX_SLICE_LEN) {
+        throw new RangeError("CMS message exceeds maximum WASM capacity");
+      }
+      let blobPtr = 0;
+      let aaPtr = 0;
+      let ptPtr = 0;
+      let outPtr = 0;
+      let outLenPtr = 0;
+      try {
+        blobPtr = writeBytes(blob, freePublic);
+        aaPtr = writeOptionalBytes(authAttrsBytes, freePublic);
+        ptPtr = writeOptionalBytes(ptBytes, freeSecret);
+        outPtr = allocBytes(outCap);
+        outLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_cms_encrypt(
+            policyId,
+            contentAeadId,
+            blobPtr,
+            blob.length,
+            aaPtr,
+            authAttrsBytes.length,
+            maxPtLen,
+            maxRecipients,
+            ptPtr,
+            ptBytes.length,
+            outPtr,
+            outCap,
+            outLenPtr,
+          ),
+          "Cms.encrypt",
+        );
+        return readCopy(outPtr, readU32(outLenPtr));
+      } finally {
+        freePublic(blobPtr, blob.length);
+        freePublic(aaPtr, authAttrsBytes.length);
+        freeSecret(ptPtr, ptBytes.length);
+        freePublic(outPtr, outCap);
+        freePublic(outLenPtr, 4);
+        scrubStack();
+      }
+    },
+    encodePem(der) {
+      const derBytes = asBytes(der, "der");
+      const b64Len = Math.ceil(derBytes.length / 3) * 4;
+      const pemCap = 64 + b64Len + Math.ceil(b64Len / 64) + 16;
+      let derPtr = 0;
+      let pemPtr = 0;
+      let pemLenPtr = 0;
+      try {
+        derPtr = writeBytes(derBytes, freePublic);
+        pemPtr = allocBytes(pemCap);
+        pemLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_cms_encode_pem(derPtr, derBytes.length, pemPtr, pemCap, pemLenPtr),
+          "Cms.encodePem",
+        );
+        return new TextDecoder().decode(readCopy(pemPtr, readU32(pemLenPtr)));
+      } finally {
+        freePublic(derPtr, derBytes.length);
+        freePublic(pemPtr, pemCap);
+        freePublic(pemLenPtr, 4);
+      }
+    },
+    decodePem(pem) {
+      const pemBytes = asBytes(pem, "pem");
+      const derCap = pemBytes.length + 16;
+      let pemPtr = 0;
+      let derPtr = 0;
+      let derLenPtr = 0;
+      try {
+        pemPtr = writeBytes(pemBytes, freePublic);
+        derPtr = allocBytes(derCap);
+        derLenPtr = allocBytes(4);
+        checkStatus(
+          exp.quantaegis_wasm_cms_decode_pem(pemPtr, pemBytes.length, derPtr, derCap, derLenPtr),
+          "Cms.decodePem",
+        );
+        return readCopy(derPtr, readU32(derLenPtr));
+      } finally {
+        freePublic(pemPtr, pemBytes.length);
+        freePublic(derPtr, derCap);
+        freePublic(derLenPtr, 4);
+      }
+    },
+    encryptPem(recipients, plaintext, options) {
+      return Cms.encodePem(Cms.encrypt(recipients, plaintext, options));
+    },
+    decrypt(secretKey, cmsDer, options) {
+      const opts = asOptions(options);
+      const policyId = parsePolicyId(opts.policy);
+      const maxPtLen =
+        opts.maxPlaintextLen === undefined ? DEFAULT_MAX_PLAINTEXT_LEN : opts.maxPlaintextLen;
+      const maxRecipients =
+        opts.maxRecipients === undefined ? DEFAULT_MAX_KEYRING_ATTEMPTS : opts.maxRecipients;
+      if (!Number.isInteger(maxPtLen) || maxPtLen < 0 || maxPtLen > MAX_SLICE_LEN) {
+        throw new RangeError("maxPlaintextLen must be a valid non-negative 32-bit integer");
+      }
+      if (!Number.isInteger(maxRecipients) || maxRecipients < 1 || maxRecipients > MAX_SLICE_LEN) {
+        throw new RangeError("maxRecipients must be a positive 32-bit integer");
+      }
+      const skBytes = asBytes(secretKey, "secretKey");
+      const derBytes = asBytes(cmsDer, "cmsDer");
+      const skiBytes =
+        opts.expectedSki !== undefined && opts.expectedSki !== null
+          ? asBytes(opts.expectedSki, "expectedSki")
+          : EMPTY_INPUT;
+      const ptCap = Math.min(derBytes.length, maxPtLen);
+      let skPtr = 0;
+      let skiPtr = 0;
+      let derPtr = 0;
+      let ptPtr = 0;
+      let ptLenPtr = 0;
+      let metaPtr = 0;
+      try {
+        skPtr = writeBytes(skBytes, freeSecret);
+        skiPtr = writeOptionalBytes(skiBytes, freePublic);
+        derPtr = writeBytes(derBytes, freePublic);
+        ptPtr = ptCap > 0 ? allocBytes(ptCap) : 0;
+        ptLenPtr = allocBytes(4);
+        metaPtr = allocBytes(24);
+        checkStatus(
+          exp.quantaegis_wasm_cms_decrypt(
+            policyId,
+            skPtr,
+            skBytes.length,
+            skiPtr,
+            skiBytes.length,
+            maxPtLen,
+            maxRecipients,
+            derPtr,
+            derBytes.length,
+            ptPtr,
+            ptCap,
+            ptLenPtr,
+            metaPtr,
+          ),
+          "Cms.decrypt",
+        );
+        const plaintext = readCopy(ptPtr, readU32(ptLenPtr));
+        const contentAead = CMS_AEAD_NAME_BY_ID.get(readU32(metaPtr));
+        const kem = KEM_NAME_BY_WIRE_ID.get(readU32(metaPtr + 4));
+        const wrap = CMS_WRAP_NAME_BY_ID.get(readU32(metaPtr + 8));
+        const recipientIndex = readU32(metaPtr + 12);
+        const hasUkm = readU32(metaPtr + 16) !== 0;
+        const hasAuthAttrs = readU32(metaPtr + 20) !== 0;
+        return Object.freeze({
+          plaintext,
+          contentAead,
+          kem,
+          wrap,
+          recipientIndex,
+          hasUkm,
+          hasAuthAttrs,
+        });
+      } finally {
+        freeSecret(skPtr, skBytes.length);
+        freePublic(skiPtr, skiBytes.length);
+        freePublic(derPtr, derBytes.length);
+        freeSecret(ptPtr, ptCap);
+        freePublic(ptLenPtr, 4);
+        freePublic(metaPtr, 24);
+        scrubStack();
+      }
+    },
+    decryptPem(secretKey, cmsPem, options) {
+      return Cms.decrypt(secretKey, Cms.decodePem(cmsPem), options);
+    },
+  });
+
   const XWing = makeMlKem("quantaegis_wasm_xwing", X_WING, false);
 
   const hazmat = Object.freeze({
@@ -2250,6 +2528,7 @@ export async function initQuantAegisWasm(wasmSource) {
     AgileKem,
     Envelope,
     HpkeBase,
+    Cms,
     MlDsa44: makeSig("quantaegis_wasm_ml_dsa_44", 1312, 2560, 2420, 32),
     MlDsa65: makeSig("quantaegis_wasm_ml_dsa_65", 1952, 4032, 3309, 32),
     MlDsa87: makeSig("quantaegis_wasm_ml_dsa_87", 2592, 4896, 4627, 32),
